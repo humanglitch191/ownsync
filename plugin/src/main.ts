@@ -69,6 +69,8 @@ export default class OwnsyncPlugin extends Plugin {
 	// backUpHistoryToWorker, snapshots: this device's choice from 0.2.x, followed until the vault has one (DESIGN.md sections 8, 9).
 	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false, skipUpdate: "" };
 	session: Session | null = null;
+	private transitions = Promise.resolve();
+	private lifetime = new AbortController();
 	status: State = "not set up";
 	problems: string[] = []; // the most recent, newest last
 	private statusEl!: HTMLElement;
@@ -107,6 +109,7 @@ export default class OwnsyncPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		const data = ((await this.loadData()) ?? {}) as Partial<typeof this.settings>;
+		if (this.lifetime.signal.aborted) return;
 		this.settings = { host: data.host ?? "", vaultId: data.vaultId ?? "", deviceName: data.deviceName ?? "", createdHere: data.createdHere ?? "", maxFileMB: data.maxFileMB ?? 20, attachments: data.attachments ?? true, backUpHistoryToWorker: data.backUpHistoryToWorker ?? true, snapshots: data.snapshots ?? false, welcomed: data.welcomed ?? !!data.host, skipUpdate: data.skipUpdate ?? "" };
 		// Earlier versions kept the key (of epoch 0: there were no rotations) in local storage.
 		const legacy = this.app.loadLocalStorage("ownsync-vault-key") as string | null;
@@ -156,19 +159,20 @@ export default class OwnsyncPlugin extends Plugin {
 		this.registerDomEvent(activeDocument, "visibilitychange", viewChanged);
 		this.registerDomEvent(window, "focus", viewChanged);
 		this.registerDomEvent(window, "blur", viewChanged);
-		this.bindHistory = installHistory(this, () => this.session && {
-			client: this.session.historyBackup,
-			connected: this.session.transport.status === "synced",
+		this.bindHistory = installHistory(this, () => {
+			const session = this.session;
+			return session && { client: session.historyBackup, connected: session.transport.status === "synced",
+				settled: () => session.engine.idle() };
 		});
 		installSnapshots(this);
 		// Asks the Worker again hourly, so a change on the dashboard reaches a device that stays connected.
 		this.registerInterval(window.setInterval(() => void this.refreshNames(), 60 * 60 * 1000));
 		this.app.workspace.onLayoutReady(async () => {
 			await this.restart();
-			if (!this.hasKey() && !this.settings.welcomed) {
+			if (!this.lifetime.signal.aborted && !this.hasKey() && !this.settings.welcomed) {
 				this.settings.welcomed = true;
 				await this.saveData(this.settings);
-				this.openSetup();
+				if (!this.lifetime.signal.aborted && !this.hasKey()) this.openSetup();
 			}
 		});
 	}
@@ -179,10 +183,12 @@ export default class OwnsyncPlugin extends Plugin {
 
 	/** Attachments on or off for this device; a running sync restarts with the new choice. */
 	async setAttachments(on: boolean): Promise<void> {
-		if (this.settings.attachments === on) return;
-		this.settings.attachments = on;
-		await this.saveData(this.settings);
-		if (this.session) await this.restart();
+		return this.transition(async () => {
+			if (this.settings.attachments === on) return;
+			this.settings.attachments = on;
+			await this.saveData(this.settings);
+			if (this.session) await this.restartSession();
+		});
 	}
 
 	// What was last told to the server, so it's only told again when something changes.
@@ -209,15 +215,17 @@ export default class OwnsyncPlugin extends Plugin {
 	 * address) just doesn't show them.
 	 */
 	async reportNames(): Promise<void> {
-		const keys = this.session?.keys;
-		if (!keys) return;
+		const session = this.session;
+		if (!session) return;
+		const { keys } = session;
 		// Only while caught up, this device's earlier choice, which the Worker keeps if the vault has none yet.
 		const settings = this.snapshotsSynced() ? carryOver(this.settings) : undefined;
 		const json = JSON.stringify({ device: shortId(keys.me.id), name: cleanName(this.settings.deviceName), vault: this.app.vault.getName(), settings });
 		if (json === this.sentNames && Date.now() - this.namesAt < 60 * 60 * 1000) return; // and hourly, for `scoped`
 		const body = new Uint8Array([...(await keys.token()), ...new TextEncoder().encode(json)]);
+		if (session !== this.session) return;
 		const res = await requestUrl({ url: `${this.settings.host}/vault/${hex(keys.vaultId)}/names`, method: "POST", body: body.buffer, throw: false }).catch(() => null);
-		if (res?.status !== 200) return;
+		if (res?.status !== 200 || session !== this.session) return;
 		this.sentNames = json;
 		this.namesAt = Date.now();
 		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown };
@@ -286,8 +294,25 @@ export default class OwnsyncPlugin extends Plugin {
 		(this.setup = new SetupModal(this, code)).open();
 	}
 
-	onunload(): void {
-		void this.session?.stop();
+	onunload(): Promise<void> {
+		this.lifetime.abort();
+		const stopped = this.stopSession();
+		return Promise.all([this.transitions, stopped]).then(() => {});
+	}
+
+	private transition(work: () => Promise<void>) {
+		const next = this.transitions.then(() => {
+			if (!this.lifetime.signal.aborted) return work();
+		});
+		this.transitions = next.catch(() => {});
+		return next;
+	}
+
+	private stopSession(): Promise<void> {
+		if (!this.session) return Promise.resolve();
+		const stopped = this.session.stop();
+		this.setSession(null);
+		return stopped;
 	}
 
 	private setSession(session: Session | null): void {
@@ -295,18 +320,24 @@ export default class OwnsyncPlugin extends Plugin {
 		this.snapshotSyncEvents.trigger("change");
 	}
 
-	async restart(): Promise<void> {
-		await this.session?.stop();
-		this.setSession(null);
+	restart(): Promise<void> {
+		return this.transition(() => this.restartSession());
+	}
+
+	private async restartSession(): Promise<void> {
+		await this.stopSession();
+		if (this.lifetime.signal.aborted) return;
 		this.problems = [];
 		this.vaultSettings = undefined;
 		const { host, vaultId } = this.settings;
 		if (!host || !vaultId || !this.hasKey()) return this.setStatus("not set up");
 		this.setStatus("starting");
 		try {
-			this.setSession(await this.start(host, vaultId));
+			const session = await this.start(host, vaultId);
+			if (this.lifetime.signal.aborted) await session.stop();
+			else this.setSession(session);
 		} catch (err) {
-			this.problem("starting sync", err);
+			if (!this.lifetime.signal.aborted) this.problem("starting sync", err);
 		}
 	}
 
@@ -328,6 +359,8 @@ export default class OwnsyncPlugin extends Plugin {
 			await store.close();
 			throw err;
 		});
+		const signal = this.lifetime.signal;
+		if (signal.aborted) { await store.close(); throw new Error("Sync stopped during startup"); }
 		const visible = (p: string) => visiblePath(p) && normalizePath(p) === p && p !== vault.configDir && !p.startsWith(vault.configDir+"/");
 		const synced = (f: unknown): f is TFile => f instanceof TFile && visible(f.path);
 		const allowed = (p: string) => visible(p) && !p.endsWith(".md");
@@ -385,10 +418,11 @@ export default class OwnsyncPlugin extends Plugin {
 			conflicts: () => vault.getFiles().filter((f) => synced(f) && (f.path.includes(" (conflict ") || f.path.includes(" (recovered "))).length,
 		});
 		const connected = () => this.session?.transport === transport && transport.status === "synced";
+		let finishingClears = false;
 		const backupConnection = {
 			host, vaultId: keys.vaultId, keys, token: () => keys.token(),
 			requestUrl: async (request: Parameters<HistoryBackupDeps["requestUrl"]>[0]) => {
-				if (!connected()) throw new Error("Ownsync is offline.");
+				if (!connected() && !(finishingClears && request.url.endsWith("/history/clear"))) throw new Error("Ownsync is offline.");
 				return requestUrl(request);
 			},
 		};
@@ -444,30 +478,56 @@ export default class OwnsyncPlugin extends Plugin {
 			[workspace, workspace.on("file-open", () => editors.refresh())],
 			[workspace, workspace.on("active-leaf-change", () => editors.refresh())],
 		];
-		await engine.start();
-		if (engine.tableActive) await table.open();
-		void transport.connect().catch((err) => problem("connecting", err));
-		editors.refresh();
-		return {
-			keys, engine, editors, transport, historyBackup, snapshots,
-			stop: async () => {
-				// Drop unsent uploads and give in-flight requests and pending clears up to 5 s to finish.
-				await Promise.race([historyBackup.idle(), new Promise((done) => window.setTimeout(done, 5000))]);
-				for (const [owner, ref] of refs) owner.offref(ref);
-				await editors.stop();
-				transport.disconnect();
-				engine.stop();
-				await engine.idle();
-				await table.idle();
-				await store.close();
-			},
+		const initialize = async () => {
+			await engine.start();
+			if (engine.tableActive && !signal.aborted) await table.open();
 		};
+		const initialized = initialize();
+		let stopping: Promise<void> | undefined;
+		const stop = (): Promise<void> => {
+			if (stopping) return stopping;
+			signal.removeEventListener("abort", onAbort);
+			for (const [owner, ref] of refs) owner.offref(ref);
+			refresh.cancel(); report.cancel();
+			finishingClears = connected();
+			// Pending history clears retain the connected vault's existing shutdown deadline.
+			let timer: number | undefined;
+			const deadline = new Promise<void>(done => { timer = window.setTimeout(done, 5000); });
+			const backup = Promise.race([historyBackup.idle(), deadline]).finally(() => {
+				window.clearTimeout(timer);
+				finishingClears = false;
+			});
+			const unbound = editors.stop();
+			transport.disconnect();
+			engine.stop();
+			stopping = (async () => {
+				try {
+					await Promise.all([unbound, backup, initialized.catch(() => {})]);
+					await table.idle();
+					await engine.idle();
+				} finally { await store.close(); }
+			})();
+			return stopping;
+		};
+		const onAbort = () => { void stop().catch(problem => console.error("[ownsync] stopping sync", problem)); };
+		signal.addEventListener("abort", onAbort);
+		try {
+			await initialized;
+			if (!signal.aborted) {
+				void transport.connect().catch(err => problem("connecting", err));
+				editors.refresh();
+			}
+			return { keys, engine, editors, transport, historyBackup, snapshots, stop };
+		} catch (err) {
+			await stop();
+			throw err;
+		}
 	}
 
-	async saveConnection(host: string, vaultId: string): Promise<void> {
+	private async saveConnection(host: string, vaultId: string): Promise<void> {
 		this.settings = { ...this.settings, host, vaultId, createdHere: this.settings.createdHere === vaultId ? vaultId : "" };
 		await this.saveData(this.settings);
-		await this.restart();
+		await this.restartSession();
 	}
 
 	// A new vault on the Worker, with a fresh vault ID and key; the Worker lets only its owner create one.
@@ -476,10 +536,13 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** This device stops syncing the vault and forgets its key ring. The notes stay as ordinary files. */
-	async leave(): Promise<void> {
+	leave(): Promise<void> {
+		return this.transition(() => this.leaveSession());
+	}
+
+	private async leaveSession(): Promise<void> {
 		const { vaultId } = this.settings;
-		await this.session?.stop();
-		this.setSession(null);
+		await this.stopSession();
 		if (vaultId) {
 			await IdbStore.erase("ownsync:" + vaultId);
 			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
@@ -489,7 +552,11 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** Deletes the vault from the server, which stops sync on every device, then leaves it here. Notes stay on every device. */
-	async deleteFromServer(): Promise<void> {
+	deleteFromServer(): Promise<void> {
+		return this.transition(() => this.deleteCurrentVault());
+	}
+
+	private async deleteCurrentVault(): Promise<void> {
 		const session = this.session;
 		if (!session) throw new Error("Ownsync isn't running for this vault");
 		const token = await session.keys.token();
@@ -497,30 +564,33 @@ export default class OwnsyncPlugin extends Plugin {
 		const res = await requestUrl({ url: `${trimHost(this.settings.host)}/vault/${hex(session.keys.vaultId)}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength) as ArrayBuffer, throw: false }).catch(() => null);
 		// 410: already deleted, from another device.
 		if (res?.status !== 200 && res?.status !== 410) {
-			await this.restart();
+			await this.restartSession();
 			throw new Error(res?.status === 401 ? "the Worker rejected this vault's key" : "couldn't reach the Worker");
 		}
-		await this.leave();
+		await this.leaveSession();
 	}
 
 	/** Starts this device afresh in a vault (created, paired or recovered): new device keys, then `init`. */
 	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string): Promise<void> {
-		const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, init);
-		await this.session?.stop();
-		this.setSession(null);
-		const store = new IdbStore("ownsync:" + vaultId), ports = this.ports(store, vaultId);
-		const prior = ports.loadRing();
-		try {
-			ports.saveRing(prepared.ring);
-			await store.replaceReplica(prepared.state);
-		} catch (err) {
-			ports.saveRing(prior ?? "");
-			await this.restart();
-			throw err;
-		} finally { await store.close(); }
-		this.settings.createdHere = ownerCode !== undefined ? vaultId : "";
-		this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
-		await this.saveConnection(host, vaultId);
+		return this.transition(async () => {
+			const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, init);
+			if (this.lifetime.signal.aborted) return;
+			await this.stopSession();
+			if (this.lifetime.signal.aborted) return;
+			const store = new IdbStore("ownsync:" + vaultId), ports = this.ports(store, vaultId);
+			const prior = ports.loadRing();
+			try {
+				ports.saveRing(prepared.ring);
+				await store.replaceReplica(prepared.state);
+			} catch (err) {
+				ports.saveRing(prior ?? "");
+				await this.restartSession();
+				throw err;
+			} finally { await store.close(); }
+			this.settings.createdHere = ownerCode !== undefined ? vaultId : "";
+			this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
+			await this.saveConnection(host, vaultId);
+		});
 	}
 
 	describe(): string {

@@ -1,0 +1,28 @@
+// The npm package contains declarations only. These tests exercise the plugin's
+// actual lifecycle and vault callbacks with Obsidian's on/offref event contract.
+export class Events {
+	refs = new Set<{ name: string; callback: (...args: any[]) => void }>();
+	on(name: string, callback: (...args: any[]) => void) {
+		const ref = {name, callback};
+		this.refs.add(ref);
+		return ref;
+	}
+	offref(ref: ReturnType<Events["on"]>) { this.refs.delete(ref); }
+	trigger(name: string, ...args: any[]) {
+		for (const ref of this.refs) if (ref.name === name) ref.callback(...args);
+	}
+}
+export class Plugin {
+	constructor(public app: unknown, public manifest: unknown) {}
+	async saveData() {}
+}
+export class Modal {}
+export class PluginSettingTab {}
+export class TFile {
+	constructor(public path: string) {}
+	extension = "md";
+	stat = {size: 1, mtime: 1};
+}
+export class TFolder {}
+export const Platform = {};
+export const debounce = (callback: () => void) => Object.assign(callback, {cancel() {}});

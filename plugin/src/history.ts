@@ -26,7 +26,8 @@ export interface HistoryHost {
 	engine?(): DeletedNotesEngine | undefined;
 }
 
-type ActiveBackup = () => { client: ReturnType<typeof createHistoryBackup>; connected: boolean } | null;
+type BackupClient = ReturnType<typeof createHistoryBackup>;
+type ActiveBackup = () => { client: BackupClient; connected: boolean; settled(): Promise<void> } | null;
 
 // The editor event also fires for sync and file reloads. Yjs presents local undo/redo to
 // CodeMirror the same way as remote changes, but exposes the undo manager as the origin.
@@ -68,7 +69,7 @@ const META = "meta", TEXT = "text";
 /** `gone`: a copy of a note since deleted, kept only for its deleted copy's sake; another note at its path doesn't list it. */
 interface Entry extends Copy { id: string; mtime: number; gone?: boolean }
 interface Sample { noteId?: string; path: string; text: string; mtime: number }
-interface LocalEdit { text: Text; consumed?: boolean }
+interface LocalEdit { file: TFile; client?: BackupClient; text: Text; consumed?: boolean }
 interface Pending { sample: Sample; edit?: LocalEdit; timer?: number }
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
@@ -234,6 +235,7 @@ class History {
 	changed(file: TFile): void {
 		if (this.stopped) return;
 		const edited = this.localEdits.get(file.path);
+		const source = edited && this.backup();
 		const editorText = edited?.text;
 		// Start reading before waiting for the previous event's transaction. A delete may already be next.
 		const read = this.capture(file);
@@ -241,18 +243,25 @@ class History {
 			const sample = await read;
 			if (sample) {
 				// A timer or an older disk event can still hold text from before the editor saved.
-				const edit = edited && !edited.consumed && editorText?.toString() === sample.text.replace(/\r\n/g, "\n")
+				const edit = edited?.file === file && !edited.consumed && editorText?.toString() === sample.text.replace(/\r\n/g, "\n")
 					? edited : undefined;
+				// The history listener can run before the engine's listener for the same save.
+				// Only a local edit in a connected session needs to wait for placement.
+				if (edit && !sample.noteId && source?.connected && edit.client === source.client && source.client.enabled() && source.client.supported() !== false) {
+					await source.settled();
+					if (this.backup()?.client === source.client && this.app.vault.getFileByPath(file.path) === file)
+						sample.noteId = source.client.noteIdForPath(file.path);
+				}
 				await this.track([sample], edit);
 			}
 		});
 	}
 
-	edited(path: string, text: Text, local: boolean): void {
+	edited(file: TFile, text: Text, local: boolean): void {
 		if (this.stopped) return;
-		const edit = this.localEdits.get(path);
-		if (local && edit?.text !== text) this.localEdits.set(path, { text });
-		else if (edit) edit.text = text;
+		const edit = this.localEdits.get(file.path);
+		if (local && (edit?.file !== file || edit.text !== text)) this.localEdits.set(file.path, { file, client: this.backup()?.client, text });
+		else if (edit?.file === file) edit.text = text;
 	}
 
 	left(path: string): void {
@@ -285,7 +294,7 @@ class History {
 			const newest = newestByPath(entries.values());
 			const now = Date.now();
 			const due = new Map<string, number>();
-			const uploads: { sample: Sample; takenAt: number }[] = [];
+			const uploads: { sample: Sample; edit: LocalEdit; takenAt: number }[] = [];
 			for (const { sample, edit } of samples) {
 				const atPath = newest.get(sample.path);
 				const last = atPath && belongsToNote(atPath, sample.path, sample.noteId) ? atPath : undefined;
@@ -295,7 +304,7 @@ class History {
 					if (last.mtime !== sample.mtime) entries.set(last.id, { ...last, mtime: sample.mtime });
 				} else {
 					const takenAt = Math.max(now, (last?.time ?? -Infinity) + 1);
-					if (add(sample, takenAt) && edit) uploads.push({ sample, takenAt });
+					if (add(sample, takenAt) && edit) uploads.push({ sample, edit, takenAt });
 				}
 			}
 			return { due, uploads };
@@ -316,10 +325,11 @@ class History {
 				pending.timer = timer;
 			}
 		}
-		for (const { sample: { path, text, noteId }, takenAt } of uploads) {
-			const target = this.backupFor(path);
+		for (const { sample: { text, noteId }, edit: {file, client}, takenAt } of uploads) {
+			if (this.app.vault.getFileByPath(file.path) !== file) continue;
+			const target = this.backupFor(file.path);
 			// The same note's before and after the wait: the path can change hands meanwhile (a rename moves another note onto it).
-			if (target?.connected && target.noteId === noteId) void target.client.upload(target.noteId, text, takenAt).catch(() => {});
+			if (target?.connected && target.client === client && target.noteId === noteId) void target.client.upload(target.noteId, text, takenAt).catch(() => {});
 		}
 	}
 
@@ -790,7 +800,7 @@ export function installHistory(plugin: HistoryHost, backup: ActiveBackup) {
 	plugin.registerEvent(workspace.on("editor-change", (editor, { file }) => {
 		if (!isNote(file)) return;
 		const cm = (editor as unknown as { cm?: EditorView }).cm;
-		if (cm) history.edited(file.path, cm.state.doc, cm.state.field(localEdit, false) === true);
+		if (cm) history.edited(file, cm.state.doc, cm.state.field(localEdit, false) === true);
 	}));
 
 	const changed = (file: unknown) => { if (isNote(file)) history.changed(file); };
