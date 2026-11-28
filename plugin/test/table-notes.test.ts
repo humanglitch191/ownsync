@@ -2,7 +2,7 @@ import { legacyFixture } from "./legacy-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as Y from "yjs";
-import { decodeClient, type AttachmentRow, type ServerFrame } from "../../server/src/wire";
+import { decodeClient, MAX_ENVELOPE, type AttachmentRow, type ServerFrame } from "../../server/src/wire";
 import { TableSync } from "../src/tableSync";
 import type { NoteRow } from "../src/core/table/notes";
 import type { VaultKeys } from "../src/keys";
@@ -111,6 +111,37 @@ async function planner(defer = (f: () => void) => f()) {
 	const change = (id: string) => (d.data.get("table/note-state/" + id) as NoteEntry | undefined)?.change;
 	return { d, disk, t, boot, change };
 }
+
+test("a later typing ACK preserves an oversized unsent publish for replay after restart", async () => {
+	const { d, disk, boot } = await planner();
+	d.data.set("state:" + note.id, version("before"));
+	disk.edit(note.path, "before");
+	await d.engine!.initializeNoteFiles(true);
+	d.connect();
+	await quiesce([d]);
+	const editor = await d.engine!.open(note.id);
+	assert.ok(editor);
+	const handle = d.server.handle.bind(d.server);
+	d.server.handle = (sender, msg) => {
+		if ((msg.t === "publish" || msg.t === "live") && msg.entry.data.length > MAX_ENVELOPE) return;
+		handle(sender, msg);
+	};
+	editor.getText("t").insert(0, "x".repeat(MAX_ENVELOPE));
+	await quiesce([d]);
+	const unsent = [...d.data.keys()].filter(k => k.startsWith("out:"));
+	assert.equal(unsent.length, 1);
+	editor.getText("t").insert(0, "later");
+	await quiesce([d]);
+	assert.ok(d.server.rows.some(r => r.entry.doc === note.id));
+	assert.deepEqual([...d.data.keys()].filter(k => k.startsWith("out:")), unsent);
+	d.crash();
+	d.server.handle = handle;
+	await boot();
+	d.connect();
+	await quiesce([d]);
+	assert.ok(d.server.rows.some(r => r.entry.doc === note.id && r.entry.data.length > MAX_ENVELOPE));
+	assert.ok(!d.data.has(unsent[0]!));
+});
 
 test("a closed disk edit forks its exact agreement and preserves concurrent remote text", async () => {
 	const { d, disk, change } = await planner();
@@ -588,7 +619,9 @@ test("a holder repairs a note omitted from genesis with its complete body, then 
 		Y.applyUpdate(worker,(out[1] as {data:Uint8Array}).data);
 		assert.equal(worker.store.pendingStructs,null);
 		assert.equal(worker.getText("t").toString(),"kept on device");
-		await d.engine!.receive({t:"ack",id:Number(out[0].slice(4)),seq:1});
+		d.connect();
+		await quiesce([d]);
+		assert.ok(d.server.rows.some(r => r.entry.doc === note.id));
 		const proposal = t.notes.state!.notes.get(note.id)!.inFlight!;
 		assert.equal(proposal.base,null);
 		assert.equal(proposal.action,"set");

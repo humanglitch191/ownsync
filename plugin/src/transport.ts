@@ -9,7 +9,7 @@ import type { TableSync } from "./tableSync";
 import type { Engine } from "./core/engine";
 import type { ClientMsg, Entry } from "./core/ports";
 import type { Stored, VaultKeys } from "./keys";
-import { KIND, docTag, hex, openEnvelope, packEntry, parseHeader, sealEnvelope, unhex, unpackEntry } from "../../protocol/ownsync";
+import { ENVELOPE_OVERHEAD, KIND, PART_SIZE, concat, parsePart, splitUpdate, docTag, hex, openEnvelope, packEntry, parseHeader, sealEnvelope, unhex, unpackEntry } from "../../protocol/ownsync";
 import { CLOSE, MAX_ENVELOPE, MAX_VERSION, SHORT_ID_BYTES, type ClientFrame, type ServerFrame, decodeServer, encodeClient } from "../../server/src/wire";
 
 export type Status = "connecting" | "catching up" | "synced" | "offline" | "unauthorized" | "needs owner code" | "removed" | "frozen" | "deleted";
@@ -45,6 +45,7 @@ export interface TransportOptions {
 	/** The Worker's owner code (64 hex characters): needed only to create the vault on the Worker. */
 	owner?: string;
 	onStatus?(status: Status): void;
+	onNotice?(message: string): void;
 	onProblem?(what: string, err: unknown): void;
 	/** Another device's presence in a note: an awareness update, still to be validated. */
 	onPresence?(note: string, update: Uint8Array): void;
@@ -70,6 +71,9 @@ export class Transport {
 	private presenceTimer: number | null = null;
 	private reported = -1; // the conflict count last reported on this socket
 
+	private multipart?: boolean; // undefined on a Worker predating the feature
+	private partReply?: { type: "multipart" | "partStored"; resolve(): void; reject(e: Error): void };
+	private incoming?: { group: string; tag: string; count: number; last: number; parts: Uint8Array[] };
 	private engineConnected = false;
 	private textCaughtUp = false;
 	private switched = false;
@@ -80,11 +84,11 @@ export class Transport {
 	async connect(): Promise<void> {
 		this.wanted = true;
 		if (this.ws) return;
-		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId));
+		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?multipart");
 		ws.binaryType = "arraybuffer";
 		this.ws = ws;
 		this.authed = false; this.engineConnected = false; this.switched = false;
-		this.batch = []; this.textCaughtUp = false;
+		this.batch = []; this.textCaughtUp = false; this.multipart = undefined; this.incoming = undefined;
 		this.held = []; // the engine sends what it still needs again on the new connection
 		this.offered = -1;
 		this.reported = -1;
@@ -94,8 +98,23 @@ export class Transport {
 			ws.send(encodeClient({ t: "fetch", from: this.keys.fetchFrom() }));
 		};
 		ws.onmessage = (e: MessageEvent) => {
-			const bytes = new Uint8Array(e.data as ArrayBuffer);
-			this.receiving = this.receiving.then(() => this.receive(ws, bytes)).catch((err) => this.opts.onProblem?.("a message from the Worker", err));
+			if (ws !== this.ws) return;
+			let frame: ServerFrame;
+			try { frame = decodeServer(new Uint8Array(e.data as ArrayBuffer)); }
+			catch (err) { this.opts.onProblem?.("a message from the Worker", err); ws.close(); return; }
+			// A rotation can be waiting for an upload inside the engine's receive queue.
+			// Upload receipts have no engine effects and must be delivered independently.
+			if (frame.t === "multipart") this.multipart = frame.enabled;
+			if (frame.t === "partStored" || frame.t === "multipart") {
+				if (this.partReply?.type === frame.t && (frame.t !== "multipart" || frame.enabled)) {
+					this.partReply.resolve(); this.partReply = undefined;
+				}
+				return;
+			}
+			this.receiving = this.receiving.then(() => this.receive(ws, frame)).catch((err) => {
+				this.opts.onProblem?.("a message from the Worker", err);
+				ws.close();
+			});
 		};
 		ws.onclose = (e: CloseEvent) => this.closed(ws, e.code);
 	}
@@ -150,6 +169,7 @@ export class Transport {
 	private closed(ws: WebSocket, code: number): void {
 		if (this.ws !== ws) return;
 		this.ws = null;
+		this.partReply?.reject(new Error("Note upload interrupted")); this.partReply = undefined;
 		this.opts.attachments.disconnect();
 		this.waiting?.reject(new Error("Attachment connection closed")); this.waiting = undefined;
 		this.stopGenesis?.(); this.stopGenesis = undefined;
@@ -170,38 +190,62 @@ export class Transport {
 		return tag;
 	}
 
-	private send(ws: WebSocket, msg: ClientMsg | Presence): void {
+	private send(ws: WebSocket, msg: ClientMsg | Presence): Promise<boolean> {
 		// While this device's own key change is waiting, nothing new is sealed under the old key, which a device
 		// being removed (or, when recovering, every other device) can still read. Stored messages wait for the new
 		// key; live ones go, since what they carry follows in the stored ones anyway.
 		if (this.keys.state.pending?.tokenHash && msg.t !== "subscribe") {
 			if (msg.t === "publish" || msg.t === "snapshot") this.held.push(msg);
-			return;
+			return Promise.resolve(false);
 		}
-		this.sending = this.sending.then(async () => {
-			const frame = await this.seal(msg);
-			if (frame && ws === this.ws && ws.readyState === WebSocket.OPEN) ws.send(encodeClient(frame));
-		}).catch((err) => this.opts.onProblem?.("sending to the Worker", err));
+		const sent = this.sending.then(async () => {
+			if (ws !== this.ws || ws.readyState !== WebSocket.OPEN) return false;
+			return this.sendSealed(ws, msg);
+		}).catch(err => { this.opts.onProblem?.("sending to the Worker", err); return false; });
+		this.sending = sent.then(() => {});
+		return sent;
 	}
 
-	private async seal(msg: ClientMsg | Presence): Promise<ClientFrame | null> {
-		if (msg.t === "subscribe") return msg;
-		const { vaultId, epoch, vmk } = this.keys; // whatever epoch is current when it's sealed
+	private uploadFrame(ws: WebSocket, frame: ClientFrame, type: "multipart" | "partStored") {
+		if (ws !== this.ws || ws.readyState !== WebSocket.OPEN) throw new Error("Note upload interrupted");
+		return new Promise<void>((resolve, reject) => {
+			this.partReply = { type, resolve, reject };
+			try { ws.send(encodeClient(frame)); }
+			catch (e) { this.partReply = undefined; ws.close(); reject(e); }
+		});
+	}
+
+	private async sendSealed(ws: WebSocket, msg: ClientMsg | Presence): Promise<boolean> {
+		if (msg.t === "subscribe") { ws.send(encodeClient(msg)); return true; }
+		const { vaultId, epoch, vmk } = this.keys;
 		const entry: Entry = msg.t === "snapshot" ? { doc: msg.doc, kind: "snapshot", data: msg.data } : msg.t === "presence" ? { doc: msg.note, kind: "update", data: msg.data } : msg.entry;
 		const doc = await this.tag(epoch, vmk, entry.doc);
-		const envelope = await sealEnvelope({
-			vmk, vaultId, docId: doc, epoch, deviceId: this.keys.me.id,
-			kind: msg.t === "presence" ? KIND.presence : entry.kind === "snapshot" ? KIND.snapshot : KIND.update,
-			plaintext: packEntry(entry.doc, entry.data),
-		});
-		if (envelope.length > MAX_ENVELOPE) {
-			// shortcut: one note's sealed state must fit in 4 MiB; split it into parts if anyone has notes that large.
-			if (msg.t === "publish" || msg.t === "snapshot") this.opts.onProblem?.("a note is too large to sync (over 4 MB)", new Error(entry.doc));
-			return null;
+		const kind = msg.t === "presence" ? KIND.presence : entry.kind === "snapshot" ? KIND.snapshot : KIND.update;
+		const payload = packEntry(entry.doc, entry.data);
+		const header = { vmk, vaultId, docId: doc, epoch, deviceId: this.keys.me.id };
+		if (payload.length + ENVELOPE_OVERHEAD > MAX_ENVELOPE) {
+			if (msg.t !== "publish" && msg.t !== "snapshot") return false; // the stored update follows
+			if (this.multipart === undefined) throw new Error("Update the Worker to sync this large note. The change is saved on this device.");
+			if (!this.multipart) {
+				this.opts.onNotice?.("Large note saved locally. Waiting for the Worker to enable multipart sync. Other devices will need Ownsync 0.2.7 or later.");
+				await this.uploadFrame(ws, { t: "enableMultipart" }, "multipart");
+			}
+			const parts = splitUpdate(concat(Uint8Array.of(kind), payload));
+			for (const [index, plaintext] of parts.entries()) {
+				const envelope = await sealEnvelope({ ...header, kind: KIND.updatePart, plaintext });
+				if (this.keys.epoch !== epoch || this.keys.state.pending?.tokenHash) { ws.close(); return false; }
+				await this.uploadFrame(ws, { t: "stageUpdate", index, envelope }, "partStored");
+			}
+			if (this.keys.epoch !== epoch || this.keys.state.pending?.tokenHash) { ws.close(); return false; }
+			await this.uploadFrame(ws, { t: "finishUpdate", doc, count: parts.length,
+				publish: msg.t === "publish" ? msg.id : null, base: msg.t === "snapshot" ? msg.base : 0 }, "partStored");
+			return true;
 		}
-		if (msg.t === "publish") return { t: "publish", id: msg.id, doc, envelope };
-		if (msg.t === "snapshot") return { t: "snapshot", doc, base: msg.base, envelope };
-		return { t: "live", doc, envelope };
+		const envelope = await sealEnvelope({ ...header, kind, plaintext: payload });
+		if (ws !== this.ws || ws.readyState !== WebSocket.OPEN) return false;
+		ws.send(encodeClient(msg.t === "publish" ? { t: "publish", id: msg.id, doc, envelope } :
+			msg.t === "snapshot" ? { t: "snapshot", doc, base: msg.base, envelope } : { t: "live", doc, envelope }));
+		return true;
 	}
 
 	private connectNotes(ws: WebSocket) {
@@ -219,9 +263,13 @@ export class Transport {
 		});
 	}
 
-	private async receive(ws: WebSocket, bytes: Uint8Array): Promise<void> {
+	private async receive(ws: WebSocket, f: ServerFrame): Promise<void> {
 		if (ws !== this.ws) return;
-		const f = decodeServer(bytes);
+		if (this.incoming && f.t === "more") {
+			// Page cursor is volatile until the whole group reaches the engine.
+			ws.send(encodeClient({ t: "subscribe", after: f.seq })); return;
+		}
+		if (this.incoming && (f.t === "synced" || f.t === "ack")) throw new Error("Note upload changed during catch-up");
 		if (this.waiting?.matches(f)) {
 			const waiter = this.waiting; this.waiting = undefined; waiter.resolve(f); return;
 		}
@@ -269,7 +317,22 @@ export class Transport {
 		// accepting these would let a removed device, with the server's help, slip in edits under the old key.
 		if (parseHeader(f.envelope).epoch < this.keys.epoch) return;
 		// Fails if the envelope was altered, or filed under another document's tag.
-		const { kind, plaintext } = await openEnvelope(f.envelope, this.keys.vaultId, f.doc, this.keys.keyFor);
+		let { kind, plaintext, deviceId } = await openEnvelope(f.envelope, this.keys.vaultId, f.doc, this.keys.keyFor);
+		if (kind === KIND.updatePart) {
+			if (f.t !== "entry") throw new Error("Unexpected live note part");
+			const part = parsePart(plaintext), tag = hex(f.doc) + hex(deviceId);
+			if (!part.bytes.length || part.bytes.length > PART_SIZE || (part.index + 1 < part.count && part.bytes.length !== PART_SIZE))
+				throw new Error("Invalid note part size");
+			if (!this.incoming && !part.index) this.incoming = { group: part.groupId, tag, count: part.count, last: f.seq - 1, parts: [] };
+			const group = this.incoming;
+			if (!group || group.group !== part.groupId || group.tag !== tag || group.count !== part.count ||
+				group.parts.length !== part.index || group.last + 1 !== f.seq) throw new Error("Incomplete multipart note");
+			group.parts.push(part.bytes); group.last = f.seq;
+			if (group.parts.length < part.count) return;
+			this.incoming = undefined;
+			const whole = concat(...group.parts);
+			kind = whole[0]!; plaintext = whole.subarray(1);
+		} else if (this.incoming && f.t === "entry") throw new Error("Multipart note compacted during catch-up");
 		const { docId, update } = unpackEntry(plaintext);
 		if (kind === KIND.presence && f.t === "live") return this.opts.onPresence?.(docId, update);
 		// Anything else (presence replayed as a stored entry, say) must not reach the engine as a document update.

@@ -39,7 +39,7 @@ key      = seal key of (VMK of epoch, deviceId)
 ```
 
 - `kind`: 1 update, 2 snapshot, 3 presence, 4 attachment chunk, 5 update part, 6 history copy, 7 whole-vault snapshot part, 8 attachment record, 9 note record.
-- **Update parts.** A Worker WebSocket frame holds at most 1 MiB, so an update larger than `PART_SIZE` (512 KiB) is split. Each part is its own kind-5 envelope with plaintext `groupId(16) | u16 index | u16 count | bytes`. The server stores parts as ordinary log entries. A receiver applies the update only when every part of the group has arrived. A group that never completes is resent whole by its sender's next catch-up. A snapshot can't be split yet, so a device sends no snapshot larger than `PART_SIZE`.
+- **Update parts.** A note update or snapshot whose sealed envelope exceeds 4 MiB is sent in 512 KiB parts. A capable device advertises `?multipart` on its sync socket. Its first oversized change waits for the Worker to persistently enable multipart and close incompatible receivers with 4005. Each kind-5 envelope seals `groupId(16) | u16 index | u16 count | bytes` under the document tag. Concatenating the slices gives the original kind byte followed by the ordinary entry plaintext. The Worker stages parts per connection and installs a complete group at consecutive log sequences in one transaction, including any snapshot compaction. The receiver advances its durable cursor only after reassembling and applying the complete entry. An interrupted sender replays its pending change.
 - For chunks, `docId` in the AD is the chunk name. For table records (kinds 8 and 9), it is the row's `file` ID.
 - `nonce` is 12 random bytes.
 - The header is in clear so a receiver can pick the key. The Worker can read it without opening the envelope.

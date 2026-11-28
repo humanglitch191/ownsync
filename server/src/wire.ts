@@ -64,6 +64,9 @@ export type AttachmentAnswer =
 	| { t: "refused"; req: Uint8Array; row: AttachmentRow | null; missing: boolean };
 
 export type ClientFrame =
+	| { t: "enableMultipart" }
+	| { t: "stageUpdate"; index: number; envelope: Uint8Array }
+	| { t: "finishUpdate"; doc: Uint8Array; count: number; publish: number | null; base: number }
 	| { t: "migrationEstimate"; writes: number }
 	| { t: "forget"; req: Uint8Array }
 	| AttachmentMutation
@@ -87,6 +90,8 @@ export type ClientFrame =
 	| { t: "mark"; id: number; flags: number; tags: Uint8Array[] };
 
 export type ServerFrame =
+	| { t: "multipart"; enabled: boolean }
+	| { t: "partStored" }
 	| { t: "forgotten"; req: Uint8Array }
 	| AttachmentAnswer
 	| { t: "format"; table: boolean }
@@ -127,8 +132,8 @@ export const TAG_BYTES = 32;
 export const MAX_MARK = 1024;
 export const MARK = { retired: 1, current: 2, last: 4, deleted: 8, start: 16 } as const;
 
-const CLIENT = { hello: 1, subscribe: 2, publish: 3, snapshot: 4, live: 5, fetch: 6, append: 7, rotate: 8, put: 9, get: 10, status: 11, vput: 12, mark: 13, table: 14, since: 15, set: 16, del: 17, restore: 18, stageRow: 19, genesis: 20, forget: 21, stagePart: 23, migrationEstimate: 24 } as const;
-const SERVER = { entry: 16, more: 17, synced: 18, ack: 19, live: 20, record: 21, records: 22, stored: 24, chunk: 25, missing: 26, marked: 27, format: 28, row: 29, tableMore: 30, tableSynced: 31, ok: 32, refused: 33, stagedPart: 34, forgotten: 35, migrationWriteFailed: 37, migrationFailed: 38, migrationBudget: 39 } as const;
+const CLIENT = { hello: 1, subscribe: 2, publish: 3, snapshot: 4, live: 5, fetch: 6, append: 7, rotate: 8, put: 9, get: 10, status: 11, vput: 12, mark: 13, table: 14, since: 15, set: 16, del: 17, restore: 18, stageRow: 19, genesis: 20, forget: 21, stagePart: 23, migrationEstimate: 24, enableMultipart: 25, stageUpdate: 26, finishUpdate: 27 } as const;
+const SERVER = { entry: 16, more: 17, synced: 18, ack: 19, live: 20, record: 21, records: 22, stored: 24, chunk: 25, missing: 26, marked: 27, format: 28, row: 29, tableMore: 30, tableSynced: 31, ok: 32, refused: 33, stagedPart: 34, forgotten: 35, migrationWriteFailed: 37, migrationFailed: 38, migrationBudget: 39, multipart: 40, partStored: 41 } as const;
 
 /** Legacy messages retain their original limit. A table record has additional fixed fields
  * and at most two fixed-width IDs; the decoder checks the record itself. */
@@ -230,6 +235,9 @@ export function encodeClient(f: ClientFrame): Uint8Array {
 		case "stagePart": return build(CLIENT.stagePart, [8, f.part], f.data);
 		case "stageRow": return rowFrame(CLIENT.stageRow, f.row, Uint8Array.of(Number(!!f.dateAtCommit)), chunkDeclaration(f.expectedChunks));
 		case "genesis": return build(CLIENT.genesis, [8, f.base], [8, f.rows]);
+		case "enableMultipart": return build(CLIENT.enableMultipart);
+		case "stageUpdate": return build(CLIENT.stageUpdate, [2, f.index], f.envelope);
+		case "finishUpdate": return build(CLIENT.finishUpdate, id(f.doc), [2, f.count], [1, Number(f.publish !== null)], ...(f.publish === null ? [] : [[4, f.publish] as [4, number]]), [8, f.base]);
 		case "migrationEstimate": return build(CLIENT.migrationEstimate, [8, f.writes]);
 		case "forget": return build(CLIENT.forget, id(f.req));
 		case "table": return build(CLIENT.table);
@@ -263,6 +271,9 @@ export function decodeClient(bytes: Uint8Array): ClientFrame {
 		}
 		case CLIENT.stageRow: return { t: "stageRow", ...(r.bool() ? { dateAtCommit: true as const } : {}), expectedChunks: r.expectedChunks(), row: readRow(r) };
 		case CLIENT.genesis: return r.end({ t: "genesis", base: r.seq(), rows: r.seq() });
+		case CLIENT.enableMultipart: return r.end({ t: "enableMultipart" });
+		case CLIENT.stageUpdate: return { t: "stageUpdate", index: r.u16(), envelope: r.record() };
+		case CLIENT.finishUpdate: return r.end({ t: "finishUpdate", doc: r.take(DOC_TAG_BYTES), count: r.u16(), publish: r.bool() ? r.u32() : null, base: r.seq() });
 		case CLIENT.migrationEstimate: return r.end({ t: "migrationEstimate", writes: r.seq() });
 		case CLIENT.forget: return r.end({ t: "forget", req: r.take(DOC_TAG_BYTES) });
 		case CLIENT.table: return r.end({ t: "table" });
@@ -306,6 +317,8 @@ function tags(rest: Uint8Array): Uint8Array[] {
 
 export function encodeServer(f: ServerFrame): Uint8Array {
 	switch (f.t) {
+		case "multipart": return build(SERVER.multipart, [1, Number(f.enabled)]);
+		case "partStored": return build(SERVER.partStored);
 		case "migrationBudget": return build(SERVER.migrationBudget, [1, Number(f.allowed)]);
 		case "migrationFailed": return build(SERVER.migrationFailed, new TextEncoder().encode(f.reason));
 		case "migrationWriteFailed": return build(SERVER.migrationWriteFailed);
@@ -335,6 +348,8 @@ export function encodeServer(f: ServerFrame): Uint8Array {
 export function decodeServer(bytes: Uint8Array): ServerFrame {
 	const r = new Reader(bytes);
 	switch (bytes[0]) {
+		case SERVER.multipart: return r.end({ t: "multipart", enabled: r.bool() });
+		case SERVER.partStored: return r.end({ t: "partStored" });
 		case SERVER.migrationBudget: return r.end({ t: "migrationBudget", allowed: r.bool() });
 		case SERVER.migrationFailed: return { t: "migrationFailed", reason: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(r.rest()) };
 		case SERVER.migrationWriteFailed: return r.end({ t: "migrationWriteFailed" });

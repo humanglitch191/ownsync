@@ -13,6 +13,24 @@ function world(n = 2, seed = 1) {
 }
 const noProblems = (devs: Device[]) => assert.deepEqual(devs.flatMap((d) => d.problems), []);
 
+test("rotation remains pending when the transport cannot send a snapshot", async () => {
+	const { devs } = world(1);
+	const engine = devs[0]!.engine!;
+	await quiesce(devs);
+	let writable = false;
+	const attempted: string[] = [];
+	await engine.connected({ send: async msg => {
+		if (msg.t !== "snapshot") return true;
+		attempted.push(msg.doc);
+		return writable;
+	} });
+	await engine.receive({ t: "synced", seq: 0 });
+	assert.equal(await engine.snapshotAll(), false);
+	writable = true;
+	assert.equal(await engine.snapshotAll(), true);
+	assert.deepEqual(attempted, ["index", "index"]);
+});
+
 test("the snapshot ledger syncs, survives a full index snapshot and supports selective removal", async () => {
 	const { server, devs: [a, b] } = world();
 	const id = "a".repeat(32), other = "b".repeat(32);

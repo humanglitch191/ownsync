@@ -102,6 +102,7 @@ const keyringKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, 
 
 export type Header = { kind: number; epoch: number; deviceId: Uint8Array };
 const HEADER_LEN = 23;
+export const ENVELOPE_OVERHEAD = HEADER_LEN + 12 + 16;
 
 export function parseHeader(envelope: Uint8Array): Header {
 	const r = new Reader(envelope);
@@ -166,7 +167,7 @@ export function unpackEntry(plaintext: Uint8Array): { docId: string; update: Uin
 
 const MIN_HISTORY_PLAINTEXT = 1024;
 const MAX_HISTORY_PLAINTEXT = 1024 * 1024;
-export const MAX_HISTORY_ENVELOPE = MAX_HISTORY_PLAINTEXT + HEADER_LEN + 12 + 16;
+export const MAX_HISTORY_ENVELOPE = MAX_HISTORY_PLAINTEXT + ENVELOPE_OVERHEAD;
 const historyDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function packHistory(note: string, t: number, text: string): Uint8Array | undefined {

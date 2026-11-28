@@ -82,6 +82,7 @@ export class Engine {
 	private link: Link | null = null;
 	private live = false; // caught up on this link
 	private sent = 0; // highest outbox ID sent on this link
+	private publishStarts = new Map<number, number>(); // publish ID → first outbox ID included for this document
 	private committedCursor = 0; // the cursor as last committed
 	private replayFrom: number | undefined; // a commit failed: read again from here once one works
 	private tail = new Map<DocId, number>();
@@ -210,6 +211,7 @@ export class Engine {
 		for (const path of this.opts.tableNotes.state?.byPath.keys() ?? []) if (path.startsWith(from + "/"))
 			this.diskRenamed(path, to + path.slice(from.length));
 	}
+
 
 	/** Load a note for an editor. Edits to the returned document are synced; remote edits appear in it. */
 	open(id: string): Promise<Y.Doc | undefined> {
@@ -352,6 +354,7 @@ export class Engine {
 			this.link = link;
 			this.live = false;
 			this.sent = 0;
+			this.publishStarts.clear();
 			link.send({ t: "subscribe", after: this.replayFrom ?? this.meta.cursor });
 			this.replayFrom = undefined;
 		});
@@ -395,16 +398,19 @@ export class Engine {
 				if (msg.seq > this.meta.cursor) this.setCursor(msg.seq);
 				this.live = true;
 			} else {
-				// One publish carries every edit to its document that was waiting, up to `id`.
+				// An earlier batch can still be unsent, e.g. if its sealed frame exceeded the limit.
+				const first = this.publishStarts.get(msg.id);
 				const doc = this.outbox.find((o) => o.id === msg.id)?.entry.doc;
-				if (doc === undefined) return;
+				if (first === undefined || doc === undefined) return;
+				const covered = (o: { id: number; entry: Entry }) => o.entry.doc === doc && o.id >= first && o.id <= msg.id;
 				if (this.opts.tableNotes.state?.notes.get(doc)?.firstTextPending
-					&& !this.outbox.some(o => o.entry.doc === doc && o.id > msg.id)) {
+					&& !this.outbox.some(o => o.entry.doc === doc && !covered(o))) {
 					const state = await this.state(doc);
 					if (state) await this.noteStep({t: "yjsUpdate", id: doc, docState: state, isFirstTextAck: true});
 				}
-				for (const o of this.outbox) if (o.entry.doc === doc && o.id <= msg.id) this.del(`out:${o.id}`);
-				this.outbox = this.outbox.filter((o) => !(o.entry.doc === doc && o.id <= msg.id));
+				for (const o of this.outbox) if (covered(o)) this.del(`out:${o.id}`);
+				this.outbox = this.outbox.filter(o => !covered(o));
+				this.publishStarts.delete(msg.id);
 				// The link is ordered, so everything before our own entry has already arrived.
 				if (msg.seq > this.meta.cursor) this.setCursor(msg.seq);
 				this.tail.set(doc, (this.tail.get(doc) ?? 0) + 1);
@@ -427,8 +433,8 @@ export class Engine {
 			for (const doc of [INDEX, ...ids]) {
 				const data = doc === INDEX ? Y.encodeStateAsUpdate(this.index) : await this.state(doc);
 				if (!data) continue;
+				if (await this.link.send({ t: "snapshot", doc, base: this.meta.cursor, data }) === false) return;
 				this.tail.set(doc, 0);
-				this.link.send({ t: "snapshot", doc, base: this.meta.cursor, data });
 			}
 			sent = true;
 		}).then(() => sent);
@@ -562,7 +568,7 @@ export class Engine {
 			}, wait);
 			return;
 		}
-		const groups = new Map<DocId, { id: number; kind: Entry["kind"]; data: Uint8Array[] }>();
+		const groups = new Map<DocId, { first: number; id: number; kind: Entry["kind"]; data: Uint8Array[] }>();
 		for (const o of this.outbox) {
 			if (this.oldAttachments.has(o.entry.doc)) continue;
 			if (o.id <= this.sent) continue;
@@ -571,10 +577,11 @@ export class Engine {
 				g.id = o.id;
 				if (o.entry.kind === "snapshot") g.kind = "snapshot";
 				g.data.push(o.entry.data);
-			} else groups.set(o.entry.doc, { id: o.id, kind: o.entry.kind, data: [o.entry.data] });
+			} else groups.set(o.entry.doc, { first: o.id, id: o.id, kind: o.entry.kind, data: [o.entry.data] });
 			this.sent = o.id;
 		}
 		for (const [doc, g] of groups) {
+			this.publishStarts.set(g.id, g.first);
 			this.link.send({ t: "publish", id: g.id, entry: { doc, kind: g.kind, data: g.data.length === 1 ? g.data[0]! : Y.mergeUpdates(g.data) } });
 			this.lastPublish = Date.now();
 		}

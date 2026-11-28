@@ -22,7 +22,7 @@ const MIN_SETUP_KEY = 12;
 
 // token: hex hash of the token this socket said hello with; null before hello. device: the short ID its status gave.
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
-type Session = { token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
+type Session = { multipart?: boolean; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
 // The existing BLOB column uses an empty blob for a note, outside the fixed-width version-tag space.
@@ -104,6 +104,7 @@ export class Vault extends DurableObject<Env> {
 	private name: string | null = null; // this vault's ID (32 hex), from the first request's URL
 	private deleted: boolean;
 	private migrated = false;
+	private multipart = false;
 	private migrationNeedsWrites?: number;
 	private migrationFailureDay?: number; // Best effort: reporting a failed write must not require another write.
 	// Today's counters for the dashboard's free-plan meter, kept in memory and written at most once a minute.
@@ -118,6 +119,7 @@ export class Vault extends DurableObject<Env> {
 		const exists = this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'auth'").toArray().length > 0;
 		if (exists) {
 			this.schema();
+			this.multipart = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'multipart'").toArray().length;
 			this.migrated = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'attachmentTable'").toArray().length;
 		}
 		this.head = exists ? this.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM entries").one().seq : 0;
@@ -148,6 +150,7 @@ export class Vault extends DurableObject<Env> {
 			});
 		} else this.sql.exec(files);
 		this.sql.exec(`
+			CREATE TABLE IF NOT EXISTS update_parts (session TEXT NOT NULL, part INTEGER NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY(session, part)) WITHOUT ROWID;
 			CREATE TABLE IF NOT EXISTS entries (seq INTEGER PRIMARY KEY, doc BLOB NOT NULL, snapshot INTEGER NOT NULL, envelope BLOB NOT NULL);
 			CREATE INDEX IF NOT EXISTS entries_doc ON entries (doc, seq);
 			CREATE TABLE IF NOT EXISTS auth (id INTEGER PRIMARY KEY CHECK (id = 0), token_hash BLOB NOT NULL);
@@ -229,7 +232,7 @@ export class Vault extends DurableObject<Env> {
 		if (req.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426, headers: { "X-Ownsync-Table": "1" } });
 		const { 0: client, 1: server } = new WebSocketPair();
 		this.ctx.acceptWebSocket(server);
-		server.serializeAttachment({ token: null, live: false } satisfies Session);
+		server.serializeAttachment({ token: null, live: false, multipart: new URL(req.url).searchParams.has("multipart") } satisfies Session);
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
@@ -458,18 +461,41 @@ export class Vault extends DurableObject<Env> {
 				// Held while it awaits the owner object, or the device's next frames would arrive before it is let in.
 				const refused = await this.ctx.blockConcurrencyWhile(() => this.admit(f.token, f.owner));
 				if (refused) return ws.close(refused, refused === CLOSE.notOwner ? "owner code needed" : "unauthorized");
-				this.cleanGenesisParts();
+				if (this.multipart && !session.multipart) return ws.close(CLOSE.updateNeeded, "update needed");
+				this.cleanAbandonedParts();
 				// History copies expire after 30 days even in a vault where nobody opens history.
 				this.dropHistory("WHERE at < ?", Date.now() - HISTORY_RETENTION_MS);
 				this.expireSnapshots(Date.now());
 				return ws.serializeAttachment({ ...session, token: this.token });
 			}
+			if (this.multipart && !session.multipart) return ws.close(CLOSE.updateNeeded, "update needed");
 			if (f.t === "table") {
+				if (session.multipart) ws.send(encodeServer({ t: "multipart", enabled: this.multipart }));
 				if (!session.table && (session.subscribed || session.live)) return ws.close(CLOSE.badMessage, "negotiate before subscribe");
 				if (!session.table) ws.serializeAttachment({ ...session, table: crypto.randomUUID() });
 				return ws.send(encodeServer({ t: "format", table: this.migrated }));
 			}
 			if (this.migrated && !session.table) return ws.close(CLOSE.updateNeeded, "update needed");
+			if (f.t === "enableMultipart") {
+				if (!this.migrated || !session.table || !session.multipart) return ws.close(CLOSE.badMessage, "multipart handshake required");
+				if (!this.multipart) {
+					this.write("INSERT INTO settings(key,value) VALUES ('multipart',1)");
+					this.multipart = true;
+					for (const peer of this.ctx.getWebSockets()) {
+						const s = peer.deserializeAttachment() as Session;
+						if (s.token && !s.multipart) peer.close(CLOSE.updateNeeded, "update needed");
+					}
+				}
+				return ws.send(encodeServer({ t: "multipart", enabled: true }));
+			}
+			if (f.t === "stageUpdate" || f.t === "finishUpdate") {
+				if (!this.multipart || !session.multipart || !session.table) return ws.close(CLOSE.badMessage, "multipart required");
+				if (f.t === "stageUpdate") {
+					this.write("INSERT INTO update_parts VALUES (?, ?, ?)", session.table, f.index, f.envelope);
+					if (!session.stagingUpdate) ws.serializeAttachment({ ...session, stagingUpdate: true });
+				} else this.finishUpdate(ws, session.table, f);
+				return ws.send(encodeServer({ t: "partStored" }));
+			}
 			if (f.t === "migrationEstimate") {
 				if (!session.table) return ws.close(CLOSE.badMessage, "table handshake required");
 				if (this.migrated) return ws.send(encodeServer({ t: "format", table: true }));
@@ -495,7 +521,7 @@ export class Vault extends DurableObject<Env> {
 				if (!session.table) return ws.close(CLOSE.badMessage, "table handshake required");
 				if (!this.migrated && session.migrationWrites === undefined)
 					return ws.send(encodeServer({ t: "migrationFailed", reason: "migration estimate required before staging" }));
-				if (f.t === "genesis" || f.part === 1) this.cleanGenesisParts();
+				if (f.t === "genesis" || f.part === 1) this.cleanAbandonedParts();
 				if (f.t === "genesis") return this.genesis(ws, session.table, f.base, f.rows, session.migrationWrites);
 				if (this.migrated) return ws.send(encodeServer({ t: "format", table: true }));
 				try {
@@ -556,11 +582,33 @@ export class Vault extends DurableObject<Env> {
 		}
 	}
 
+	// A partial upload never enters the subscription. Installation and compaction are one
+	// transaction, so a receiver can always replay the entire group from its durable cursor.
+	private finishUpdate(ws: WebSocket, session: string, f: Extract<ClientFrame, { t: "finishUpdate" }>) {
+		const { n, last } = this.sql.exec<{ n: number; last: number }>("SELECT count(*) n, max(part) last FROM update_parts WHERE session = ?", session).one();
+		if (!n || n !== f.count || last !== n - 1 || f.base > this.head) throw new Error("Incomplete note update");
+		const first = this.head + 1;
+		this.ctx.storage.transactionSync(() => {
+			this.write("INSERT INTO entries(seq,doc,snapshot,envelope) SELECT ? + part, ?, ?, envelope FROM update_parts WHERE session = ?", first, f.doc, Number(f.publish === null), session);
+			if (f.publish === null) this.write("DELETE FROM entries WHERE doc = ? AND seq <= ?", f.doc, f.base);
+			this.write("DELETE FROM update_parts WHERE session = ?", session);
+		});
+		this.head += n;
+		this.usage.lastActivity = Date.now();
+		ws.serializeAttachment({ ...ws.deserializeAttachment(), stagingUpdate: false });
+		if (f.publish !== null) {
+			ws.send(encodeServer({ t: "ack", id: f.publish, seq: this.head }));
+			for (const row of this.sql.exec<Row>("SELECT * FROM entries WHERE seq >= ? ORDER BY seq", first)) {
+				this.others(ws, { t: "entry", seq: row.seq, doc: f.doc, snapshot: false, envelope: new Uint8Array(row.envelope) });
+			}
+		}
+	}
+
 	private migrationFailed(ws: WebSocket, error: unknown) {
 		// Abandon only this attempt. The next attempt can start at part 1 even if
 		// there is no write budget left to delete its predecessor today.
 		ws.serializeAttachment({ ...ws.deserializeAttachment(), table: crypto.randomUUID(), migrationWrites: undefined });
-		this.cleanGenesisParts();
+		this.cleanAbandonedParts();
 		if (dailyWriteLimit(error)) {
 			this.migrationFailureDay = today();
 			return ws.send(encodeServer({ t: "migrationWriteFailed" }));
@@ -571,17 +619,18 @@ export class Vault extends DurableObject<Env> {
 		ws.send(encodeServer({ t: "migrationFailed", reason }));
 	}
 
-	private cleanGenesisParts() {
-		if (this.migrated) return;
+	private cleanAbandonedParts() {
+		if (this.migrated && !this.multipart) return;
+		const table = this.migrated ? "update_parts" : "genesis_parts";
 		const active = new Set(this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN)
 			.map(ws => (ws.deserializeAttachment() as Session).table));
-		for (const { session } of this.sql.exec<{ session: string }>("SELECT DISTINCT session FROM genesis_parts").toArray()) {
-			if (!active.has(session)) this.discardGenesisParts(session);
+		for (const { session } of this.sql.exec<{ session: string }>(`SELECT DISTINCT session FROM ${table}`).toArray()) {
+			if (!active.has(session)) this.discardParts(session, table);
 		}
 	}
 
-	private discardGenesisParts(session: string) {
-		try { this.write("DELETE FROM genesis_parts WHERE session = ?", session); }
+	private discardParts(session: string, table: "genesis_parts" | "update_parts") {
+		try { this.write(`DELETE FROM ${table} WHERE session = ?`, session); }
 		catch (e) { if (!dailyWriteLimit(e)) throw e; } // retry orphan cleanup on the next connection or attempt
 	}
 
@@ -747,8 +796,9 @@ export class Vault extends DurableObject<Env> {
 	// Complete the close handshake, or the client waits for it.
 	async webSocketClose(ws: WebSocket, code: number): Promise<void> {
 		// Last online is the Worker's own record of the connection, never the device's word.
-		const { device, table } = ws.deserializeAttachment() as Session;
-		if (table && !this.deleted && !this.migrated) this.discardGenesisParts(table);
+		const { device, table, stagingUpdate } = ws.deserializeAttachment() as Session;
+		if (table && stagingUpdate && !this.deleted) this.discardParts(table, "update_parts");
+		if (table && !this.deleted && !this.migrated) this.discardParts(table, "genesis_parts");
 		if (device && !this.deleted) this.write("UPDATE devices SET last_online = ? WHERE id = ?", Date.now(), device);
 		// The last device going: write the counts now, as the object may sleep before the next minute is up.
 		if (!this.deleted && this.ctx.getWebSockets().length <= 1) this.flush();
@@ -773,7 +823,7 @@ export class Vault extends DurableObject<Env> {
 		const bytes = encodeServer(frame);
 		for (const ws of this.ctx.getWebSockets()) {
 			const s = ws.deserializeAttachment() as Session;
-			if (ws !== from && s.live && s.token === this.token && (!this.migrated || s.table)) ws.send(bytes);
+			if (ws !== from && s.live && (!this.multipart || s.multipart) && s.token === this.token && (!this.migrated || s.table)) ws.send(bytes);
 		}
 	}
 
@@ -1037,7 +1087,7 @@ export class Vault extends DurableObject<Env> {
 	// Everything goes but a tombstone, so the vault can't be created again with an owner code and its devices
 	// are told it was deleted instead of being asked for one.
 	private async erase(): Promise<void> {
-		for (const table of ["entries", "auth", "records", "recovery", "chunks", "history", "snapshot_parts", "snapshots", "removed_snapshots", "devices", "usage", "usage_days", "vault_name", "versions", "version_chunks", "lists", "settings", "attachments", "attachment_answers", "genesis_parts"]) this.sql.exec(`DELETE FROM ${table}`);
+		for (const table of ["update_parts", "entries", "auth", "records", "recovery", "chunks", "history", "snapshot_parts", "snapshots", "removed_snapshots", "devices", "usage", "usage_days", "vault_name", "versions", "version_chunks", "lists", "settings", "attachments", "attachment_answers", "genesis_parts"]) this.sql.exec(`DELETE FROM ${table}`);
 		this.sql.exec("INSERT OR REPLACE INTO tombstone (id, at) VALUES (0, ?)", Date.now());
 		this.deleted = true;
 		this.token = null;

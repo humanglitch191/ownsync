@@ -69,7 +69,8 @@ export type ServerMsg =
 
 /** An open connection to the server. Messages arrive in order or the connection drops. */
 export interface Link {
-	send(msg: ClientMsg): void;
+	/** A transport that seals asynchronously reports whether the frame reached its socket. */
+	send(msg: ClientMsg): void | Promise<boolean>;
 }
 
 /** One version of an attachment's content. An attachment's document holds these (array "v"), not text. */

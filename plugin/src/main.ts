@@ -364,6 +364,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const editors = new Editors(this.app, engine, problem, (note, update) => transport.presence(note, update), this.deviceName);
 		const transport = new Transport(host, keys, engine, {
 			attachments: table,
+			onNotice: message => say(message),
 			tableCapable: async () => {
 				const r = await requestUrl({url:trimHost(host)+"/vault/"+vaultId,method:"GET",throw:false});
 				return Object.entries(r.headers).some(([k,v]) => k.toLowerCase() === "x-ownsync-table" && v === "1");

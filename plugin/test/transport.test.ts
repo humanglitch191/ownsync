@@ -1,6 +1,6 @@
 import { legacyFixture } from "./legacy-fixture";
 import type { Entry } from "../src/core/ports";
-import { decodeServer, encodeClient, type ClientFrame } from "../../server/src/wire";
+import { MAX_ENVELOPE, decodeServer, encodeClient, type ClientFrame } from "../../server/src/wire";
 // The sync engine through the real Worker (wrangler dev) and the real encryption: two and three devices
 // with in-memory vaults. What the fuzz test proves about the engine alone, this checks end to end.
 
@@ -405,4 +405,18 @@ test("the Worker's storage holds no note text, attachment content, file names, f
 		catch (e) { if ((e as { status?: number }).status !== 1) throw e; } // 1 = no match
 		assert.equal(hits, "", `found "${secret}" in ${hits}`);
 	}
+});
+
+test("an oversized note reaches a live peer and a fresh device across multipart catch-up pages", async () => {
+	const vault = "vault-large-note", a = await device("large-a", vault), b = await device("large-b", vault);
+	await Promise.all([a.link.connect(), b.link.connect()]);
+	await until([a.d, b.d], () => a.link.status === "synced" && b.link.status === "synced");
+	const text = "x".repeat(MAX_ENVELOPE) + "end";
+	a.d.write("Large.md", text);
+	await until([a.d, b.d], () => disk(b.d)["Large.md"] === text);
+	assert.equal(await a.d.engine!.snapshotAll(), true);
+	const c = await device("large-c", vault);
+	await c.link.connect();
+	await until([a.d, c.d], () => disk(c.d)["Large.md"] === text && c.link.status === "synced");
+	assert.deepEqual([...a.problems, ...b.problems, ...c.problems], []);
 });

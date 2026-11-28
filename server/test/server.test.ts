@@ -1366,3 +1366,38 @@ test("table paging resumes after the last row even when the reader changes a row
 		assert.equal(live.t === "row" && live.row.seq, count + 2);
 	} finally { db.close(); legacy.ws.close(); peer.ws.close(); }
 });
+
+test("multipart switches only on demand, ejects old receivers and installs complete snapshots atomically", async () => {
+	const v = vault(), tok = token(), old = await tablePeer(v, tok, false);
+	await budget(old, genesisWrites(0, 0, 0));
+	old.send({ t: "genesis", base: 0, rows: 0 });
+	assert.deepEqual(await old.next(), { t: "format", table: true });
+	const modern = async (enabled: boolean) => {
+		const peer = await connect(v + "?multipart", tok);
+		peer.send({ t: "table" });
+		assert.deepEqual(await peer.next(), { t: "multipart", enabled });
+		assert.deepEqual(await peer.next(), { t: "format", table: true });
+		return peer;
+	};
+	const a = await modern(false);
+	await old.catchUp(0);
+	assert.equal(await old.publish(doc(1), "old text"), 1);
+	a.send({ t: "enableMultipart" });
+	assert.deepEqual(await a.next(), { t: "multipart", enabled: true });
+	assert.equal(await old.closed, CLOSE.updateNeeded);
+	assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+	const stage = async (peer: typeof a, index: number, value: string) => {
+		peer.send({ t: "stageUpdate", index, envelope: bytes(value) });
+		assert.deepEqual(await peer.next(), { t: "partStored" });
+	};
+	await stage(a, 0, "interrupted");
+	a.ws.close(); await a.closed;
+	const b = await modern(true);
+	try {
+		assert.deepEqual((await b.catchUp(0)).got, ["1:1:u:old text"]);
+		await stage(b, 0, "first"); await stage(b, 1, "last");
+		b.send({ t: "finishUpdate", count: 2, doc: doc(1), base: 1, publish: null });
+		assert.deepEqual(await b.next(), { t: "partStored" });
+		assert.deepEqual((await b.catchUp(0)).got, ["2:1:S:first", "3:1:S:last"]);
+	} finally { b.ws.close(); }
+});
