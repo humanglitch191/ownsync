@@ -20,6 +20,7 @@ export interface SnapshotsHost {
 	onSnapshotSyncChange(callback: () => void): EventRef;
 	pathOf?(noteId: string): string | undefined;
 	noteAt?(path: string): string | undefined;
+	onSnapshotsReady?(open: () => void): void;
 }
 
 const HOUR = 60 * 60_000;
@@ -84,7 +85,7 @@ function noteCount(count: number): string {
 }
 
 function isNotePath(path: string, vault: Vault): boolean {
-	return /\.md$/i.test(path) && safeSnapshotPath(path, vault.configDir) && normalizePath(path) === path;
+	return path.endsWith(".md") && safeSnapshotPath(path, vault.configDir) && normalizePath(path) === path;
 }
 
 function noteTarget(plugin: SnapshotsHost, note: SnapshotNote): string | undefined {
@@ -526,16 +527,18 @@ export function installSnapshots(plugin: SnapshotsHost): void {
 		stopped = true;
 		modal?.close();
 	});
+	const openModal = () => {
+		const api = plugin.snapshots();
+		if (!api) return void say("Set up Ownsync to view vault snapshots.");
+		modal?.close();
+		const View = snapshotsModal();
+		modal = new View(plugin, api);
+		modal.open();
+	};
+	plugin.onSnapshotsReady?.(openModal);
 	plugin.addCommand({
 		id: "vault-snapshots",
 		name: "Vault snapshots",
-		callback: () => {
-			const api = plugin.snapshots();
-			if (!api) return void say("Set up Ownsync to view vault snapshots.");
-			modal?.close();
-			const View = snapshotsModal();
-			modal = new View(plugin, api);
-			modal.open();
-		},
+		callback: openModal,
 	});
 }

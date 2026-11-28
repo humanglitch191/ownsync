@@ -24,6 +24,7 @@ export interface HistoryHost {
 	addCommand(command: Command): unknown;
 	register(callback: () => void): void;
 	engine?(): DeletedNotesEngine | undefined;
+	onDeletedReady?(open: () => void): void;
 }
 
 type BackupClient = ReturnType<typeof createHistoryBackup>;
@@ -485,7 +486,7 @@ class History {
 }
 
 function isNote(file: unknown): file is TFile {
-	return file instanceof TFile && file.extension.toLowerCase() === "md";
+	return file instanceof TFile && file.path.endsWith(".md");
 }
 
 interface RestoreAction {
@@ -817,7 +818,7 @@ export function installHistory(plugin: HistoryHost, backup: ActiveBackup) {
 	}));
 	plugin.registerEvent(vault.on("rename", (file, from) => {
 		if (file instanceof TFolder) history.renamed(from, file.path, true);
-		else if (/\.md$/i.test(from)) {
+		else if (from.endsWith(".md")) {
 			if (isNote(file)) history.renamed(from, file.path, false);
 			else if (file instanceof TFile) history.removed(from, file);
 		} else changed(file);
@@ -854,6 +855,7 @@ export function installHistory(plugin: HistoryHost, backup: ActiveBackup) {
 		},
 	});
 	plugin.addCommand({ id: "recently-deleted-notes", name: "Recently deleted notes", callback: () => open() });
+	plugin.onDeletedReady?.(() => open());
 	plugin.registerEvent(workspace.on("file-menu", (menu, file) => {
 		if (isNote(file)) menu.addItem((item) => item.setTitle("Show history").setIcon("history").onClick(() => open(file)));
 	}));

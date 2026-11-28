@@ -135,3 +135,5 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 	top: calc(var(--safe-area-inset-top, 0px) + var(--size-4-2)); right: var(--size-4-3);
 	padding: 2px 4px; border-radius: 999px; background: var(--background-primary); border: 1px solid var(--background-modifier-border);
 }
+.ownsync-brake-list { max-height: 45vh; overflow-y: auto; margin-bottom: var(--size-4-3); }
+.ownsync-brake-list p { margin: var(--size-2-2) 0 var(--size-2-1); }

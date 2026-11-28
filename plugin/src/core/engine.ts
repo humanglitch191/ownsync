@@ -17,7 +17,7 @@ const PART_HASH = /^[0-9a-f]{64}$/i;
 const MAX_DELETED = 200, DELETED_DAYS = 30, DAY_MS = 24 * 60 * 60 * 1000;
 export interface EngineOptions {
 	tableNotes: NoteSession;
-	onBrake?(count: number, decide: (approved: boolean) => void): void;
+	onBrake?(count: number, decide: (approved: boolean) => void, items?: { path: string; incoming: boolean }[]): void;
 	noteDisk: DiskPort;
 	onNoteReady?(): void;
 	onNoteWork?(): void;
@@ -690,10 +690,24 @@ export class Engine {
 
 	private reviewDeletions(ids: string[]) {
 		if (!ids.length) return;
+		const { state, env } = this.opts.tableNotes;
+		const attachments = new Map((env.attachmentDeletes ?? []).map(d => [d.key, d]));
+		const items = ids.map(key => {
+			const parts = key.split("/");
+			if (parts[0] === "note" && parts[2]) {
+				const n = state?.notes.get(parts[2]);
+				const incoming = parts[1] === "remove";
+				const path = incoming ? (n?.diskPath ?? n?.row?.path ?? parts[2])
+					: (n?.change?.path ?? n?.row?.path ?? n?.diskPath ?? parts[2]);
+				return { path, incoming };
+			}
+			const att = attachments.get(key);
+			return { path: att?.path ?? parts[1] ?? key, incoming: att ? att.incoming : key.startsWith("remove/") };
+		});
 		this.opts.onBrake?.(ids.length, approve => {
 			void this.opts.tableNotes.input({ t: approve ? "brakeApproved" : "brakeDeclined", ids })
 				.then(() => this.opts.onNoteWork?.()).catch(err => this.opts.onProblem?.("reviewing deletions", err));
-		});
+		}, items);
 	}
 	reviewHeldDeletions(checking: boolean) {
 		const ids = this.opts.tableNotes.state?.brakePaused?.declinedIds;

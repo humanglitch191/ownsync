@@ -242,7 +242,7 @@ export interface StepEnv {
 	brake?: { minCount: number; minFraction: number };
 	catchingUp?: boolean;
 	announcedPaths?: ReadonlyMap<string, number>;
-	attachmentDeletes?: {key: string; incoming: boolean}[];
+	attachmentDeletes?: { key: string; incoming: boolean; path?: string }[];
 	attachmentTotalLive?: number;
 }
 

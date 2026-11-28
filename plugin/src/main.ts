@@ -20,6 +20,7 @@ import { renameEvent, visiblePath } from "./core/table/path";
 import { TableDisk } from "./tableDisk";
 import { TableSync } from "./tableSync";
 import { type Status, Transport } from "./transport";
+import { MAX_MARK } from "../../server/src/wire";
 
 type State = Status | "not set up" | "starting";
 const STATUS_ICON: Record<State, string> = {
@@ -77,6 +78,10 @@ export default class OwnsyncPlugin extends Plugin {
 	private ribbonEl!: HTMLElement;
 	private snapshotSyncEvents = new Events();
 	onStatusChange: (() => void) | null = null; // the open settings tab, if any
+	openDeleted?: () => void;
+	openSnapshotsModal?: () => void;
+	onDeletedReady = (open: () => void): void => { this.openDeleted = open; };
+	onSnapshotsReady = (open: () => void): void => { this.openSnapshotsModal = open; };
 
 	// The key ring lives in Obsidian's secret storage, not in the vault folder, so it never ends up in iCloud,
 	// Dropbox or git along with the notes.
@@ -150,6 +155,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.addCommand({ id: "review-held-deletions", name: "Review held deletions",
 			checkCallback: checking => this.session?.engine.reviewHeldDeletions(checking) ?? false });
 		this.addCommand({ id: "show-status", name: "Show sync status", callback: () => say(this.describe(), 10000) });
+		this.addCommand({ id: "clear-problems", name: "Clear sync problems", checkCallback: (checking) => this.problems.length > 0 && (checking || (this.clearProblems(), true)) });
 		// Phones suspend the app and drop its connection without telling it: reconnect when it comes back.
 		const wake = () => {
 			const transport = this.session?.transport;
@@ -372,7 +378,8 @@ export default class OwnsyncPlugin extends Plugin {
 		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
 		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
 			b => table.hash(b),(h,n) => table.suffix(h,n), "table/fs", problem);
-		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,this.settings.maxFileMB * 2 ** 20,problem);
+		const maxBytes = Math.min(this.settings.maxFileMB, MAX_MARK) * 2 ** 20;
+		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,maxBytes,problem);
 		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
 			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs", problem);
 		const engine = new Engine(store, {
@@ -381,9 +388,18 @@ export default class OwnsyncPlugin extends Plugin {
 			onLegacyNotePlacements: this.bindHistory,
 			tableNotes: table.notes,
 			onNoteWork: () => table.noteWork(),
-			onBrake: (count, decide) => {
+			onBrake: (count, decide, items = []) => {
 				const modal = new Modal(this.app);
 				modal.titleEl.setText(`This would delete ${count} files. Continue?`);
+				const list = modal.contentEl.createDiv({ cls: "ownsync-brake-list" });
+				const addGroup = (heading: string, entries: { path: string; incoming: boolean }[]) => {
+					if (!entries.length) return;
+					list.createEl("p", { text: heading, cls: "ownsync-lead" });
+					const ul = list.createEl("ul", { cls: "ownsync-steps" });
+					for (const e of entries) ul.createEl("li", { text: e.path });
+				};
+				addGroup("Deleted on another device (will remove here):", items.filter(i => i.incoming));
+				addGroup("Deleted on this device (will delete everywhere):", items.filter(i => !i.incoming));
 				const buttons = modal.contentEl.createDiv({cls: "modal-button-container"});
 				let approve = false;
 				buttons.createEl("button", {text: "Keep files"}).onclick = () => modal.close();
@@ -559,6 +575,7 @@ export default class OwnsyncPlugin extends Plugin {
 			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
 		}
 		this.app.saveLocalStorage("ownsync-owner-code", null);
+		this.problems = [];
 		await this.saveConnection(this.settings.host, "");
 	}
 
@@ -664,6 +681,12 @@ export default class OwnsyncPlugin extends Plugin {
 		this.setStatus(this.status);
 	}
 
+	clearProblems(): void {
+		if (!this.problems.length) return;
+		this.problems = [];
+		this.setStatus(this.status);
+	}
+
 	// About the vault's devices: stays on screen until dismissed.
 	private alert(message: string): void {
 		console.warn("[ownsync]", message);
@@ -707,6 +730,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		const showStatus = () => {
 			status.setDesc(`${plugin.describe()}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
+			if (plugin.problems.length) status.addButton((b) => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
 			if (STUCK.includes(plugin.status)) status.addButton((b) => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));
 		};
 		showStatus();
@@ -742,6 +766,11 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		const vault = async () => hex(await vaultIdOf(plugin.settings.vaultId)); // how the Worker and its dashboard know the vault
 		new Setting(containerEl).setName("History").setHeading();
 		new Setting(containerEl)
+			.setName("Recently deleted and snapshots")
+			.setDesc("Browse deleted files from the last 30 days, or inspect daily vault snapshots.")
+			.addButton((b) => b.setButtonText("Recently deleted").onClick(() => plugin.openDeleted?.()))
+			.addButton((b) => b.setButtonText("Vault snapshots").onClick(() => plugin.openSnapshotsModal?.()));
+		new Setting(containerEl)
 			.setName("Snapshots and history backup")
 			.setDesc("Daily vault snapshots and history backups on your Worker are set for the whole vault, in your Worker's dashboard. Every device of this vault follows them.")
 			.addButton((b) => b.setButtonText("Open dashboard").onClick(async () => openDashboard(plugin, `settings/${await vault()}`)));
@@ -775,7 +804,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 				.addText((t) => { t.inputEl.addClass("ownsync-narrow"); t.setValue(mb).onChange((v) => { mb = v.trim(); }); })
 				.addButton((b) => b.setButtonText("Save").onClick(async () => {
 					const n = Number(mb);
-					if (!(n > 0)) return void say("Enter a number of megabytes.");
+					if (!(n > 0) || n > MAX_MARK) return void say(`Enter a number between 1 and ${MAX_MARK} MB.`);
 					plugin.settings.maxFileMB = n;
 					await plugin.saveData(plugin.settings);
 					await plugin.restart();

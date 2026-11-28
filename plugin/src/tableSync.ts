@@ -324,7 +324,7 @@ export class TableSync {
 			await planDisk(d, this.disk, this.inputs, event, this.failedDownloads);
 		}
 		const counts = await d.change(s => {
-			const deletes: {key: string; incoming: boolean}[] = [];
+			const deletes: {key: string; incoming: boolean; path?: string}[] = [];
 			const live = new Set(s.local.keys());
 			for (const [file,row] of s.latest) {
 				const local = s.local.get(file);
@@ -334,12 +334,12 @@ export class TableSync {
 				if (!hash) continue;
 				const target = local.redundant && s.latest.get(local.redundant.target);
 				if (target?.deleted === null && target.bytes.h === hash && local.redundant?.hash === hash)
-					deletes.push({key: `remove/${file}/${target.seq}`, incoming: true});
+					deletes.push({key: `remove/${file}/${target.seq}`, incoming: true, path: local.path});
 				else if (row.deleted !== null && local.base.bytes?.h === hash)
-					deletes.push({key: `remove/${file}/${row.seq}`, incoming: true});
+					deletes.push({key: `remove/${file}/${row.seq}`, incoming: true, path: local.path});
 			}
 			for (const [file,p] of s.pending) if (p.request.t === "del" && p.acceptedDelete === undefined)
-				deletes.push({key: `del/${file}/${p.request.req}`, incoming:false});
+				deletes.push({key: `del/${file}/${p.request.req}`, incoming: false, path: s.local.get(file)?.path ?? s.latest.get(file)?.path});
 			return {attachmentTotalLive:live.size, attachmentDeletes:deletes};
 		});
 		Object.assign(this.notes.env, counts);
