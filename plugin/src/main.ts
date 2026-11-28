@@ -379,7 +379,13 @@ export default class OwnsyncPlugin extends Plugin {
 		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
 			b => table.hash(b),(h,n) => table.suffix(h,n), "table/fs", problem);
 		const maxBytes = Math.min(this.settings.maxFileMB, MAX_MARK) * 2 ** 20;
-		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,maxBytes,problem);
+		let waitingNotice: Notice | undefined;
+		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,maxBytes,problem, count => {
+			if (!count) { waitingNotice?.hide(); waitingNotice = undefined; return; }
+			const message = `Ownsync: ${count === 1 ? "1 file is" : count + " files are"} waiting for another device to re-seal ${count === 1 ? "its record" : "their records"}.`;
+			if (waitingNotice) waitingNotice.setMessage(message);
+			else waitingNotice = new Notice(message, 0);
+		});
 		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
 			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs", problem);
 		const engine = new Engine(store, {
@@ -513,6 +519,7 @@ export default class OwnsyncPlugin extends Plugin {
 		let stopping: Promise<void> | undefined;
 		const stop = (): Promise<void> => {
 			if (stopping) return stopping;
+			waitingNotice?.hide();
 			signal.removeEventListener("abort", onAbort);
 			for (const [owner, ref] of refs) owner.offref(ref);
 			refresh.cancel(); report.cancel();

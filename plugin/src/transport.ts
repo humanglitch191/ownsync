@@ -156,7 +156,7 @@ export class Transport {
 	/** Offers the Worker the record the keys want added. A rotation waits until this device has caught up: its snapshots must hold everything. */
 	offer(): void {
 		const p = this.keys.state.pending, ws = this.ws;
-		if (!p || !ws || !this.authed || p.number === this.offered || (p.tokenHash && this.status !== "synced")) return;
+		if (!p || !ws || !this.authed || p.number === this.offered || (p.tokenHash && (this.status !== "synced" || !this.opts.attachments.caughtUp))) return;
 		this.offered = p.number;
 		const { number, recovery, blob, tokenHash } = p;
 		ws.send(encodeClient(tokenHash ? { t: "rotate", number, tokenHash, recovery, blob } : { t: "append", number, recovery, blob }));
@@ -384,6 +384,7 @@ export class Transport {
 	private async records(ws: WebSocket): Promise<void> {
 		const batch = this.batch;
 		this.batch = [];
+		const priorEpoch = this.keys.epoch;
 		await this.keys.receive(batch);
 		if (ws !== this.ws) return;
 		if (!this.keys.state.pending?.tokenHash && this.held.length) {
@@ -431,6 +432,7 @@ export class Transport {
 			else this.opts.onProblem?.("migration",new Error("Update your Worker to start vault migration"));
 		}
 		this.offer();
+		if (this.keys.epoch !== priorEpoch) this.opts.attachments.noteWork();
 		if (k.resnapshot && this.status === "synced") await this.resnapshot();
 	}
 

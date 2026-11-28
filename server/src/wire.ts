@@ -5,8 +5,8 @@
 // Table-capable peers send table immediately after hello and receive format. A migration stages
 // rows numbered from 1 on that connection and commits genesis(base, rows) at the legacy head.
 // Table versions on the wire are the opaque storage tags used by vput.
-// A presence byte precedes a version tag in a row or set; absent means note. Note del carries a
-// sealed replacement record with the deleting device's state vector. File and request IDs are
+// A presence byte precedes a version tag in a row or set; absent means note. A del carries a
+// sealed tombstone (recordless on 0.2.6 attachments). Reseal replaces only the sealed record. File and request IDs are
 // 16 bytes each. A zero set base means create. stageRow, set and restore prefix the payload with a scoped count or a legacy marker. since/tableMore/tableSynced have their own cursor.
 //
 // device → Worker
@@ -55,6 +55,7 @@ export type AttachmentRow = {
 };
 
 export type AttachmentMutation =
+	| { t: "reseal"; req: Uint8Array; file: Uint8Array; base: number; record: Uint8Array }
 	| { t: "del"; req: Uint8Array; file: Uint8Array; base: number; record?: Uint8Array }
 	| { t: "restore"; req: Uint8Array; file: Uint8Array; base: number; expectedChunks: number | null; pathkey: Uint8Array; record: Uint8Array }
 	| { t: "set"; req: Uint8Array; file: Uint8Array; base: number | null; expectedChunks: number | null; version: Uint8Array | null; pathkey: Uint8Array; record: Uint8Array };
@@ -132,7 +133,7 @@ export const TAG_BYTES = 32;
 export const MAX_MARK = 1024;
 export const MARK = { retired: 1, current: 2, last: 4, deleted: 8, start: 16 } as const;
 
-const CLIENT = { hello: 1, subscribe: 2, publish: 3, snapshot: 4, live: 5, fetch: 6, append: 7, rotate: 8, put: 9, get: 10, status: 11, vput: 12, mark: 13, table: 14, since: 15, set: 16, del: 17, restore: 18, stageRow: 19, genesis: 20, forget: 21, stagePart: 23, migrationEstimate: 24, enableMultipart: 25, stageUpdate: 26, finishUpdate: 27 } as const;
+const CLIENT = { hello: 1, subscribe: 2, publish: 3, snapshot: 4, live: 5, fetch: 6, append: 7, rotate: 8, put: 9, get: 10, status: 11, vput: 12, mark: 13, table: 14, since: 15, set: 16, del: 17, restore: 18, stageRow: 19, genesis: 20, forget: 21, stagePart: 23, migrationEstimate: 24, enableMultipart: 25, stageUpdate: 26, finishUpdate: 27, reseal: 28 } as const;
 const SERVER = { entry: 16, more: 17, synced: 18, ack: 19, live: 20, record: 21, records: 22, stored: 24, chunk: 25, missing: 26, marked: 27, format: 28, row: 29, tableMore: 30, tableSynced: 31, ok: 32, refused: 33, stagedPart: 34, forgotten: 35, migrationWriteFailed: 37, migrationFailed: 38, migrationBudget: 39, multipart: 40, partStored: 41 } as const;
 
 /** Legacy messages retain their original limit. A table record has additional fixed fields
@@ -243,6 +244,7 @@ export function encodeClient(f: ClientFrame): Uint8Array {
 		case "table": return build(CLIENT.table);
 		case "since": return build(CLIENT.since, [8, f.after]);
 		case "set": return build(CLIENT.set, chunkDeclaration(f.expectedChunks), id(f.req), id(f.file), [8, f.base ?? 0], versionField(f.version), f.pathkey, f.record);
+		case "reseal": return build(CLIENT.reseal, id(f.req), id(f.file), [8, f.base], f.record);
 		case "del": return build(CLIENT.del, id(f.req), id(f.file), [8, f.base], ...(f.record ? [f.record] : []));
 		case "restore": return build(CLIENT.restore, chunkDeclaration(f.expectedChunks), id(f.req), id(f.file), [8, f.base], f.pathkey, f.record);
 		case "hello": return f.owner ? build(CLIENT.hello, f.token, f.owner) : build(CLIENT.hello, f.token);
@@ -279,6 +281,7 @@ export function decodeClient(bytes: Uint8Array): ClientFrame {
 		case CLIENT.table: return r.end({ t: "table" });
 		case CLIENT.since: return r.end({ t: "since", after: r.seq() });
 		case CLIENT.set: return { t: "set", expectedChunks: r.expectedChunks(), req: r.take(DOC_TAG_BYTES), file: r.take(DOC_TAG_BYTES), base: r.seq() || null, version: r.bool() ? r.take(TAG_BYTES) : null, pathkey: r.take(TAG_BYTES), record: r.record() };
+		case CLIENT.reseal: return { t: "reseal", req: r.take(DOC_TAG_BYTES), file: r.take(DOC_TAG_BYTES), base: r.seq(), record: r.record() };
 		case CLIENT.del: {
 			const req = r.take(DOC_TAG_BYTES), file = r.take(DOC_TAG_BYTES), base = r.seq();
 			const record = r.rest();

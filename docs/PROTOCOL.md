@@ -97,7 +97,7 @@ conflict suffix  = hex(HMAC(name key, "ownsync/conflict-suffix\0" | h(32) | u32 
 - The conflict suffix names an attachment's conflict copy: `<name> (conflict <suffix>)<.ext>`, where `h` is the copy's content hash (below) as 32 bytes. `counter` is left out entirely when it is 0. A device tries 0, then 1, 2 … while the name is taken, so two devices holding the same bytes pick the same name. There is no test vector for it yet.
 - A note's conflict copy is named from the note it was copied from: `<name> (conflict <first 6 hex of that note's ID>).md`, applied again while the name is taken. A copy made after a crash with an open editor is `<name> (recovered <first 6 hex>).md`, then `(recovered <first 6 hex> 2)` and so on.
 
-**Attachment record (kind 8).** JSON `{ path, bytes, mtime }`. `mtime` is the file's modification time in milliseconds, or `null`. `bytes` is the version, `{ h, n, c, u, s }`:
+**Attachment record (kind 8).** JSON `{ path, bytes, mtime, deleted }`. The boolean `deleted` must match the presence of the outer deletion timestamp, including on genesis and restore. `mtime` is the file's modification time in milliseconds, or `null`. `bytes` is the version, `{ h, n, c, u, s }`:
 
 - `h`: the chunk name formula applied to the whole content (`hex`), which identifies the content;
 - `n`: the size in bytes;
@@ -121,7 +121,7 @@ A device whose copy of the document holds anything outside that (an update `Y.sn
 - for an attachment, the version tag of `bytes.u` equals the row's `version`; `h` and every name in `c` are 64 hex characters, `n` is a non-negative integer, `u` is a non-empty string, `s` is absent or `1`, and the path doesn't end in `.md`;
 - for a note, the path ends in `.md` and has no `\` and no empty, `.` or `..` segment; `id` is hex; a live row carries neither `snapshot` nor `vector`, a deleted one exactly one, which must decode.
 
-`seq` and `deleted` are the Worker's and are not sealed. Nothing in a record names its `seq`, so a Worker could serve an earlier record of the same file with the path key and version it had then; it can't alter one or move it to another file. A record is sealed under the epoch current when it was made, and one not yet accepted is sealed again after a rotation. Records already stored are not re-sealed: a device opens them with that epoch's key from its key ring, as it does chunks. `vectors.json` `tableEnvelope` is a kind-8 envelope of the vector plaintext with the vector `docId` standing for `file`.
+The Worker assigns the sequence and deletion time. The sealed record authenticates the deletion state. Within an accepted epoch the Worker can replay an earlier record of the same file together with its matching outer fields. `vectors.json` `tableEnvelope` is a kind-8 envelope of the vector plaintext with the vector `docId` standing for `file`.
 
 **Attachment rules.**
 
@@ -233,7 +233,9 @@ wrap = ePub(65) | SEAL(key, 0, VMK_new, info)                      113 bytes
 - **Old epochs are rejected.** Once a device accepts epoch e+1, it rejects every update, snapshot and presence envelope with epoch ≤ e. That includes a device that was just paired or is catching up: it loads the e+1 snapshot, then the e+1 log.
 - **Why the snapshot, not the server's `seq`.** A cut-off based on the server's sequence number (accept old-epoch entries stored before the rotation) would rely on the server. A removed device still holds `VMK_e`, so with the server's help it could write an epoch-e update and have it stored under an old `seq`. The snapshot is sealed under the new key, so the server can't fake it.
 - **No edits lost.** Edits other devices made under epoch e that the rotating device hadn't seen are not in the snapshot. As built, each device, on accepting the new epoch and catching up, sends a snapshot of every document under e+1 (a superset of the difference), and seals any unacknowledged pending updates under e+1 when it resends them. Envelopes are always sealed under the epoch current at sealing time.
-- **Chunks and table records are the exception.** Attachment chunks keep their epoch and stay readable through the key ring. That is safe because an attachment record names each chunk, and a device checks that a downloaded chunk's plaintext hashes to its name. Table records keep their epoch too (see "File table"): the Worker holds one record per file and nothing re-seals them, so a device accepts a record under any epoch in its key ring. Unlike updates, old-epoch records are therefore not rejected: a removed device working with the Worker could seal a new record under an epoch it still holds and have devices accept it. This is not defended against.
+- **Chunks.** Attachment chunks keep their epoch. Each downloaded chunk must match the name in the authenticated attachment record.
+- **File rows.** On catch-up, live delivery, and refusal, devices apply records sealed under the current epoch. An old record leaves the last applied state in place. An unknown file stays hidden and its path key stays reserved. After both subscriptions catch up, devices re-seal previously applied rows and acknowledged local proposals using the exact accepted sequence. A stale base returns the latest row. User requests take priority. A storage or daily-budget refusal pauses background work until a later connection. Progress survives restart and a further rotation.
+- **Upgrade and recovery.** A 0.2.6 attachment record lacks the authenticated deletion bit. An upgrading device can re-seal its own previously applied row at its original sequence. During recovery alone, the device accepts older epochs and uses the Worker's deletion flag for records missing the bit. A hostile Worker and a holder of an old key can therefore supply forged rows during recovery. A device held back before learning of a rotation can also accept an old-key forgery and later re-seal it.
 - Compaction may delete epoch-e log entries and snapshots once the e+1 snapshot is stored.
 - A device that learns of a newer epoch than it can decrypt (a record exists, but no wrap for it arrives) stops publishing and alerts the user. This is a partial defence against a server holding back a rotation.
 
@@ -241,7 +243,7 @@ wrap = ePub(65) | SEAL(key, 0, VMK_new, info)                      113 bytes
 
 Binary WebSocket frames, `u8 type | fields`, implemented for both sides in `server/src/wire.ts`. The log frames are listed in that file's header: `hello`, `subscribe`, `publish`, `snapshot`, `live`, `fetch`, `append`, `rotate`, `status` from a device; `entry`, `more`, `synced`, `ack`, `live`, `record`, `records` from the Worker. The Worker's rules are in `DESIGN.md` section 3.
 
-A connection starts with `fetch` (from the head's number, so the device sees whether the server still holds its head), takes in the records, then sends `hello` with the token of the epoch it is now in, and `append` or `rotate` if it has a record to add. A rotation is sent only once the device is caught up. `table` follows `hello` (below).
+A connection starts with `fetch` (from the head's number, so the device sees whether the server still holds its head), takes in the records, then sends `hello` with the token of the epoch it is now in, and `append` or `rotate` if it has a record to add. A rotation is sent only after the device catches up on both the text log and the file table. `table` follows `hello` (below).
 
 **Chunks.** `vput` (12) is `tag(32) | name(32) | envelope`: a version tag, a scoped chunk name and a kind-4 envelope of at most `MAX_CHUNK` + 64 bytes. The Worker records the name under the tag only if this `vput` stored the chunk or the name is already under that tag, and answers `stored` (24) `name(32)`; otherwise `missing` (26) `name(32)`. A version has at most 1,024 chunks. `get` (10) `name(32)` is answered with `chunk` (25) `name(32) | envelope` or `missing`. Chunks are not log entries: catch-up never carries them. `put` (9) and `mark` (13) belong to 0.2.x devices; a migrated vault refuses `mark`.
 
@@ -253,8 +255,9 @@ A connection starts with `fetch` (from the head's number, so the device sees whe
 
 ```
 set      (16)  chunks | req(16) | file(16) | u64 base | u8 hasVersion | version(32, if 1) | pathkey(32) | record
-del      (17)  req(16) | file(16) | u64 base | record (notes only)
+del      (17)  req(16) | file(16) | u64 base | record
 restore  (18)  chunks | req(16) | file(16) | u64 base | pathkey(32) | record
+reseal   (28)  req(16) | file(16) | u64 base | record
 ok       (32)  req(16) | u64 seq
 refused  (33)  req(16) | u8 missing | row (may be absent)
 forget   (21)  req(16)
@@ -264,8 +267,9 @@ forgotten(35)  req(16)
 - `set` creates a file (`base` 0), or changes a live row's path, version or both. `del` deletes a live row. `restore` makes a deleted row live again at `pathkey`, with the version it had.
 - `base` must equal the row's current `seq` (0: no such row yet). Otherwise the answer is `refused` with the row as it now is.
 - `set` and `restore` are refused with the other row if another live row holds `pathkey`.
-- A row never changes between note and attachment. A note's `set` and `restore` carry no `version` and `chunks = 0`; its `del` carries the tombstone record, which replaces the row's record. An attachment's `del` carries no record and the row keeps the one it had.
+- A row never changes between note and attachment. A note's `set` and `restore` carry no `version` and `chunks = 0`; its `del` carries the tombstone record, which replaces the row's record. An attachment's `del` carries a freshly sealed record with `deleted = true`. A 0.2.6 device sending a recordless attachment deletion receives close code 4005 (`updateNeeded`). The row stays as it was.
 - For an attachment, `chunks` declares how many chunks `version` has, and every one must be stored under its tag, or the answer is `refused` with `missing = 1`: after a `set` the device uploads them again, after a `restore` it reports that the file is no longer stored. A change the Worker couldn't store is answered the same way. `chunks = 0` on an attachment means a version from before 0.2.0 that the row already holds, as in a rename.
+- A `reseal` on a live or deleted row replaces only its record and sequence. It preserves the path key, version, deletion time and version retirement, including after chunk cleanup. For this request a storage or budget refusal carries `missing = 1`.
 - A `set` on a deleted row is accepted only for an attachment with a new version, which brings it back with that content. A deleted note is refused: it returns only by `restore`.
 - `ok` carries the row's new `seq`. The Worker keeps each `ok` and sends it again if the same `req` arrives again, so a lost answer is never taken for a refusal. A refusal is not kept: the request is judged again on a retry. Once a device has recorded an `ok`, it sends `forget`, and the Worker drops the answer and replies `forgotten`.
 - A `refused` whose row is another file's means the path is taken; one with no row means the file doesn't exist.
@@ -343,4 +347,3 @@ After the complete upload is acknowledged, the sender records `{ day, epoch, par
 
 - Fixed size padding for sync envelope kinds.
 - A test vector for the conflict suffix.
-- Rejecting table records sealed under an old epoch (see "After a rotation").

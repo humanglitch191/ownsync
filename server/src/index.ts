@@ -529,13 +529,20 @@ export class Vault extends DurableObject<Env> {
 				} catch (e) { return this.migrationFailed(ws, e); }
 				return ws.send(encodeServer({ t: "stagedPart", seq: f.part }));
 			}
-			if (f.t === "forget" || f.t === "since" || f.t === "set" || f.t === "del" || f.t === "restore") {
+			if (f.t === "forget" || f.t === "since" || f.t === "set" || f.t === "del" || f.t === "restore" || f.t === "reseal") {
 				if (!session.table || !this.migrated) return ws.close(CLOSE.badMessage, "attachment table required");
 				if (f.t === "forget") {
 					this.write("DELETE FROM attachment_answers WHERE req = ?", f.req);
 					return ws.send(encodeServer({ t: "forgotten", req: f.req }));
 				}
 				if (f.t === "since") return this.since(ws, session, f.after);
+				if (f.t === "reseal") {
+					let available = 0;
+					try { available = LIMITS.rowsWrittenPerDay - await owner(this.env).otherVaultWritesToday(this.name!); }
+					catch { /* No usage reading: defer background writes. Replays still get their answer. */ }
+					if (this.deleted || session.token !== this.token) return ws.close(CLOSE.unauthorized, "unauthorized");
+					return this.changeAttachment(ws, f, available);
+				}
 				return this.changeAttachment(ws, f);
 			}
 			if (f.t === "subscribe") return this.subscribe(ws, session, f.after);
@@ -716,14 +723,24 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	// Keep a success until its device durably records it. A refused request can still apply on retry.
-	private changeAttachment(ws: WebSocket, f: AttachmentMutation): void {
+	private changeAttachment(ws: WebSocket, f: AttachmentMutation, available = Infinity): void {
+		const current = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE file = ?", f.file).toArray()[0];
+		if (f.t === "del" && !f.record && current?.version.byteLength)
+			return ws.close(CLOSE.updateNeeded, "update needed for attachment deletion");
 		const replay = this.sql.exec<{ answer: ArrayBuffer }>("SELECT answer FROM attachment_answers WHERE req = ?", f.req).toArray()[0];
 		if (replay) return ws.send(replay.answer);
-		let changed: AttachmentRow | undefined;
-		const current = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE file = ?", f.file).toArray()[0];
+		let changed: AttachmentRow | undefined, resealWrites = 0;
 		const refused = (r = current, missing = false): AttachmentAnswer => ({ t: "refused", req: f.req, row: r ? attachmentRow(r) : null, missing });
 		const apply = (): AttachmentAnswer => {
 			if ((current?.seq ?? null) !== f.base) return refused();
+			const seq = this.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM attachments").one().seq;
+			if (f.t === "reseal") {
+				if (!current) return refused();
+				if (this.rowsWrittenToday() >= available) return refused(current, true);
+				resealWrites = this.sql.exec("UPDATE attachments SET record = ?, seq = ? WHERE file = ?", f.record, seq, f.file).rowsWritten;
+				changed = { ...attachmentRow(current), record: f.record, seq };
+				return { t: "ok", req: f.req, seq };
+			}
 			if (f.t !== "del") {
 				const occupant = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE pathkey = ? AND deleted IS NULL AND file != ?", f.pathkey, f.file).toArray()[0];
 				if (occupant) return refused(occupant);
@@ -733,15 +750,14 @@ export class Vault extends DurableObject<Env> {
 			const version = f.t === "set" ? f.version : storedVersion(current!.version);
 			const note = version === null;
 			if (current && note !== (current.version.byteLength === 0)) return refused();
-			if (f.t === "del" && note !== !!f.record) return refused();
+			if (!f.record) return refused();
 			if (f.t !== "del" && note && f.expectedChunks !== null) return refused();
 			const sameVersion = !!current && (note || toHex(version) === toHex(current.version));
 			if (f.t === "set" && current?.deleted != null && sameVersion) return refused();
 			if (f.t !== "del" && version !== null && !this.hasAttachmentChunks(version, f.expectedChunks, sameVersion)) return refused(current, true);
 			const now = Date.now();
-			const seq = this.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM attachments").one().seq;
 			changed = { seq, file: f.file, version, pathkey: f.t === "del" ? new Uint8Array(current!.pathkey) : f.pathkey,
-				record: f.record ?? new Uint8Array(current!.record), deleted: f.t === "del" ? now : null };
+				record: f.record, deleted: f.t === "del" ? now : null };
 			this.write("INSERT INTO attachments(file, version, pathkey, record, deleted, seq) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(file) DO UPDATE SET version=excluded.version, pathkey=excluded.pathkey, record=excluded.record, deleted=excluded.deleted, seq=excluded.seq",
 				changed.file, changed.version ?? NO_VERSION, changed.pathkey, changed.record, changed.deleted, seq);
 			if (!note && current && current.deleted === null && (f.t === "del" || !sameVersion)) {
@@ -756,12 +772,21 @@ export class Vault extends DurableObject<Env> {
 		try {
 			answer = this.ctx.storage.transactionSync(() => {
 				const outcome = apply(), bytes = encodeServer(outcome);
-				if (outcome.t === "ok") this.write("INSERT INTO attachment_answers(req, answer) VALUES (?, ?)", f.req, bytes);
+				if (outcome.t === "ok") {
+					const insert = "INSERT INTO attachment_answers(req, answer) VALUES (?, ?)";
+					if (f.t === "reseal") {
+						const answerWrites = this.sql.exec(insert, f.req, bytes).rowsWritten;
+						resealWrites += answerWrites;
+						// Reserve room to forget the answer. A refusal rolls back both writes.
+						if (this.rowsWrittenToday() + resealWrites + answerWrites > available) throw new Error("daily row write limit");
+					} else this.write(insert, f.req, bytes);
+				}
 				return bytes;
 			});
 		} catch {
 			return ws.send(encodeServer(refused(current, true)));
 		}
+		if (resealWrites) this.count(0, resealWrites);
 		ws.send(answer);
 		if (changed) {
 			this.usage.lastActivity = Date.now();

@@ -127,6 +127,21 @@ test("a notes-only device catches up across its excluded config path without tou
 	assert.equal((await store.get<Row>("table/latest/" + row.file))?.path, row.path);
 });
 
+test("the attachment record authenticates live and deleted state, including genesis tombstones", async () => {
+	const { TableSync } = await import("../src/tableSync");
+	const { Files, Memory } = await import("./table-sim");
+	const keys = { vmk: key, epoch: 0, vaultId: key.slice(0,16), me: { id: key.slice(0,16) }, keyFor: () => key, state: {} };
+	for (const state of ["live", "deleted", "date at commit"]) {
+		const deleted = state === "live" ? null : 123;
+		const table = new TableSync(new Memory(), keys as never, new Files(), () => true, false, 0, () => {});
+		await table.connect(async () => assert.fail());
+		const row = await table.wireRow({ file: "01".repeat(16), path: "a.bin", bytes: ref(1), mtime: null, seq: 1,
+			deleted: state === "date at commit" ? null : deleted, dateAtCommit: state === "date at commit" || undefined });
+		await table.row({ ...row, deleted });
+		await assert.rejects(table.row({ ...row, seq: 2, deleted: deleted === null ? 123 : null }), /deletion flag/);
+	}
+});
+
 test("the sync driver reports a repeated settlement state and retries on new input", async () => {
 	const { TableSync } = await import("../src/tableSync");
 	const { Files, Memory } = await import("./table-sim");

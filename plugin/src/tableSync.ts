@@ -6,7 +6,7 @@ import * as Y from "yjs";
 import type { NoteRow } from "./core/table/notes";
 import type { VaultKeys } from "./keys";
 import type { Ref, Store } from "./core/ports";
-import { TableDevice, catchUp, conflictSuffix, packRequest, restore, type Answer, type RecordData, type Row } from "./core/table/device";
+import { TableDevice, applyRow, catchUp, conflictSuffix, packRequest, restore, type Answer, type RecordData, type Row } from "./core/table/device";
 import { executeIntent, planDisk, type DiskInputs, type DiskPort, type Event } from "./core/table/disk";
 import type { Engine } from "./core/engine";
 import { NoteSession } from "./core/table/noteSession";
@@ -16,15 +16,33 @@ import { visiblePath } from "./core/table/path";
 
 class ExcludedRow extends Error {}
 
+type TrustedRow = Row | NoteRow;
+type Reseal = { req: string; row: TrustedRow; epoch: number };
+type WaitingRow = { seq: number; pathkey: string; deleted: number | null };
+function proposedNote(doc: string, p: NoteRequest, seq: number, deleted: number | null): NoteRow {
+	const deletion = p.action === "del" && p.change.t === "del" ? p.change : undefined;
+	return { kind: "note", id: doc, file: p.file, path: p.path, seq, deleted,
+		...(deletion ? { vector: deletion.vector, snapshot: deletion.snapshot } : {}) };
+}
+
 type Ask = (packet: Uint8Array, matches: (f: ServerFrame) => boolean) => Promise<ServerFrame>;
 const id = () => hex(randomBytes(16));
 const validHash = (h: unknown) => typeof h === "string" && /^[a-f0-9]{64}$/.test(h);
 export class TableSync {
 	readonly notes: NoteSession;
 	private device?: TableDevice;
+	private opening?: Promise<void>;
 	private ask?: Ask;
 	private synced = false;
 	private initialized = false;
+	private waiting = new Map<string, WaitingRow>();
+	private waitingKeys = new Map<string, Set<string>>();
+	private observedNotePaths = new Map<string, string>(); // path key to a local name, only while rows are withheld
+	private reservedNotes = new Set<string>();
+	private reportedWaiting = 0;
+	private scanEpoch?: number;
+	private candidates = new Set<string>();
+	private resealPaused = false;
 	private startup = true;
 	private attachmentsDirty = true;
 	private pendingAttachmentDrain = true;
@@ -32,7 +50,8 @@ export class TableSync {
 	private inputs: DiskInputs;
 	private key?: Promise<Uint8Array>;
 	constructor(private store: Store, private keys: VaultKeys, private disk: DiskPort, allowed: (p: string) => boolean,
-		attachments: boolean, maxFileSize: number, private problem: (what: string, err: unknown) => void) {
+		attachments: boolean, maxFileSize: number, private problem: (what: string, err: unknown) => void,
+		private waitingNotice?: (count: number) => void) {
 		this.notes = new NoteSession(store);
 		this.notes.beforeInventory = async () => {
 			if (this.attachmentsDirty || this.notes.env.attachmentTotalLive === undefined) await this.planAttachments({kind:"settle"});
@@ -52,7 +71,7 @@ export class TableSync {
 					// unscoped version must be verified and uploaded as a new version.
 					return ref.s ? ref : await this.stageBytes(await this.fetch(ref), ref.h);
 				} catch (err) { this.problem("recovering " + path, err); }
-			}, pack: r => packRequest(r, { pathkey: p => this.pathkey(p), version: r => this.version(r), seal: (f, d) => this.seal(f, d) })
+			}, pack: r => packRequest(r, { pathkey: p => this.pathkey(p), version: r => this.version(r), seal: (f, d, deleted) => this.seal(f, d, deleted) })
 		};
 	}
 	private async stageBytes(bytes: Uint8Array, expected: string) {
@@ -77,14 +96,14 @@ export class TableSync {
 		if (this.keys.state.pending?.tokenHash) throw new Error("Waiting for vault key rotation");
 		return sealEnvelope({ docId, kind, plaintext, vmk: this.keys.vmk, epoch: this.keys.epoch, vaultId: this.keys.vaultId, deviceId: this.keys.me.id });
 	}
-	private seal(file: string, { path, bytes, mtime }: RecordData) {
-		return this.envelope(unhex(file), KIND.attachmentRecord, new TextEncoder().encode(JSON.stringify({ path, bytes, mtime })));
+	private seal(file: string, { path, bytes, mtime }: RecordData, deleted: boolean) {
+		return this.envelope(unhex(file), KIND.attachmentRecord, new TextEncoder().encode(JSON.stringify({ path, bytes, mtime, deleted })));
 	}
 	async wireRow(r: GenesisRow): Promise<AttachmentRow> {
-		return { file: unhex(r.file), version: await this.version(r.bytes), pathkey: await this.pathkey(r.path), record: await this.seal(r.file, r), deleted: r.deleted, seq: r.seq };
+		return { file: unhex(r.file), version: await this.version(r.bytes), pathkey: await this.pathkey(r.path), record: await this.seal(r.file, r, !!r.dateAtCommit || r.deleted !== null), deleted: r.deleted, seq: r.seq };
 	}
 	async wireNote(row: NoteRow): Promise<AttachmentRow> {
-		const { file, seq, deleted, ...record } = row;
+		const { file, seq, deleted, epoch: _epoch, ...record } = row;
 		return { file: unhex(file), version: null, seq, deleted, pathkey: await this.pathkey(row.path),
 			record: await this.envelope(unhex(file), KIND.noteRecord, new TextEncoder().encode(JSON.stringify(record))) };
 	}
@@ -102,14 +121,14 @@ export class TableSync {
 			(f.deleted === null ? vector !== undefined || snapshot !== undefined : (vector === undefined) === (snapshot === undefined))) throw new Error("Invalid note record");
 		if (snapshot !== undefined) Y.decodeSnapshot(Uint8Array.from(atob(snapshot), c => c.charCodeAt(0)));
 		if (vector !== undefined) Y.decodeStateVector(Uint8Array.from(atob(vector), c => c.charCodeAt(0)));
-		return { kind, path, id, ...(vector === undefined ? {} : { vector }), ...(snapshot === undefined ? {} : { snapshot }), seq: f.seq, file: hex(f.file), deleted: f.deleted };
+		return { kind, path, id, epoch: opened.epoch, ...(vector === undefined ? {} : { vector }), ...(snapshot === undefined ? {} : { snapshot }), seq: f.seq, file: hex(f.file), deleted: f.deleted };
 	}
 
-	private async openRow(f: AttachmentRow): Promise<Row> {
+	private async openRow(f: AttachmentRow): Promise<Row | undefined> {
 		if (f.version === null) throw new Error("Expected an attachment row");
 		const opened = await openEnvelope(f.record, this.keys.vaultId, f.file, this.keys.keyFor);
 		if (opened.kind !== KIND.attachmentRecord) throw new Error("Invalid attachment envelope kind");
-		const { path, bytes, mtime } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext)) as RecordData;
+		const { path, bytes, mtime, deleted } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext)) as RecordData & { deleted?: boolean };
 		// allowed() includes this device's private config directory. An excluded row must
 		// still advance the cursor: the planner checks inclusion before touching disk.
 		if (typeof path === "string" && !visiblePath(path)) throw new ExcludedRow("Excluded attachment path");
@@ -117,7 +136,9 @@ export class TableSync {
 			|| typeof bytes.u !== "string" || !bytes.u || (bytes.s !== undefined && bytes.s !== 1) || !Array.isArray(bytes.c) || !bytes.c.every(validHash)
 			|| (mtime !== null && !Number.isFinite(mtime)) || hex(await this.pathkey(path)) !== hex(f.pathkey)
 			|| hex(await this.version(bytes)) !== hex(f.version)) throw new Error("Invalid attachment record");
-		return { path, bytes, mtime, file: hex(f.file), seq: f.seq, deleted: f.deleted };
+		if (deleted === undefined && !this.keys.recovering) return;
+		if (deleted !== undefined && deleted !== (f.deleted !== null)) throw new Error("Invalid attachment deletion flag");
+		return { path, bytes, mtime, epoch: deleted === undefined ? undefined : opened.epoch, file: hex(f.file), seq: f.seq, deleted: f.deleted };
 	}
 	private request(f: ClientFrame, matches: (f: ServerFrame) => boolean) {
 		if (!this.ask) throw new Error("Offline");
@@ -158,15 +179,23 @@ export class TableSync {
 		do { tail = this.queue; await tail; } while (tail !== this.queue);
 	}
 	async open() {
-		if (!this.device) {
-			await this.notes.load();
-			this.device = await TableDevice.open(this.store);
-			this.initialized = !!await this.store.get("table/initialized");
-		}
+		this.opening ??= this.load();
+		try { await this.opening; } catch (error) { this.opening = undefined; throw error; }
+	}
+	private async load() {
+		await this.notes.load();
+		const device = await TableDevice.open(this.store);
+		this.initialized = !!await this.store.get("table/initialized");
+		for (const [key, row] of await this.store.list<WaitingRow>("table/waiting/"))
+			this.indexWaiting(key.slice("table/waiting/".length), row);
+		await this.refreshReservations();
+		this.device = device;
 	}
 	async connect(ask: Ask, engine?: Engine) {
 		this.engine = engine; this.textCaughtUp = false; this.noteActive = false;
-		this.ask = ask; this.synced = false; this.pendingAttachmentDrain = true; this.notes.env.catchingUp = !!engine;
+		this.scanEpoch = undefined; this.resealPaused = false; this.notes.textDrained = undefined;
+		this.ask = ask; this.synced = false; if (!this.startup) this.attachmentsDirty = true;
+		this.pendingAttachmentDrain = true; this.notes.env.catchingUp = !!engine;
 		await this.open();
 		return this.device!.change(s => s.cursor);
 	}
@@ -174,22 +203,112 @@ export class TableSync {
 		this.ask = undefined; this.synced = false; this.notes.env.catchingUp = false;
 		if (this.engine?.tableNotesReady) this.attachmentsDirty = true;
 	}
+	private waitingPath = async (path: string) => this.waitingKeys.has(hex(await this.pathkey(path)));
+
+	private indexWaiting(file: string, row?: WaitingRow) {
+		const old = this.waiting.get(file);
+		if (old) {
+			const holders = this.waitingKeys.get(old.pathkey)!;
+			holders.delete(file);
+			if (!holders.size) this.waitingKeys.delete(old.pathkey);
+			this.waiting.delete(file);
+		}
+		if (row) {
+			this.waiting.set(file, row);
+			const holders = this.waitingKeys.get(row.pathkey) ?? new Set<string>();
+			holders.add(file); this.waitingKeys.set(row.pathkey, holders);
+		}
+	}
+	private async refreshReservations(...changed: (string | undefined)[]) {
+		if (this.waiting.size && !this.notes.checkWaitingPaths) {
+			this.inputs.waitingPath = this.waitingPath;
+			this.notes.env.waitingPaths = this.reservedNotes;
+			this.notes.checkWaitingPaths = async paths => {
+				for (const path of paths) {
+					const key = hex(await this.pathkey(path));
+					if (!this.waiting.size) return;
+					this.observedNotePaths.set(key, path);
+					if (this.waitingKeys.has(key)) this.reservedNotes.add(path);
+				}
+			};
+			await this.notes.checkWaitingPaths(this.notes.state?.observed.keys() ?? []);
+		}
+		for (const key of changed) {
+			const path = key && this.observedNotePaths.get(key);
+			if (!key || !path) continue;
+			if (this.waitingKeys.has(key)) this.reservedNotes.add(path);
+			else if (this.reservedNotes.delete(path)) this.engine?.diskChanged(path, false);
+		}
+		if (!this.waiting.size) {
+			this.inputs.waitingPath = undefined;
+			this.notes.checkWaitingPaths = undefined;
+			this.notes.env.waitingPaths = undefined;
+			this.observedNotePaths.clear();
+		}
+		this.reportWaiting();
+	}
+	private reportWaiting() {
+		if (!this.synced || this.reportedWaiting === this.waiting.size) return;
+		this.reportedWaiting = this.waiting.size;
+		this.waitingNotice?.(this.reportedWaiting);
+	}
+	private async readFrame(frame: AttachmentRow) {
+		const epoch = parseHeader(frame.record).epoch;
+		if (epoch > this.keys.epoch) throw new Error("Unknown file record epoch");
+		if (epoch === this.keys.epoch || this.keys.recovering) {
+			const row = frame.version === null ? await this.openNote(frame) : await this.openRow(frame);
+			if (row && (epoch === this.keys.epoch || this.keys.recovering)) return row;
+		}
+		const file = hex(frame.file), prior = this.waiting.get(file);
+		const applied = this.applied(file);
+		if (applied && applied.seq >= frame.seq) {
+			if (applied.seq === frame.seq && applied.epoch !== this.keys.epoch) this.candidates.add(file);
+			return;
+		}
+		if (!prior || prior.seq < frame.seq) {
+			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted };
+			await this.store.commit(new Map([["table/waiting/" + file, row]]), []);
+			this.indexWaiting(file, row);
+			if (applied || this.device!.proposal(file) || this.notes.state?.filesToDocs.has(file)) this.candidates.add(file);
+			await this.refreshReservations(prior?.pathkey, row.pathkey);
+		}
+	}
+	private async pathHeldByOther(path: string, file: string) {
+		if (!this.waiting.size) return false;
+		const holders = this.waitingKeys.get(hex(await this.pathkey(path)));
+		return !!holders && (holders.size > 1 || !holders.has(file));
+	}
+	private applied(file: string) {
+		const doc = this.notes.state?.filesToDocs.get(file);
+		return doc ? this.notes.get(doc) : this.device!.latest(file);
+	}
+	private async release(file: string, seq: number) {
+		const wait = this.waiting.get(file);
+		if (!wait || wait.seq > seq) return;
+		await this.store.commit(new Map(), ["table/waiting/" + file]);
+		this.indexWaiting(file);
+		await this.refreshReservations(wait.pathkey);
+	}
+	private async applyTrusted(row: TrustedRow) {
+		if ("kind" in row) await this.notes.input({t:"row", row, catchUp:!!this.engine && !this.synced});
+		else await this.device!.change(s => applyRow(s, row));
+		await this.release(row.file, row.seq);
+	}
 	row(frame: AttachmentRow) {
 		const session = this.ask;
 		return this.run(async () => {
 			if (!session || this.ask !== session) return;
 			try {
+				const row = await this.readFrame(frame);
+				if (row) await this.applyTrusted(row);
 				if (frame.version === null) {
-					const note = await this.openNote(frame);
-					await this.notes.input({t:"row", row:note, catchUp:!!this.engine && !this.synced});
 					await this.device!.change(s => catchUp(s, { cursor: frame.seq }));
 					if (this.noteActive) this.schedule(false);
 					return;
 				}
-				const row = await this.openRow(frame);
 				this.attachmentsDirty = true;
 				this.pendingAttachmentDrain = true;
-				await this.device!.change(s => catchUp(s, row));
+				await this.device!.change(s => catchUp(s, { cursor: frame.seq }));
 				if (this.synced) this.schedule();
 			} catch (e) {
 				if (e instanceof ExcludedRow) {
@@ -208,7 +327,9 @@ export class TableSync {
 			this.pendingAttachmentDrain = true;
 			await this.device!.change(s => catchUp(s, { cursor }));
 			if (!this.initialized) await this.store.commit(new Map([["table/initialized", true]]), []);
+			if (this.ask !== session) return;
 			this.initialized = true; this.synced = true;
+			this.reportWaiting();
 			await this.startNotesWhenReady();
 			this.schedule();
 		});
@@ -222,32 +343,46 @@ export class TableSync {
 		return this.run(async () => {
 			if (!session || session !== this.ask) return;
 			this.textCaughtUp = true; await this.startNotesWhenReady();
+			this.schedule();
 		});
 	}
 	private async startNotesWhenReady() {
-		if (!this.engine || !this.textCaughtUp || !this.synced || this.noteActive) return;
+		const session = this.ask;
+		if (!session || !this.engine || !this.textCaughtUp || !this.synced || this.noteActive) return;
 		this.notes.env.catchingUp = false;
 		if (this.engine.tableNotesReady && this.attachmentsDirty) await this.planAttachments({kind: "settle"});
 		await this.engine.initializeNoteFiles();
 		await this.notes.input({t:"recheck"});
+		if (this.ask !== session) return;
 		if (!this.engine.tableNotesReady) throw new Error("Note handoff did not complete");
 		this.noteActive = true;
 		this.schedule();
 	}
 	noteWork() { if (this.synced && this.noteActive) this.schedule(false); }
 	private async transmitNote(doc: string, p: NoteRequest) {
-		const {action, file, base, path, req, change} = p;
-		const deletion = action === "del" && change.t === "del";
-		const sealed = await this.wireNote({ kind: "note", id: doc, file, path, seq: 0, deleted: null,
-			...(deletion ? { vector: change.vector, snapshot: change.snapshot } : {}) });
+		if (await this.pathHeldByOther(p.path, p.file)) return;
+		const {action, base, req} = p;
+		const sealed = await this.wireNote(proposedNote(doc, p, 0, null));
 		const common = { file: sealed.file, req: unhex(req), record: sealed.record, pathkey: sealed.pathkey, expectedChunks: null };
 		const frame: ClientFrame = action === "set" ? { ...common, t: action, base, version: null } : { ...common, t: action, base: base! };
 		const answer = await this.request(frame, f => (f.t === "ok" || f.t === "refused") && hex(f.req) === req);
-		if (answer.t === "ok") await this.notes.input({t: "answer", req, ok: answer.seq});
+		if (answer.t === "ok") {
+			await this.notes.input({t: "answer", req, ok: answer.seq});
+			if (this.waiting.has(p.file)) this.candidates.add(p.file);
+		}
+		else if (answer.t === "refused" && answer.row) {
+			const row = await this.readFrame(answer.row);
+			if (!row) return; // preserve the proposal until a trusted row can resolve its base or path
+			if (!("kind" in row)) throw new Error("Expected a note refusal");
+			await this.notes.input({t: "answer", req, refused: {row, missing: answer.missing}});
+			await this.release(row.file, row.seq);
+			if (answer.missing) throw new Error("Worker could not store the note change");
+		}
 		else if (answer.t === "refused") {
-			await this.notes.input({ t: "answer", req, refused: { row: answer.row && await this.openNote(answer.row), missing: answer.missing } });
-			if (!answer.row || answer.missing) throw new Error("Worker could not store the note change");
-		} else throw new Error("Unexpected note answer");
+			await this.notes.input({ t: "answer", req, refused: { row: null, missing: answer.missing } });
+			throw new Error("Worker could not store the note change");
+		}
+		else throw new Error("Worker could not store the note change");
 	}
 	// Scoped to one drain. A missing chunk must not starve other downloads or spin the socket.
 	private failedDownloads = new Set<string>();
@@ -294,11 +429,26 @@ export class TableSync {
 		// after removal, even if this proposal was prepared while offline.
 		await d.change(async s => {
 			const p = s.pending.get(file);
-			if (!p || p.request.t === "del") return;
+			if (!p) return;
+			let request = p.request;
+			// A 0.2.6 pending deletion stored only its base. Recover the tombstone
+			// from that exact local row, or re-plan against a superseding row.
+			if (request.t === "del" && !request.data) {
+				const row = s.latest.get(file);
+				if (row?.seq !== request.base) { s.pending.delete(file); s.forget.set(request.req, true); return; }
+				request = { ...request, data: row };
+			}
 			const f = decodeClient(p.packet);
-			if ((f.t === "set" || f.t === "restore") && parseHeader(f.record).epoch !== this.keys.epoch)
-				s.pending.set(file, { ...p, packet: await this.inputs.pack(p.request) });
+			if ((f.t === "set" || f.t === "restore" || f.t === "del") &&
+				(!f.record || parseHeader(f.record).epoch !== this.keys.epoch || !p.sealedDeletion)) {
+				const priorEpoch = p.priorEpoch !== undefined ? p.priorEpoch :
+					p.sealedDeletion && f.record ? parseHeader(f.record).epoch : null;
+				s.pending.set(file, { ...p, request, priorEpoch, sealedDeletion: true, packet: await this.inputs.pack(request) });
+			}
 		});
+		const proposal = d.proposal(file);
+		const pending = proposal?.request;
+		if (pending?.data && await this.pathHeldByOther(pending.data.path, pending.file)) return { gone: false, missing: true };
 		let gone = false, missing = false;
 		await d.send(file, async packet => {
 			const r = decodeClient(packet);
@@ -306,10 +456,17 @@ export class TableSync {
 			const f = await this.ask(packet, a => (a.t === "ok" || a.t === "refused") && hex(a.req) === hex(r.req));
 			if (f.t !== "ok" && f.t !== "refused") throw new Error("Wrong attachment answer");
 			const req = hex(f.req);
-			const answer: Answer = f.t === "ok" ? { req, ok: f.seq } : { req, missing: f.missing, row: f.row && await this.openRow(f.row) };
+			const row = f.t === "refused" && f.row ? await this.readFrame(f.row) : null;
+			if (row === undefined) { missing = true; return; }
+			if (row && "kind" in row) throw new Error("Expected an attachment refusal");
+			const epoch = proposal?.priorEpoch !== undefined ? proposal.priorEpoch :
+				"record" in r && r.record ? parseHeader(r.record).epoch : undefined;
+			const answer: Answer = f.t === "ok" ? { req, ok: f.seq, epoch: epoch ?? undefined } : { req, missing: f.missing, row };
 			missing = f.t === "refused" && f.missing;
 			gone = await d.receive(answer, this.inputs, p => this.forget(p)) === "gone";
-		}, r => this.upload(r));
+			if (row) await this.release(row.file, row.seq);
+			if (f.t === "ok" && pending && this.waiting.has(pending.file)) this.candidates.add(pending.file);
+		}, async r => { if (!pending || !this.waiting.has(pending.file)) await this.upload(r); });
 		return { gone, missing };
 	}
 	private async planAttachments(event: Event) {
@@ -376,9 +533,19 @@ export class TableSync {
 				catch (err) { this.failedNotes.add(n.id); this.problem(n.inFlight.path, err); }
 			}
 		}
-		if (!this.inputs.attachments) { this.attachmentsDirty = false; this.pendingAttachmentDrain = false; return; }
 		if (!this.synced || !this.ask) return;
-		if (!ranAttachments && !this.attachmentsDirty && !this.pendingAttachmentDrain) return;
+		if (!this.inputs.attachments) {
+			this.attachmentsDirty = false;
+			this.pendingAttachmentDrain = false;
+			await d.sendForgets(p => this.forget(p));
+			await this.resealNext();
+			return;
+		}
+		if (!ranAttachments && !this.attachmentsDirty && !this.pendingAttachmentDrain) {
+			await d.sendForgets(p => this.forget(p));
+			await this.resealNext();
+			return;
+		}
 		this.pendingAttachmentDrain = false;
 		await d.sendForgets(p => this.forget(p));
 		// An accepted delete waits for its ordered row. Let incoming rows run between passes.
@@ -394,7 +561,80 @@ export class TableSync {
 		const another = await d.needsAnotherPass(before, this.passes, [this.failedDownloads, this.failedSends]);
 		this.attachmentsDirty = another;
 		if (another) this.schedule(false);
-		else this.passes.clear();
+		else { this.passes.clear(); await this.resealNext(); }
+	}
+	// The applied rows and accepted proposals are the durable source. The in-memory
+	// index only saves rescanning the vault after each answer.
+	private source(file: string): TrustedRow | undefined {
+		const wait = this.waiting.get(file);
+		const doc = this.notes.state?.filesToDocs.get(file);
+		const p = doc ? this.notes.state?.notes.get(doc)?.inFlight : undefined;
+		if (doc && p && wait && p.accepted === wait.seq)
+			return proposedNote(doc, p, wait.seq, p.action === "del" ? wait.deleted ?? 0 : null);
+		const row = this.applied(file);
+		if (!doc && wait) {
+			const deletion = this.device!.proposal(file);
+			if (deletion?.acceptedDelete === wait.seq && deletion.request.t === "del") {
+				const data = deletion.request.data ?? (row?.seq === deletion.request.base ? row : undefined);
+				if (data && "bytes" in data) return { ...data, file, seq: wait.seq, deleted: wait.deleted ?? 0 };
+			}
+		}
+		if (!row || (wait && wait.seq > row.seq)) return;
+		const epoch = "kind" in row ? row.epoch ?? 0 : row.epoch;
+		if (epoch !== this.keys.epoch || wait?.seq === row.seq) return row;
+	}
+	private async resealNext() {
+		if (this.scheduled || !this.synced || !this.textCaughtUp || !this.ask || this.resealPaused || this.keys.state.pending?.tokenHash) return;
+		const epoch = this.keys.epoch, session = this.ask;
+		if (this.scanEpoch !== epoch) {
+			this.candidates = await this.device!.change(s => {
+				const files = new Set<string>();
+				for (const r of s.latest.values()) if (r.epoch !== epoch || this.waiting.has(r.file)) files.add(r.file);
+				for (const [file,p] of s.pending) if (p.acceptedDelete !== undefined) files.add(file);
+				return files;
+			});
+			for (const n of this.notes.state!.notes.values())
+				if ((n.row && (n.row.epoch ?? 0) !== epoch) || n.inFlight?.accepted !== undefined)
+					this.candidates.add(n.file);
+			this.scanEpoch = epoch;
+		}
+		let job = await this.store.get<Reseal>("table/reseal");
+		if (!job && !this.candidates.size) return;
+		while (!job) {
+			const first = this.candidates.values().next();
+			if (first.done) return;
+			this.candidates.delete(first.value);
+			const row = this.source(first.value);
+			if (row) {
+				job = { req: id(), row, epoch };
+				await this.store.commit(new Map([["table/reseal", job]]), []);
+			}
+		}
+		const { row, req } = job;
+		const record = "kind" in row ? (await this.wireNote(row)).record : await this.seal(row.file, row, row.deleted !== null);
+		if (this.ask !== session || this.keys.epoch !== epoch || this.scheduled) return;
+		if (this.engine?.hasPendingText) {
+			this.notes.textDrained = () => { this.notes.textDrained = undefined; this.noteWork(); };
+			return;
+		}
+		const answer = await this.request({ t: "reseal", req: unhex(req), file: unhex(row.file), base: row.seq, record },
+			f => (f.t === "ok" || f.t === "refused") && hex(f.req) === req);
+		if (answer.t === "refused") {
+			if (answer.row) {
+				const current = await this.readFrame(answer.row);
+				if (current) await this.applyTrusted(current);
+			}
+			if (answer.missing) { this.resealPaused = true; return; }
+		} else if (answer.t === "ok") {
+			// A replay may acknowledge the previous epoch's packet. Credit the
+			// oldest possible seal and let the new epoch claim this exact seq.
+			await this.applyTrusted({ ...row, seq: answer.seq, epoch: job.epoch });
+			if (job.epoch !== this.keys.epoch) this.candidates.add(row.file);
+			await this.device!.change(s => { s.forget.set(req, true); });
+		} else throw new Error("Wrong re-seal answer");
+		await this.store.commit(new Map(), ["table/reseal"]);
+		await this.device!.sendForgets(p => this.forget(p));
+		this.schedule(false);
 	}
 	private async collectStages() {
 		const held = await this.device!.change(s => {
@@ -427,7 +667,9 @@ export class TableSync {
 			if (!row || row.deleted === null) return;
 			await d.change(s => restore(s, row, this.inputs));
 			while (await d.change(s => s.pending.get(file)?.request.t === "restore")) {
-				if ((await this.send(file)).gone) return "gone";
+				const result = await this.send(file);
+				if (result.gone) return "gone";
+				if (result.missing) return;
 			}
 			this.attachmentsDirty = true;
 			this.schedule();

@@ -98,6 +98,7 @@ export class Engine {
 	private noteAuthority = false;
 	get tableNotesReady() { return this.noteAuthority && this.scanned; }
 	get tableActive() { return this.table; }
+	get hasPendingText() { return this.outbox.length > 0; }
 
 	constructor(private readonly store: Store, private readonly opts: EngineOptions) {
 		this.clientId = this.newClientId();
@@ -415,6 +416,7 @@ export class Engine {
 				for (const o of this.outbox) if (covered(o)) this.del(`out:${o.id}`);
 				this.outbox = this.outbox.filter(o => !covered(o));
 				this.publishStarts.delete(msg.id);
+				if (!this.hasPendingText) this.opts.tableNotes.textDrained?.();
 				// The link is ordered, so everything before our own entry has already arrived.
 				if (msg.seq > this.meta.cursor) this.setCursor(msg.seq);
 				this.tail.set(doc, (this.tail.get(doc) ?? 0) + 1);
@@ -660,6 +662,8 @@ export class Engine {
 			const state = await this.state(input.row.id);
 			if (state) await this.noteStep({t: "yjsUpdate", id: input.row.id, docState: state});
 		}
+		if (input.t === "diskObs" && session.checkWaitingPaths)
+			await session.checkWaitingPaths(input.files.keys());
 		const published: typeof this.outbox = [];
 		await this.flush();
 		const result = await device.dispatch(input, session.env, (puts, doc, data, snapshot) => {

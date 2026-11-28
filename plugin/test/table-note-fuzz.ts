@@ -236,10 +236,10 @@ export async function runNoteSeed(seed: number, steps: number | "held conflict" 
 		try {
 			for (const row of worker.rows.values()) {
 				if (row.version !== null) continue;
-				const { plaintext } = await openEnvelope(row.record, vaultId, row.file, keys.keyFor);
+				const { plaintext, epoch } = await openEnvelope(row.record, vaultId, row.file, keys.keyFor);
 				const data = JSON.parse(new TextDecoder().decode(plaintext));
 				assert.ok(!rows.has(data.id), "two table files share note ID " + data.id);
-				rows.set(data.id, { ...data, file: hex(row.file), seq: row.seq, deleted: row.deleted });
+				rows.set(data.id, { ...data, epoch, file: hex(row.file), seq: row.seq, deleted: row.deleted });
 				docs.set(data.id, new Y.Doc());
 			}
 			for (const { entry } of server.rows) {

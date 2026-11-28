@@ -115,6 +115,11 @@ export class VaultKeys {
 	}
 
 	get state(): Readonly<KeyState> { return this.s; }
+	/** Our own pending membership record also identifies a recovery started on 0.2.6. */
+	get recovering(): boolean {
+		const p = this.s.pending;
+		return !!p?.tokenHash && same(P.unpackStored(p.blob).sender?.id, P.RECOVERY_ID);
+	}
 	get me(): Identity { return this.s.me; }
 	/** The newest epoch this device holds the key of. */
 	get epoch(): number { return Math.max(...this.ring.keys()); }

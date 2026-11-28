@@ -21,7 +21,9 @@ Names are stored on your Worker as they are: the vault's name and your device na
 
 It can hold back or replay old edits, but it can't forge or change one: every edit is authenticated with the vault key.
 
-**One known limit.** After you remove a device, note edits sealed with the old key are refused, but file entries (a file's name, whether it's deleted, which version is current) still accept the old key. So the removed device, working together with someone who controls your Worker, could rename, delete or revive files, or add an attachment. It still can't read anything, and a deleted file stays in Recently deleted. A fix needs a signed snapshot of all files at every device removal, which is planned.
+Once your devices learn of a removal, they accept file names, versions and deletions sealed with the current key. Remaining devices re-seal the files they already knew. A newly paired device may have to wait for one of them to connect. On upgrade from 0.2.6 an existing device also confirms whether each attachment it knew was deleted.
+
+**Recovery limit.** Recovering with the recovery code accepts file records sealed with older keys. For 0.2.6 attachments, recovery also trusts the Worker's deletion flag. A removed device working with a hostile Worker could forge file changes during recovery. A Worker that hides a rotation from a device can also give it forged old-key changes before it learns of the removal.
 
 ## The setup key and the dashboard
 

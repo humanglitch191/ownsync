@@ -241,6 +241,7 @@ export interface StepEnv {
 	hash(text: string): string;
 	brake?: { minCount: number; minFraction: number };
 	catchingUp?: boolean;
+	waitingPaths?: ReadonlySet<string>;
 	announcedPaths?: ReadonlyMap<string, number>;
 	attachmentDeletes?: { key: string; incoming: boolean; path?: string }[];
 	attachmentTotalLive?: number;
@@ -1161,7 +1162,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			// First-sync join vs new file creation for unowned readable paths.
 			const unownedSource = isFullScan ? s.observed : input.files;
 			for (const [path, obs] of unownedSource) {
-				if (s.byPath.has(path)) continue;
+				if (s.byPath.has(path) || env.waitingPaths?.has(path)) continue;
 				if (s.intent?.path === path) continue;
 				if (obs.unreadable || obs.text === undefined) continue;
 				const obsHash = obs.hash ?? env.hash(obs.text);
@@ -1294,7 +1295,7 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 			}
 		}
 
-		if (n.join && !n.diskPath) {
+		if (n.join && !n.diskPath && !env.waitingPaths?.has(n.join.path)) {
 			const obs = s.observed.get(n.join.path);
 			const docState = s.docs.get(n.id);
 			const docText = cachedText(env.crdt, docState);

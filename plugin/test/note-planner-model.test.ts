@@ -1551,3 +1551,47 @@ test("a crash while a row page defers publication preserves the observed disk te
 	assert.equal(env.crdt.completeText(await store.get("out:1")), "mine");
 	assert.equal(device.snapshot().notes.get(id)?.unpublished, undefined);
 });
+
+test("rotation between accepting a rename and delivering its answer re-seals the planner's pending name", async () => {
+	const { TableSync } = await import("../src/tableSync");
+	const { Files } = await import("./table-sim");
+	const { decodeClient } = await import("../../server/src/wire");
+	const { openEnvelope, parseHeader, hex } = await import("../../protocol/ownsync");
+	const { w, idA } = seedTwoSyncedNotes(), d = w.devices[0];
+	userRename(w, 0, "a.md", "authored.md");
+	for (const t of ["deliverDiskEvent", "sendRowReq", "workerApplyReq"] as const) runAsyncStep(w, { t, dev: 0 });
+	const entry = d.state.notes.get(idA)!, proposal = entry.inFlight!;
+	const accepted = w.worker.answers.get(proposal.req)!;
+	assert.equal(w.worker.rows.get(proposal.file)?.path, "authored.md");
+	const store = new Memory();
+	store.values.set("table/note-state/" + idA, entry);
+	const ring = [new Uint8Array(32), new Uint8Array(32).fill(1)];
+	const keys = { epoch: 0, get vmk() { return ring[this.epoch]!; }, keyFor: (e:number) => ring[e],
+		vaultId: new Uint8Array(16), me: {id:new Uint8Array(16)}, state:{} };
+	const problems: string[] = [];
+	const sync = new TableSync(store, keys as never, new Files(), () => true, false, 0, (_,e) => problems.push(String(e)));
+	const old = await sync.wireNote({ ...w.worker.rows.get(proposal.file)!, path:"forged.md" });
+	keys.epoch = 1;
+	const engine = { tableNotesReady:true, initializeNoteFiles:async () => {} } as unknown as import("../src/core/engine").Engine;
+	let repaired = false;
+	await sync.connect(async packet => {
+		const f = decodeClient(packet);
+		if (f.t === "forget") return {t:"forgotten",req:f.req};
+		if (f.t === "set") {
+			assert.equal(hex(f.req),proposal.req);
+			return {t:"ok",req:f.req,seq:accepted};
+		}
+		assert.ok(f.t === "reseal");
+		assert.equal(f.base,accepted); assert.equal(parseHeader(f.record).epoch,1);
+		const opened = await openEnvelope(f.record,keys.vaultId,f.file,keys.keyFor);
+		assert.equal(JSON.parse(td.decode(opened.plaintext)).path,"authored.md");
+		repaired = true;
+		return {t:"ok",req:f.req,seq:accepted+1};
+	}, engine);
+	await sync.row(old);
+	assert.equal(sync.notes.get(idA)?.path,"a.md");
+	await sync.ready(accepted); await sync.notesCaughtUp(); await sync.idle();
+	assert.ok(repaired, problems.join("\n"));
+	assert.equal(sync.notes.get(idA)?.path,"authored.md");
+	assert.equal(sync.notes.state?.notes.get(idA)?.inFlight,undefined);
+});
