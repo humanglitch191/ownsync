@@ -7,6 +7,7 @@ export interface NoteRecord {
 }
 
 export interface NoteRow extends NoteRecord {
+	epoch?: number; // local provenance, absent in 0.2.6
 	file: string;
 	seq: number;
 	deleted: number | null;

@@ -4,7 +4,7 @@ import { encodeClient } from "../../../../server/src/wire";
 import type { Ref, Store } from "../ports";
 
 export interface RecordData { path: string; bytes: Ref; mtime: number | null }
-export interface Row extends RecordData { file: string; seq: number; deleted: number | null }
+export interface Row extends RecordData { epoch?: number; file: string; seq: number; deleted: number | null }
 export interface Local {
 	path: string;
 	base: { path?: string; bytes?: Pick<Ref, "h"> & Partial<Ref> };
@@ -20,7 +20,7 @@ export function checkLocalPaths(locals: Iterable<Local>) {
 }
 export interface Observation { path: string; size: number; mtime: number; hash?: string }
 export type Request = { req: string; file: string } & (
-	| { t: "del"; base: number }
+	| { t: "del"; base: number; data: RecordData }
 	| { t: "set"; base: number | null; data: RecordData }
 	| { t: "restore"; base: number; data: RecordData }
 );
@@ -32,6 +32,8 @@ export interface Pending {
 	agreeBytes?: boolean;
 	repair?: boolean;
 	acceptedDelete?: number;
+	sealedDeletion?: true; // absent on 0.2.6 packets
+	priorEpoch?: number | null; // a replay may acknowledge an earlier packet; null for 0.2.6
 	retireLegacy?: boolean; // tombstone recreated via set, then del with exactly the accepted seq
 }
 export type Intent = { file: string; path: string; seq: number; authority?: string } & (
@@ -75,11 +77,12 @@ export async function conflictSuffix(vaultNameKey: Uint8Array, hash: string, cou
 }
 
 export async function packRequest(r: Request, crypto: {
-	pathkey(path: string): Promise<Uint8Array>; version(ref: Ref): Promise<Uint8Array>; seal(file: string, data: RecordData): Promise<Uint8Array>;
+	pathkey(path: string): Promise<Uint8Array>; version(ref: Ref): Promise<Uint8Array>; seal(file: string, data: RecordData, deleted: boolean): Promise<Uint8Array>;
 }) {
 	const ids = { req: unhex(r.req), file: unhex(r.file) };
-	if (r.t === "del") return encodeClient({ ...ids, t: "del", base: r.base });
-	const data = { ...ids, record: await crypto.seal(r.file, r.data), pathkey: await crypto.pathkey(r.data.path),
+	const record = await crypto.seal(r.file, r.data, r.t === "del");
+	if (r.t === "del") return encodeClient({ ...ids, t: "del", base: r.base, record });
+	const data = { ...ids, record, pathkey: await crypto.pathkey(r.data.path),
 		expectedChunks: r.data.bytes.s ? r.data.bytes.c.length : null };
 	return encodeClient(r.t === "set" ? { ...data, t: "set", base: r.base, version: await crypto.version(r.data.bytes) }
 		: { ...data, t: "restore", base: r.base });
@@ -93,24 +96,29 @@ function occupant(s: State, path: string, except: string) {
 }
 
 function remember(s: State, row: Row) {
-	if ((s.latest.get(row.file)?.seq ?? 0) < row.seq) s.latest.set(row.file, row);
+	const prior = s.latest.get(row.file);
+	if (!prior || prior.seq < row.seq) s.latest.set(row.file, row);
+	// An ok confirms our content, but replay cannot tell us which epoch the
+	// Worker stored. Only its authenticated echo confirms the sealing epoch.
+	else if (row.seq === prior.seq && row.epoch !== undefined && (prior.epoch === undefined || prior.epoch < row.epoch))
+		s.latest.set(row.file, { ...prior, epoch: row.epoch });
 	s.legacy.delete(row.file);
 }
 
 // Called only for ordered since/live frames. A refusal may already have supplied a newer row.
+export function applyRow(s: State, row: Row) {
+	remember(s, row);
+	const awaiting = s.pending.get(row.file)?.acceptedDelete;
+	if (awaiting !== undefined && row.seq >= awaiting) s.pending.delete(row.file);
+}
 export function catchUp(s: State, frame: Row | { cursor: number }) {
-	if ("cursor" in frame) s.cursor = Math.max(s.cursor, frame.cursor);
-	else {
-		remember(s, frame);
-		const awaiting = s.pending.get(frame.file)?.acceptedDelete;
-		if (awaiting !== undefined && frame.seq >= awaiting) s.pending.delete(frame.file);
-		s.cursor = Math.max(s.cursor, frame.seq);
-	}
+	if (!("cursor" in frame)) applyRow(s, frame);
+	s.cursor = Math.max(s.cursor, "cursor" in frame ? frame.cursor : frame.seq);
 }
 
 async function propose(s: State, source: string, request: Request, inputs: Inputs, fields: Omit<Pending, "request" | "packet"> = {}) {
 	if (s.pending.has(source)) throw new Error("Proposal already pending");
-	s.pending.set(source, { ...fields, request, packet: await inputs.pack(request) });
+	s.pending.set(source, { ...fields, request, sealedDeletion: true, packet: await inputs.pack(request) });
 }
 
 // When the original bytes exist only in chunks, there is no disk observation
@@ -156,7 +164,7 @@ export async function restore(s: State, row: Row, inputs: Inputs) {
 
 function record(row: Row): RecordData { return { path: row.path, bytes: row.bytes, mtime: row.mtime }; }
 
-export type Answer = { req: string; ok: number } | { req: string; row: Row | null; missing: boolean };
+export type Answer = { req: string; ok: number; epoch?: number } | { req: string; row: Row | null; missing: boolean };
 export async function answer(s: State, a: Answer, inputs: Inputs): Promise<"gone" | void> {
 	const entry = [...s.pending].find(([, p]) => p.request.req === a.req);
 	if (!entry) return;
@@ -187,10 +195,10 @@ export async function answer(s: State, a: Answer, inputs: Inputs): Promise<"gone
 		s.local.delete(source);
 		return;
 	}
-	const accepted: Row = { ...r.data, file: r.file, deleted: null, seq: a.ok };
+	const accepted: Row = { ...r.data, ...(a.epoch === undefined ? {} : {epoch: a.epoch}), file: r.file, deleted: null, seq: a.ok };
 	remember(s, accepted);
 	if (p.retireLegacy && s.latest.get(source)?.seq === a.ok)
-		await propose(s, source, { t: "del", req: inputs.id(), file: source, base: a.ok }, inputs);
+		await propose(s, source, { t: "del", req: inputs.id(), file: source, base: a.ok, data: record(accepted) }, inputs);
 	if (r.t === "restore") return;
 	if (source !== r.file) { handover(s, source, accepted, p.sourcePath!); return; }
 	const local = s.local.get(source);
@@ -228,7 +236,7 @@ export async function reconcile(s: State, file: string, view: ReadonlyMap<string
 			s.local.delete(file);
 			return reconcile(s, file, view, false, inputs); // re-materialize the unseen edit
 		}
-		await propose(s, file, { t: "del", req: inputs.id(), file, base: row.seq }, inputs);
+		await propose(s, file, { t: "del", req: inputs.id(), file, base: row.seq, data: record(row) }, inputs);
 		return;
 	}
 	if (local.removed) {
@@ -294,6 +302,8 @@ export class TableDevice {
 	private queue: Promise<unknown> = Promise.resolve();
 	private commits = 0;
 	get revision() { return this.commits; }
+	latest(file: string) { return this.state.latest.get(file); }
+	proposal(file: string) { return this.state.pending.get(file); }
 	private constructor(readonly store: Store, private state: State) {}
 	static async open(store: Store) {
 		const meta = await store.get<Meta>("table/meta");

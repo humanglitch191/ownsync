@@ -335,7 +335,13 @@ export default class OwnsyncPlugin extends Plugin {
 		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
 		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
 			b => table.hash(b),(h,n) => table.suffix(h,n));
-		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,this.settings.maxFileMB * 2 ** 20,problem);
+		let waitingNotice: Notice | undefined;
+		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,this.settings.maxFileMB * 2 ** 20,problem, count => {
+			if (!count) { waitingNotice?.hide(); waitingNotice = undefined; return; }
+			const message = `Ownsync: ${count === 1 ? "1 file is" : count + " files are"} waiting for another device to re-seal ${count === 1 ? "its record" : "their records"}.`;
+			if (waitingNotice) waitingNotice.setMessage(message);
+			else waitingNotice = new Notice(message, 0);
+		});
 		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
 			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs");
 		const engine = new Engine(store, {
@@ -448,6 +454,7 @@ export default class OwnsyncPlugin extends Plugin {
 		return {
 			keys, engine, editors, transport, historyBackup, snapshots,
 			stop: async () => {
+				waitingNotice?.hide();
 				// Drop unsent uploads and give in-flight requests and pending clears up to 5 s to finish.
 				await Promise.race([historyBackup.idle(), new Promise((done) => window.setTimeout(done, 5000))]);
 				for (const [owner, ref] of refs) owner.offref(ref);

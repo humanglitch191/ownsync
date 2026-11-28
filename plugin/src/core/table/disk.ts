@@ -6,6 +6,7 @@ import { proposeLegacy, reconcile, reserved, type Blocked, type Inputs, type Obs
 export type Event = { kind: "startup" | "settle" } | { kind: "changed" | "deleted"; path: string }
 	| { kind: "renamed"; from: string; to: string };
 export interface DiskInputs extends Inputs {
+	waitingPath?(path: string): Promise<boolean>;
 	attachments: boolean;
 	allowed(path: string): boolean;
 	maxFileSize: number;
@@ -54,7 +55,7 @@ async function inventory(s: State, disk: DiskPort, i: DiskInputs, event: Event) 
 	return view;
 }
 
-function bindEvent(s: State, view: Map<string, Observation>, event: Event, inputs: DiskInputs) {
+function bindEvent(s: State, view: Map<string, Observation>, event: Event, inputs: DiskInputs, waiting: Set<string>) {
 	const owners = new Map([...s.local].map(([id,f]) => [f.path, id]));
 	const move = (file: string, to: string) => {
 		const prior = owners.get(to);
@@ -83,14 +84,14 @@ function bindEvent(s: State, view: Map<string, Observation>, event: Event, input
 			// At migration an offline rename with no confirmed hash cannot identify its old file.
 			if (!base) continue;
 			const matches = unknown.filter(f => f.hash === base.h);
-			if (unknown.some(f => f.hash === undefined && (base.n === undefined || f.size === base.n))) {
+			if (matches.some(f => waiting.has(f.path)) || unknown.some(f => f.hash === undefined && (base.n === undefined || f.size === base.n))) {
 				defer.add(file);
 				for (const m of matches) defer.add(m.path);
 			} else if (matches.length === 1 && missing.filter(([, f]) => f.base.bytes?.h === base.h).length === 1) move(file, matches[0]!.path);
 		}
 	}
 	for (const f of unknown) {
-		if (s.intent?.path === f.path) continue;
+		if (s.intent?.path === f.path || waiting.has(f.path)) continue;
 		if (owners.has(f.path) || defer.has(f.path) || f.hash === undefined) continue;
 		// A missing source at settle may have a rename event on its way.
 		if (missing.length && event.kind !== "startup" && !(event.kind === "changed" && event.path === f.path)
@@ -147,7 +148,11 @@ export async function planDisk(device: TableDevice, disk: DiskPort, inputs: Disk
 async function planPass(device: TableDevice, disk: DiskPort, inputs: DiskInputs, event: Event, failedDownloads?: Set<string>) {
 	await device.change(async s => {
 		const view = await inventory(s, disk, inputs, event);
-		const defer = bindEvent(s, view, event, inputs);
+		const waiting = new Set<string>();
+		if (inputs.waitingPath) for (const path of view.keys()) {
+			if (await inputs.waitingPath(path)) waiting.add(path);
+		}
+		const defer = bindEvent(s, view, event, inputs, waiting);
 		for (const [id, block] of s.blocked) {
 			const at = s.local.get(id)?.path;
 			if ((at && !block.endpoints.some(([p]) => p === at)) || s.latest.get(block.authority)?.seq !== block.seq
@@ -159,7 +164,7 @@ async function planPass(device: TableDevice, disk: DiskPort, inputs: DiskInputs,
 		for (const id of ids) {
 			const legacy = s.legacy.get(id);
 			const local = s.local.get(id), path = local?.path ?? s.latest.get(id)?.path ?? legacy?.path;
-			if (!path || !included(inputs, path) || defer.has(id) || s.blocked.has(id) || failedDownloads?.has(id)) continue;
+			if (!path || waiting.has(path) || !included(inputs, path) || defer.has(id) || s.blocked.has(id) || failedDownloads?.has(id)) continue;
 			const row = s.latest.get(id);
 			if (row && (!included(inputs, row.path) || row.bytes.n > inputs.maxFileSize)) continue;
 			const deleted = event.kind === "startup" || (event.kind === "deleted" && under(path, event.path))

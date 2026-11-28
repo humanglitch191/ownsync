@@ -9,6 +9,8 @@ import type { NoteRow } from "./notes";
 export class NoteSession {
 	private opening?: Promise<NoteDevice>;
 	device?: NoteDevice;
+	checkWaitingPaths?: (paths: Iterable<string>) => Promise<void>;
+	textDrained?: () => void;
 	beforeInventory?: () => Promise<void>;
 	deliver?: (input: NoteInput) => Promise<void>;
 	readonly env: StepEnv = { crdt: yjsTextCrdt, clientId: 0, newId: () => hex(randomBytes(16)), hash: noteHash };

@@ -102,6 +102,7 @@ test("every frame survives encoding and decoding", () => {
 	const client: ClientFrame[] = [
 		{ t: "table" }, { t: "since", after: row.seq }, { t: "stageRow", row, expectedChunks: null }, { t: "genesis", base: row.seq, rows: 1 },
 		{ t: "set", req: doc(1), file: row.file, base: null, version: row.version, expectedChunks: 1, pathkey: row.pathkey, record: row.record },
+		{ t: "reseal", req: doc(4), file: row.file, base: row.seq, record: row.record },
 		{ t: "del", req: doc(2), file: row.file, base: row.seq }, { t: "restore", req: doc(3), file: row.file, base: row.seq, expectedChunks: 0, pathkey: row.pathkey, record: row.record },
 		{ t: "hello", token: token() }, { t: "hello", token: token(), owner: token() }, { t: "subscribe", after: 2 ** 40 + 7 }, { t: "publish", id: 4_000_000_000, doc: doc(3), envelope: bytes("x") },
 		{ t: "snapshot", doc: doc(4), base: 99, envelope: bytes("yy") }, { t: "live", doc: doc(5), envelope: bytes("z") },
@@ -1217,7 +1218,11 @@ test("table CAS includes renames, replays exact answers and distinguishes restor
 		const refusal = { t: "refused", req: stale.req, missing: false, row };
 		assert.deepEqual(await change(stale), refusal);
 		assert.deepEqual(await change({ ...set, file: doc(8), pathkey: rename.pathkey, req: doc(4) }), { ...refusal, req: doc(4) });
-		const del = { t: "del", req: doc(5), file: set.file, base: 2 } as const;
+		const outdated = await tablePeer(v, tok, true);
+		outdated.send({ t: "del", req: doc(5), file: set.file, base: 2 });
+		assert.equal(await outdated.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await change(stale), refusal);
+		const del = { t: "del", req: doc(5), file: set.file, base: 2, record: bytes("sealed deletion") } as const;
 		assert.deepEqual(await change(del), ok(5, 3));
 		const restore = { t: "restore", expectedChunks: 1, req: doc(6), file: set.file, base: 3, pathkey: rename.pathkey, record: rename.record } as const;
 		assert.deepEqual(await change(restore), ok(6, 4));
@@ -1261,6 +1266,29 @@ test("table CAS includes renames, replays exact answers and distinguishes restor
 		const gone = await change({ ...restore, req: doc(13), base: 8 });
 		assert.equal(gone.t === "refused" && gone.missing && gone.row?.seq, 8);
 		assert.equal(vb.get(name(12))!.retired_at, at);
+		const reseal = { t: "reseal", req: doc(14), file: set.file, base: 8, record: bytes("sealed tombstone") } as const;
+		const limit = (await ownerOverview(`http://localhost:${PORT}`)).limits.rowsWrittenPerDay;
+		const exhaust = db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES ('testRowsWrittenToday',?)");
+		const replenish = db.prepare("DELETE FROM settings WHERE key='testRowsWrittenToday'");
+		exhaust.run(limit);
+		assert.deepEqual(await change(reseal), { ...gone, req: reseal.req });
+		await a.publish(doc(18), "user edit before background maintenance");
+		replenish.run();
+		db.exec("CREATE TRIGGER no_reseal BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
+		assert.deepEqual(await change(reseal), { ...gone, req: reseal.req });
+		db.exec("DROP TRIGGER no_reseal");
+		assert.deepEqual(await change(reseal), ok(14, 9));
+		exhaust.run(limit);
+		assert.deepEqual(await change(reseal), ok(14, 9));
+		replenish.run();
+		assert.ok(gone.t === "refused" && gone.row);
+		assert.deepEqual(await change({ ...reseal, req: doc(15) }), { t: "refused", req: doc(15), missing: false,
+			row: { ...gone.row, seq: 9, record: reseal.record } });
+		assert.equal(vb.get(name(12))!.retired_at, at);
+		const live = { ...set, req: doc(16), file: doc(16), expectedChunks: 0, version: name(16) };
+		assert.deepEqual(await change(live), ok(16, 10));
+		assert.deepEqual(await change({ ...reseal, file: live.file, base: 10, req: doc(17) }), ok(17, 11));
+		assert.equal(vb.get(live.version)!.retired_at, null);
 	} finally { db.close(); legacy.ws.close(); a.ws.close(); }
 });
 
@@ -1321,7 +1349,7 @@ test("genesis checks scoped live versions, preserves cleaned tombstones, and gra
 			assert.deepEqual(await send({ ...restore, req: doc(req), expectedChunks }), { t: "refused", missing: true, req: doc(req), row: tombstone });
 		}
 		assert.deepEqual(await send({ t: "set", req: doc(16), file: legacy.file, version: legacy.version, pathkey: name(14), record: legacy.record, base: 2, expectedChunks: null }), { t: "ok", req: doc(16), seq: 5 });
-		assert.deepEqual(await send({ t: "del", req: doc(17), file: legacy.file, base: 5 }), { t: "ok", req: doc(17), seq: 6 });
+		assert.deepEqual(await send({ t: "del", req: doc(17), file: legacy.file, base: 5, record: bytes("sealed deletion") }), { t: "ok", req: doc(17), seq: 6 });
 		db.prepare("UPDATE chunks SET uploaded_at = ?").run(past);
 		db.prepare("UPDATE versions SET retired_at = ? WHERE tag = ?").run(past, legacy.version);
 		assert.deepEqual(await cleanupPost(v, { ranges: [[past, past + 1]], zone: "UTC", months: 1 }), { removed: 0, more: false });
@@ -1352,7 +1380,7 @@ test("table paging resumes after the last row even when the reader changes a row
 			if (f.t === "tableMore") { assert.equal(f.seq, last); break; }
 			assert.equal(f.t, "row"); if (f.t === "row") assert.equal(f.row.seq, ++last);
 		}
-		peer.send({ t: "del", req: doc(2), file: key(1), base: 1 });
+		peer.send({ t: "del", req: doc(2), file: key(1), base: 1, record: bytes("sealed deletion") });
 		assert.deepEqual(await peer.next(), { t: "ok", req: doc(2), seq: count + 1 });
 		peer.send({ t: "since", after: last });
 		for (let i = last + 1; i <= count + 1; i++) {
@@ -1360,7 +1388,7 @@ test("table paging resumes after the last row even when the reader changes a row
 			assert.equal(f.t === "row" && f.row.seq, i);
 		}
 		assert.deepEqual(await peer.next(), { t: "tableSynced", seq: count + 1 });
-		peer.send({ t: "del", req: doc(3), file: key(2), base: 2 });
+		peer.send({ t: "del", req: doc(3), file: key(2), base: 2, record: bytes("sealed deletion") });
 		assert.deepEqual(await peer.next(), { t: "ok", req: doc(3), seq: count + 2 });
 		const live = await peer.next();
 		assert.equal(live.t === "row" && live.row.seq, count + 2);

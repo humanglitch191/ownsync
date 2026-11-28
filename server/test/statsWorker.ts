@@ -6,6 +6,10 @@ import worker, { Vault as ProductionVault } from "../src/index";
 export { Owner, Pairing } from "../src/index";
 
 export class Vault extends ProductionVault {
+	override rowsWrittenToday() {
+		return this.ctx.storage.sql.exec<{value:number}>("SELECT value FROM settings WHERE key='testRowsWrittenToday'").toArray()[0]?.value
+			?? super.rowsWrittenToday();
+	}
 	failGenesisWrite() {
 		this.ctx.storage.sql.exec("CREATE TRIGGER refuse_format BEFORE INSERT ON settings WHEN NEW.key='attachmentTable' BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
 	}
