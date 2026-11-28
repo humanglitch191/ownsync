@@ -331,3 +331,30 @@ test("a holder re-proposes an omitted attachment tombstone from unscoped chunks 
 	assert.equal(disk.files.size,0);
 	assert.equal((await store.list("table/legacy/")).length,0);
 });
+
+test("a locked destination blocks only that file and preserves displaced bytes across restart", async () => {
+	const { TableDisk } = await import("../src/tableDisk");
+	const { executeNote, noteHash } = await import("../src/core/table/noteFiles");
+	const { attachmentFs } = await import("./table-fs");
+	const { fs, store, files, bytes } = attachmentFs();
+	const disk = () => new TableDisk(fs, store, ".private", p => !p.startsWith("."),
+		async b => noteHash(new TextDecoder().decode(b)), async () => "abcdef");
+	await fs.writeBinary("locked.md", new TextEncoder().encode("local").buffer);
+	const copy = fs.copy;
+	fs.copy = async (from, to) => {
+		if (to === "locked.md") throw new Error("Permission denied");
+		await copy(from, to);
+	};
+	const write = (path: string, expectedHash: string | null) =>
+		({ kind: "write" as const, id: path, path, expectedHash, text: "remote", seq: 1 });
+	let d = disk();
+	assert.equal((await executeNote(d, write("locked.md", noteHash("local")))).outcome, "unreadable");
+	d = disk(); await d.discardTemp();
+	assert.ok((await d.list()).some(f => f.path === "locked.md"));
+	await assert.rejects(() => d.readBinary("locked.md"));
+	assert.equal((await executeNote(d, write("free.md", null))).outcome, "applied");
+	assert.equal(new TextDecoder().decode(bytes("free.md")), "remote");
+	assert.ok([...files.keys()].some(p => p.startsWith(".private/displaced") && new TextDecoder().decode(bytes(p)) === "local"));
+	fs.copy = copy; await d.discardTemp();
+	assert.equal(new TextDecoder().decode(bytes("locked.md")), "remote");
+});

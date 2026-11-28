@@ -31,7 +31,7 @@ export class TableSync {
 		this.notes = new NoteSession(store);
 		this.notes.beforeInventory = () => this.planAttachments({kind:"settle"});
 		this.inputs = {
-			id, attachments, maxFileSize, allowed,
+			id, attachments, maxFileSize, allowed, problem,
 			holdRemove: (file, seq) => !!this.notes.state?.brakePaused?.declinedIds?.includes(`remove/${file}/${seq}`),
 			hash: b => this.hash(b), suffix: (h, n) => this.suffix(h, n),
 			readStage: r => store.get("table/blob/" + r.u), fetch: r => this.fetch(r), stage: async o => {

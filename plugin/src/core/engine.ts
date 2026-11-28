@@ -670,7 +670,7 @@ export class Engine {
 		for (const a of result.actions) {
 			if (a.t === "diskIntent" && this.noteAuthority) {
 				const busy = this.dirty.has(a.intent.path) || (a.intent.kind === "move" && this.dirty.has(a.intent.from));
-				await this.noteStep(busy ? { t: "intentDeferred" } : await executeNote(this.opts.noteDisk, a.intent));
+				await this.noteStep(busy ? { t: "intentDeferred" } : await executeNote(this.opts.noteDisk, a.intent, this.opts.onProblem));
 			} else if (a.t === "closeEditor") {
 				this.releaseDocument(a.id);
 				this.opts.onClosed?.(a.id);

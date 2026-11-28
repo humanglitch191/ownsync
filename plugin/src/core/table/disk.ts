@@ -5,8 +5,12 @@ import { proposeLegacy, reconcile, reserved, type Blocked, type Inputs, type Obs
 
 export type Event = { kind: "startup" | "settle" } | { kind: "changed" | "deleted"; path: string }
 	| { kind: "renamed"; from: string; to: string };
+// Adapter I/O failures are recoverable per file. A process crash or failed
+// planner commit still unwinds the operation for durable replay.
+export class FileMutationError extends Error {}
 export interface DiskInputs extends Inputs {
 	attachments: boolean;
+	problem?(path: string, err: unknown): void;
 	allowed(path: string): boolean;
 	maxFileSize: number;
 	hash(bytes: Uint8Array): Promise<string>;
@@ -237,29 +241,35 @@ export async function executeIntent(device: TableDevice, disk: DiskPort, i: Disk
 		const done = removal ? !dest : op.kind === "write" ? dest?.hash === op.data.bytes.h : !source && dest?.hash === op.hash;
 		if (!done) {
 			let applied = false;
-			if (s.latest.get(op.authority ?? op.file)?.seq === op.seq && !reserved(s, op.file)) {
-				if (op.kind === "write" && (dest?.hash ?? null) === op.before) {
-					const saved = s.parked.get(op.file);
-					const ref = op.data.bytes;
-					let bytes: Uint8Array | undefined;
-					if (saved?.h === ref.h) {
-						try { bytes = await i.readStage(saved); } catch { /* Try the published version. */ }
-						if (bytes && (bytes.length !== ref.n || await i.hash(bytes) !== ref.h)) bytes = undefined;
-					}
-					if (!bytes) {
-						try { bytes = await i.fetch(ref); } catch {
-							// A reconnect changes neither the row nor the disk precondition.
-							failedDownloads?.add(op.file);
-							s.intent = undefined;
-							return false;
+			try {
+				if (s.latest.get(op.authority ?? op.file)?.seq === op.seq && !reserved(s, op.file)) {
+					if (op.kind === "write" && (dest?.hash ?? null) === op.before) {
+						const saved = s.parked.get(op.file);
+						const ref = op.data.bytes;
+						let bytes: Uint8Array | undefined;
+						if (saved?.h === ref.h) {
+							try { bytes = await i.readStage(saved); } catch { /* Try the published version. */ }
+							if (bytes && (bytes.length !== ref.n || await i.hash(bytes) !== ref.h)) bytes = undefined;
 						}
-						if (bytes.length !== ref.n || await i.hash(bytes) !== ref.h) return block();
-					}
-					await disk.writeTemp(bytes);
-					applied = await disk.installTemp(op.path, op.before);
-					await disk.discardTemp();
-				} else if (op.kind === "rename" && source?.hash === op.hash && !dest) applied = await disk.moveIf(op.from, op.path, op.hash);
-				else if (removal && dest?.hash === op.hash) applied = await disk.removeIf(op.path, op.hash);
+						if (!bytes) {
+							try { bytes = await i.fetch(ref); } catch {
+								// A reconnect changes neither the row nor the disk precondition.
+								failedDownloads?.add(op.file);
+								s.intent = undefined;
+								return false;
+							}
+							if (bytes.length !== ref.n || await i.hash(bytes) !== ref.h) return block();
+						}
+						await disk.writeTemp(bytes);
+						applied = await disk.installTemp(op.path, op.before);
+						await disk.discardTemp();
+					} else if (op.kind === "rename" && source?.hash === op.hash && !dest) applied = await disk.moveIf(op.from, op.path, op.hash);
+					else if (removal && dest?.hash === op.hash) applied = await disk.removeIf(op.path, op.hash);
+				}
+			} catch (err) {
+				if (!(err instanceof FileMutationError)) throw err;
+				i.problem?.(op.path, err);
+				return block();
 			}
 			if (!applied) {
 				if (op.kind === "rename" && !source && dest && s.local.get(op.file)?.path === op.from) {

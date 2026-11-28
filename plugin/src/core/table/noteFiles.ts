@@ -2,7 +2,7 @@
 import { digest } from "lib0/hash/sha256";
 import { hex } from "../../../../protocol/ownsync";
 import type { DiskFile } from "../ports";
-import type { DiskPort } from "./disk";
+import { FileMutationError, type DiskPort } from "./disk";
 import type { DiskObsFile, NoteInput, NoteIntent } from "./notePlanner";
 
 export const noteHash = (text: string) => hex(digest(new TextEncoder().encode(text)));
@@ -41,16 +41,23 @@ export async function observeNotes(disk: DiskPort, event: Observation["event"], 
 	return input;
 }
 
-export async function executeNote(disk: DiskPort, intent: NoteIntent): Promise<Done> {
+export async function executeNote(disk: DiskPort, intent: NoteIntent, problem?: (path: string, err: unknown) => void): Promise<Done> {
 	if (disk.allowed && (!disk.allowed(intent.path) || (intent.kind === "move" && !disk.allowed(intent.from)))) {
 		return {t: "intentDone", intent, outcome: "unreadable"};
 	}
 	let applied: boolean;
-	if (intent.kind === "write") {
-		await disk.writeTemp(new TextEncoder().encode(intent.text));
-		applied = await disk.installTemp(intent.path, intent.expectedHash);
-	} else if (intent.kind === "move") applied = await disk.moveIf(intent.from, intent.path, intent.expectedHash);
-	else applied = await disk.removeIf(intent.path, intent.expectedHash);
+	try {
+		if (intent.kind === "write") {
+			await disk.writeTemp(new TextEncoder().encode(intent.text));
+			applied = await disk.installTemp(intent.path, intent.expectedHash);
+		} else if (intent.kind === "move") applied = await disk.moveIf(intent.from, intent.path, intent.expectedHash);
+		else applied = await disk.removeIf(intent.path, intent.expectedHash);
+	} catch (err) {
+		if (!(err instanceof FileMutationError)) throw err;
+		problem?.(intent.path, err);
+		return { t: "intentDone", intent, outcome: "unreadable", after: await readFile(disk, intent.path),
+			...(intent.kind === "move" ? { source: await readFile(disk, intent.from) } : {}) };
+	}
 	const after = await readFile(disk, intent.path);
 	if (!applied && intent.kind === "move") {
 		const source = await readFile(disk, intent.from);

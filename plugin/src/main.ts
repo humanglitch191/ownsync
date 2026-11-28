@@ -334,10 +334,10 @@ export default class OwnsyncPlugin extends Plugin {
 		const allowed = (p: string) => visible(p) && !p.endsWith(".md");
 		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
 		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
-			b => table.hash(b),(h,n) => table.suffix(h,n));
+			b => table.hash(b),(h,n) => table.suffix(h,n), "table/fs", problem);
 		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,this.settings.maxFileMB * 2 ** 20,problem);
 		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
-			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs");
+			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs", problem);
 		const engine = new Engine(store, {
 			noteDisk,
 			tableHistory: table,
