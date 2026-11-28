@@ -16,6 +16,7 @@ import { handlePairLink, showPairingCode } from "./pairing";
 import { SetupModal, openDashboard } from "./setup";
 import { createSnapshots } from "./snapshots";
 import { installSnapshots } from "./snapshotsView";
+import { renameEvent, visiblePath } from "./core/table/path";
 import { TableDisk } from "./tableDisk";
 import { TableSync } from "./tableSync";
 import { type Status, Transport } from "./transport";
@@ -327,10 +328,8 @@ export default class OwnsyncPlugin extends Plugin {
 			await store.close();
 			throw err;
 		});
-		const synced = (f: unknown): f is TFile => f instanceof TFile && !f.path.startsWith(vault.configDir + "/");
-		const visible = (p: string) => !!p && normalizePath(p) === p
-			&& !p.includes("\\") && !p.split("/").some(part => !part || part.startsWith("."))
-			&& p !== vault.configDir && !p.startsWith(vault.configDir+"/");
+		const visible = (p: string) => visiblePath(p) && normalizePath(p) === p && p !== vault.configDir && !p.startsWith(vault.configDir+"/");
+		const synced = (f: unknown): f is TFile => f instanceof TFile && visible(f.path);
 		const allowed = (p: string) => visible(p) && !p.endsWith(".md");
 		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
 		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
@@ -424,18 +423,21 @@ export default class OwnsyncPlugin extends Plugin {
 			[vault, vault.on("modify", (f) => { if (synced(f)) changed(f.path); })],
 			[vault, vault.on("delete", (f) => { if (synced(f)) { changed(f.path,true); refresh(); } })],
 			[vault, vault.on("rename", (f, from) => {
-				if (engine.tableActive && (f instanceof TFile || f instanceof TFolder)) {
-					if (f instanceof TFolder && visible(from) && visible(f.path)) engine.tableFolderRenamed(from, f.path);
-					if (f instanceof TFolder || allowed(from) || allowed(f.path))
-						void table.event({kind:"renamed",from,to:f.path});
+				if (!(f instanceof TFile || f instanceof TFolder) || !engine.tableActive) return;
+				const folder = f instanceof TFolder;
+				const attachment = renameEvent(from, f.path, folder ? visible : allowed);
+				if (attachment) void table.event(attachment);
+				const event = renameEvent(from, f.path, folder ? visible : p => visible(p) && p.endsWith(".md"));
+				if (event?.kind === "renamed") {
+					if (folder) engine.tableFolderRenamed(from, f.path);
+					else engine.diskRenamed(from, f.path);
+				} else if (event && !folder) engine.diskChanged(event.path, event.kind === "deleted");
+				else if (event && folder) {
+					if (event.kind === "deleted") engine.tableFolderDeleted(from);
+					else for (const file of vault.getMarkdownFiles()) {
+						if (visible(file.path) && file.path.startsWith(f.path + "/")) engine.diskChanged(file.path, false);
+					}
 				}
-				if (!(f instanceof TFile)) return;
-				// A file moved into or out of the settings folder appears or disappears. (The engine takes a note
-				// renamed to an attachment, or back, for one file gone and another new.)
-				const was = !from.startsWith(`${vault.configDir}/`), is = synced(f);
-				if (was && is) engine.diskRenamed(from, f.path);
-				else if (was) engine.diskChanged(from);
-				else if (is) changed(f.path);
 				refresh();
 			})],
 			[workspace, workspace.on("layout-change", () => editors.refresh())],

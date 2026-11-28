@@ -491,6 +491,12 @@ function blockNote(state: VaultNoteState, id: string, authority: string, seq: nu
 	state.blocked.set(id, { authority, seq, endpoints });
 }
 
+/** An observed deletion already carries its snapshot. Even an earlier in-flight
+ * request must finish before that deletion can reach the Worker. */
+export function noteRequestBlocked(state: VaultNoteState, n: NoteEntry): boolean {
+	return state.blocked.has(n.id) && n.change?.t !== "del" && n.inFlight?.change.t !== "del";
+}
+
 function isDirty(state: VaultNoteState, path: string | undefined): boolean {
 	return path !== undefined && (state.dirtyPaths.get(path) ?? 0) > 0;
 }
@@ -1413,7 +1419,7 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 
 	// Emit Worker requests (unless paused by brake above).
 	for (const n of [...s.notes.values()]) {
-		if (!n.change || n.inFlight || n.firstTextPending || n.legacy) continue;
+		if (!n.change || n.inFlight || n.firstTextPending || n.legacy || noteRequestBlocked(s, n)) continue;
 		const change = n.change;
 		if (isDirty(s, change.path)) continue;
 		if (change.t === "set" && n.row && (n.row.deleted !== null || n.row.path === change.path || n.row.path !== change.basePath)) {

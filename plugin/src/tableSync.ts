@@ -10,8 +10,11 @@ import { TableDevice, catchUp, conflictSuffix, packRequest, restore, type Answer
 import { executeIntent, planDisk, type DiskInputs, type DiskPort, type Event } from "./core/table/disk";
 import type { Engine } from "./core/engine";
 import { NoteSession } from "./core/table/noteSession";
-import type { NoteRequest } from "./core/table/notePlanner";
+import { noteRequestBlocked, type NoteRequest } from "./core/table/notePlanner";
 import type { GenesisRow } from "./core/table/migration";
+import { visiblePath } from "./core/table/path";
+
+class ExcludedRow extends Error {}
 
 type Ask = (packet: Uint8Array, matches: (f: ServerFrame) => boolean) => Promise<ServerFrame>;
 const id = () => hex(randomBytes(16));
@@ -86,6 +89,7 @@ export class TableSync {
 		const opened = await openEnvelope(f.record, this.keys.vaultId, f.file, this.keys.keyFor);
 		if (opened.kind !== KIND.noteRecord) throw new Error("Invalid note envelope kind");
 		const { kind, path, id, vector, snapshot } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext));
+		if (typeof path === "string" && !visiblePath(path)) throw new ExcludedRow("Excluded note path");
 		if (kind !== "note" || typeof path !== "string" || !path.endsWith(".md") || path.includes("\\") ||
 			path.split("/").some(part => !part || part === "." || part === "..") ||
 			typeof id !== "string" || !/^(?:[0-9a-f]{2})+$/.test(id) ||
@@ -104,6 +108,7 @@ export class TableSync {
 		const { path, bytes, mtime } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext)) as RecordData;
 		// allowed() includes this device's private config directory. An excluded row must
 		// still advance the cursor: the planner checks inclusion before touching disk.
+		if (typeof path === "string" && !visiblePath(path)) throw new ExcludedRow("Excluded attachment path");
 		if (typeof path !== "string" || path.endsWith(".md") || !bytes || !validHash(bytes.h) || !Number.isSafeInteger(bytes.n) || bytes.n < 0
 			|| typeof bytes.u !== "string" || !bytes.u || (bytes.s !== undefined && bytes.s !== 1) || !Array.isArray(bytes.c) || !bytes.c.every(validHash)
 			|| (mtime !== null && !Number.isFinite(mtime)) || hex(await this.pathkey(path)) !== hex(f.pathkey)
@@ -178,6 +183,9 @@ export class TableSync {
 				await this.device!.change(s => catchUp(s, row));
 				if (this.synced) this.schedule();
 			} catch (e) {
+				if (e instanceof ExcludedRow) {
+					await this.device!.change(s => catchUp(s, { cursor: frame.seq })); return;
+				}
 				// A later page-end marker must never commit past an unreadable row.
 				this.disconnect(); throw e;
 			}
@@ -340,7 +348,7 @@ export class TableSync {
 				await this.notes.input({ t: "forgotten", req });
 			}
 			for (const n of this.notes.state!.notes.values()) {
-				if (n.inFlight && n.inFlight.accepted === undefined) await this.transmitNote(n.id, n.inFlight);
+				if (n.inFlight && n.inFlight.accepted === undefined && !noteRequestBlocked(this.notes.state!, n) && visiblePath(n.inFlight.path)) await this.transmitNote(n.id, n.inFlight);
 			}
 		}
 		if (!this.inputs.attachments) return;

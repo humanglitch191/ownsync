@@ -358,3 +358,10 @@ test("a locked destination blocks only that file and preserves displaced bytes a
 	fs.copy = copy; await d.discardTemp();
 	assert.equal(new TextDecoder().decode(bytes("locked.md")), "remote");
 });
+
+test("renaming across a hidden folder boundary emits only the visible endpoint", async () => {
+	const { visiblePath, renameEvent } = await import("../src/core/table/path");
+	assert.deepEqual(renameEvent("a.md", "work/.trash/a.md", visiblePath), {kind:"deleted",path:"a.md"});
+	assert.deepEqual(renameEvent(".git/a.md", "a.md", visiblePath), {kind:"changed",path:"a.md"});
+	assert.equal(renameEvent(".git/a", ".trash/a", visiblePath), undefined);
+});

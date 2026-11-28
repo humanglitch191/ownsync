@@ -212,6 +212,10 @@ export class Engine {
 			this.diskRenamed(path, to + path.slice(from.length));
 	}
 
+	tableFolderDeleted(from: string) {
+		if (!this.noteAuthority) return;
+		for (const path of this.opts.tableNotes.state?.byPath.keys() ?? []) if (path.startsWith(from + "/")) this.diskChanged(path);
+	}
 
 	/** Load a note for an editor. Edits to the returned document are synced; remote edits appear in it. */
 	open(id: string): Promise<Y.Doc | undefined> {
