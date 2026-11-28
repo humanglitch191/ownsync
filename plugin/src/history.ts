@@ -118,6 +118,7 @@ class HistoryDb {
 			const original = new Map((await request<Entry[]>(meta.getAll())).map((e) => [e.id, e]));
 			const entries = new Map(original);
 			const additions = new Map<string, string>();
+			const originalSize = entries.size;
 			const result = await update({
 				entries,
 				read: (id) => request(texts.get(id)),
@@ -131,16 +132,22 @@ class HistoryDb {
 					return true;
 				},
 			});
-			const kept = keepCopies([...entries.values()], Date.now());
-			for (const e of kept) {
-				const previous = original.get(e.id);
-				original.delete(e.id);
-				if (e !== previous) meta.put(e);
-				if (!previous) texts.put(additions.get(e.id), e.id);
-			}
-			for (const id of original.keys()) {
-				meta.delete(id);
-				texts.delete(id);
+			if (additions.size || entries.size !== originalSize) {
+				const kept = keepCopies([...entries.values()], Date.now());
+				for (const e of kept) {
+					const previous = original.get(e.id);
+					original.delete(e.id);
+					if (e !== previous) meta.put(e);
+					if (!previous) texts.put(additions.get(e.id), e.id);
+				}
+				for (const id of original.keys()) {
+					meta.delete(id);
+					texts.delete(id);
+				}
+			} else {
+				for (const e of entries.values()) {
+					if (e !== original.get(e.id)) meta.put(e);
+				}
 			}
 			await done;
 			return result;

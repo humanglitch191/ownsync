@@ -450,8 +450,9 @@ export class Engine {
 		await this.idle();
 		if (!this.tableNotesReady) throw new Error("Waiting for the note table");
 		const rows = Array.from(this.opts.tableNotes.ids(), id => this.opts.tableNotes.get(id)!);
+		const states = new Map((await this.store.list<Uint8Array>("state:")).map(([k, v]) => [k.slice("state:".length), v]));
 		for (const row of rows) if (row.deleted === null) {
-			const text = completeText(await this.store.get<Uint8Array>("state:" + row.id));
+			const text = completeText(states.get(row.id));
 			if (text === undefined) throw new Error("Waiting for the text of " + row.path);
 			yield { id: row.id, path: row.path, text };
 		}

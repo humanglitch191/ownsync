@@ -720,3 +720,34 @@ test("an invalid sealed table row reports its sequence and stops the page cursor
 	assert.ok(((d.data.get("table/meta") as {cursor:number} | undefined)?.cursor ?? 0) < valid.seq);
 	d.crash();
 });
+
+test("note work and startup do not repeat attachment vault walks when attachments are idle", async () => {
+	const d = new Device("idle-notes", new Server(), rng(9));
+	d.data.set("table/migrated", true);
+	const { store } = attachmentFs(d.files, d.data);
+	const attachmentDisk = new Files();
+	let attachmentLists = 0;
+	const origList = attachmentDisk.list.bind(attachmentDisk);
+	attachmentDisk.list = async () => { attachmentLists++; return origList(); };
+	const noteDisk = new Files();
+	const t = new TableSync(store, keys, attachmentDisk, p => !p.endsWith(".md"), true, 1024 * 1024, (w, e) => d.problems.push(w + ": " + String(e)));
+	d.overrides = { tableNotes: t.notes, noteDisk, onNoteWork: () => t.noteWork() };
+	d.boot(); await d.idle();
+	let seq = 0;
+	await t.connect(async packet => {
+		const f = decodeClient(packet);
+		if (f.t === "forget") return { t: "forgotten", req: f.req };
+		assert.equal(f.t, "set");
+		return { t: "ok", req: f.req, seq: ++seq };
+	}, d.engine!);
+	await t.ready(seq); await t.notesCaughtUp(); await t.idle();
+	assert.equal(attachmentLists, 1);
+
+	noteDisk.edit("note.md", "hello");
+	d.engine!.diskChanged("note.md", false);
+	await d.idle(); await t.idle();
+	await t.row(await t.wireNote({ ...note, seq: ++seq }));
+	await t.idle();
+	assert.equal(attachmentLists, 1, "note work and note rows skip attachment directory walks");
+	d.crash();
+});

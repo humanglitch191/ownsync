@@ -171,6 +171,15 @@ export interface VaultNoteState {
 	emittedNotices: Set<string>;
 	touched: Set<string>; // note IDs touched since last next(), or null/all via fullScan
 	fullScan: boolean;
+	liveNotes: Set<string>;
+	pendingDeletes: Set<string>;
+	tombstonesOnDisk: Set<string>;
+	pendingChanges: Set<string>;
+	inFlightNotes: Set<string>;
+	copiesBySource: Map<string, Set<string>>;
+	diskWork: Set<string>;
+	fullDiskWork: boolean;
+	mutated: Set<string>;
 }
 
 export interface LegacyNoteSeed {
@@ -281,6 +290,15 @@ export function emptyVaultNoteState(firstSync = false): VaultNoteState {
 		emittedNotices: new Set(),
 		touched: new Set(),
 		fullScan: false,
+		liveNotes: new Set(),
+		pendingDeletes: new Set(),
+		tombstonesOnDisk: new Set(),
+		pendingChanges: new Set(),
+		inFlightNotes: new Set(),
+		copiesBySource: new Map(),
+		diskWork: new Set(),
+		fullDiskWork: false,
+		mutated: new Set(),
 	};
 }
 
@@ -320,6 +338,14 @@ function cloneState(s: VaultNoteState): VaultNoteState {
 		pendingProblems: [...s.pendingProblems],
 		emittedNotices: new Set(s.emittedNotices),
 		touched: new Set(s.touched),
+		liveNotes: new Set(s.liveNotes),
+		pendingDeletes: new Set(s.pendingDeletes),
+		tombstonesOnDisk: new Set(s.tombstonesOnDisk),
+		pendingChanges: new Set(s.pendingChanges),
+		inFlightNotes: new Set(s.inFlightNotes),
+		copiesBySource: new Map([...s.copiesBySource].map(([k, v]) => [k, new Set(v)])),
+		diskWork: new Set(s.diskWork),
+		mutated: new Set(s.mutated),
 	};
 }
 
@@ -328,29 +354,67 @@ function setEntry(s: VaultNoteState, next: NoteEntry): void {
 	const old = s.notes.get(next.id);
 	if (old?.diskPath && s.byPath.get(old.diskPath) === next.id && old.diskPath !== next.diskPath) {
 		s.byPath.delete(old.diskPath);
+		const waiting = s.rowsByPath.get(old.diskPath);
+		if (waiting) s.diskWork.add(waiting);
 	}
-	if (next.diskPath !== undefined) s.byPath.set(next.diskPath, next.id);
+	if (next.diskPath !== undefined) {
+		const prev = s.byPath.get(next.diskPath);
+		if (prev && prev !== next.id) throw new Error("Multiple notes claim disk path " + next.diskPath);
+		s.byPath.set(next.diskPath, next.id);
+	}
 	const knownDoc = s.filesToDocs.get(next.file);
 	if ((old && old.file !== next.file) || (knownDoc && knownDoc !== next.id)) throw new Error("A note's file and document IDs must stay together");
 	s.filesToDocs.set(next.file, next.id);
 	s.notes.set(next.id, next);
 	s.touched.add(next.id);
-	if (next.copyOf) s.touched.add(next.copyOf);
-	if (old?.copyOf) s.touched.add(old.copyOf);
+	s.diskWork.add(next.id);
+	s.mutated.add(next.id);
+	if (next.copyOf) {
+		s.touched.add(next.copyOf);
+		let set = s.copiesBySource.get(next.copyOf);
+		if (!set) s.copiesBySource.set(next.copyOf, set = new Set());
+		set.add(next.id);
+	}
+	if (old?.copyOf) {
+		s.touched.add(old.copyOf);
+		if (old.copyOf !== next.copyOf) s.copiesBySource.get(old.copyOf)?.delete(next.id);
+	}
+	if (next.row?.deleted == null || next.diskPath !== undefined) s.liveNotes.add(next.id);
+	else s.liveNotes.delete(next.id);
+	if (next.change?.t === "del" && !next.inFlight) s.pendingDeletes.add(next.id);
+	else s.pendingDeletes.delete(next.id);
+	if (next.row?.deleted != null && next.diskPath !== undefined) s.tombstonesOnDisk.add(next.id);
+	else s.tombstonesOnDisk.delete(next.id);
+	if (next.change && !next.inFlight && !next.firstTextPending && !next.legacy) s.pendingChanges.add(next.id);
+	else s.pendingChanges.delete(next.id);
+	if (next.inFlight) s.inFlightNotes.add(next.id);
+	else s.inFlightNotes.delete(next.id);
 
-	// Rebuild affected row path index using highest-seq winner (catch-up can deliver swap seqs out of path order).
-	const touched = new Set<string>();
-	if (old?.row?.deleted === null) touched.add(old.row.path);
-	if (next.row?.deleted === null) touched.add(next.row.path);
-	for (const p of touched) {
-		let best: NoteRow | undefined;
-		for (const candidate of s.notes.values()) {
-			if (candidate.row?.deleted === null && candidate.row.path === p && (!best || candidate.row.seq > best.seq)) {
-				best = candidate.row;
+	// Update affected row path index incrementally; only scan notes when vacating an old winner path.
+	const oldLivePath = old?.row?.deleted === null ? old.row.path : undefined;
+	const nextLivePath = next.row?.deleted === null ? next.row.path : undefined;
+	if (oldLivePath !== nextLivePath || (nextLivePath !== undefined && old?.row?.seq !== next.row?.seq)) {
+		if (oldLivePath && oldLivePath !== nextLivePath && s.rowsByPath.get(oldLivePath) === next.id) {
+			let best: NoteRow | undefined;
+			for (const candidate of s.notes.values()) {
+				if (candidate.row?.deleted === null && candidate.row.path === oldLivePath && (!best || candidate.row.seq > best.seq)) {
+					best = candidate.row;
+				}
+			}
+			if (best) {
+				s.rowsByPath.set(oldLivePath, best.id);
+				s.diskWork.add(best.id);
+			} else {
+				s.rowsByPath.delete(oldLivePath);
 			}
 		}
-		if (best) s.rowsByPath.set(p, best.id);
-		else s.rowsByPath.delete(p);
+		if (nextLivePath) {
+			const currentId = s.rowsByPath.get(nextLivePath);
+			const currentSeq = currentId ? (s.notes.get(currentId)?.row?.seq ?? -1) : -1;
+			if (!currentId || currentId === next.id || next.row!.seq >= currentSeq) {
+				s.rowsByPath.set(nextLivePath, next.id);
+			}
+		}
 	}
 }
 
@@ -361,8 +425,11 @@ function setEntry(s: VaultNoteState, next: NoteEntry): void {
  * Worker row path negotiation before placement never lifts the cap prematurely.
  */
 export function hasUnresolvedConflict(state: VaultNoteState, id: string): boolean {
-	for (const c of state.notes.values()) {
-		if (c.copyOf !== id || c.conflictOriginPath === undefined) continue;
+	const copies = state.copiesBySource.get(id);
+	if (!copies) return false;
+	for (const copyId of copies) {
+		const c = state.notes.get(copyId);
+		if (!c || c.copyOf !== id || c.conflictOriginPath === undefined) continue;
 		if (c.row?.deleted != null || c.change?.t === "del") continue;
 		if (!c.diskPath || c.diskPath === c.conflictOriginPath) return true;
 	}
@@ -381,10 +448,15 @@ function pathOccupied(state: VaultNoteState, path: string, exceptId: string): bo
 	const rowOwner = state.rowsByPath.get(path);
 	if (rowOwner && rowOwner !== exceptId) return true;
 	if (state.observed.has(path) && state.byPath.get(path) !== exceptId) return true;
-	for (const other of state.notes.values()) {
-		if (other.id === exceptId) continue;
-		if ((other.change?.t === "set" || other.change?.t === "restore") && other.change.path === path) return true;
-		if (other.inFlight?.path === path && other.inFlight.action !== "del") return true;
+	for (const otherId of state.pendingChanges) {
+		if (otherId === exceptId) continue;
+		const other = state.notes.get(otherId);
+		if (other && (other.change?.t === "set" || other.change?.t === "restore") && other.change.path === path) return true;
+	}
+	for (const otherId of state.inFlightNotes) {
+		if (otherId === exceptId) continue;
+		const other = state.notes.get(otherId);
+		if (other?.inFlight?.path === path && other.inFlight.action !== "del") return true;
 	}
 	return false;
 }
@@ -470,6 +542,8 @@ function clearResolvedBlockers(state: VaultNoteState): void {
 		const authRow = state.notes.get(block.authority)?.row;
 		if (!n || (authRow && authRow.seq !== block.seq) || (n.diskPath && !block.endpoints.some(([p]) => p === n.diskPath))) {
 			state.blocked.delete(id);
+			state.touched.add(id);
+			state.diskWork.add(id);
 			continue;
 		}
 		if (block.endpoints.some(([p, prev]) => {
@@ -479,6 +553,8 @@ function clearResolvedBlockers(state: VaultNoteState): void {
 			return prev.mtime !== cur.stat.mtime || prev.size !== cur.stat.size || prev.hash !== cur.hash || cur.unreadable;
 		})) {
 			state.blocked.delete(id);
+			state.touched.add(id);
+			state.diskWork.add(id);
 		}
 	}
 }
@@ -630,6 +706,7 @@ function receiveRow(s: VaultNoteState, row: NoteRow, env: StepEnv) {
 
 export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): VaultNoteState {
 	const s = cloneState(prev);
+	s.mutated.clear();
 	s.lastOpenResult = undefined;
 	s.pendingProblems = [];
 
@@ -641,7 +718,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			return s;
 		}
 		case "forgotten": s.forget.delete(input.req); return s;
-		case "recheck": s.fullScan = true; return s;
+		case "recheck": s.fullScan = true; s.fullDiskWork = true; return s;
 		case "crashRestart": {
 			s.dirtyPaths.clear();
 			s.observed.clear();
@@ -650,6 +727,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			// Preserve the exact outstanding approvals until inventory can recount both file types.
 			s.emittedNotices.clear();
 			s.fullScan = true;
+			s.fullDiskWork = true;
 			for (const n of s.notes.values()) {
 				const next: NoteEntry = { ...n };
 				if (next.editor === "open") next.editor = "owed-recover";
@@ -667,12 +745,14 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			s.firstSync = input.firstSync;
 			if (input.noteAuthority !== undefined) s.noteAuthority = input.noteAuthority;
 			s.fullScan = true;
+			s.fullDiskWork = true;
 			return s;
 		}
 
 		case "finishFirstSync": {
 			s.firstSync = false;
 			s.fullScan = true;
+			s.fullDiskWork = true;
 			return s;
 		}
 
@@ -681,6 +761,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			s.firstSync = seed.firstSync;
 			s.noteAuthority = true;
 			s.fullScan = true;
+			s.fullDiskWork = true;
 			for (const [id, doc] of seed.docs) s.docs.set(id, doc);
 			for (const n of seed.notes) setEntry(s, { ...n });
 			if (seed.forget) for (const [req] of seed.forget) s.forget.set(req, true);
@@ -692,10 +773,21 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			if (count > 0) s.dirtyPaths.set(input.path, count);
 			else {
 				s.dirtyPaths.delete(input.path);
-				const ownerId = s.byPath.get(input.path) ?? s.rowsByPath.get(input.path);
-				if (ownerId) s.touched.add(ownerId);
-				for (const n of s.notes.values()) {
-					if (desiredPath(n) === input.path || n.change?.path === input.path) s.touched.add(n.id);
+				const diskOwner = s.byPath.get(input.path);
+				if (diskOwner) { s.touched.add(diskOwner); s.diskWork.add(diskOwner); }
+				const rowOwner = s.rowsByPath.get(input.path);
+				if (rowOwner) { s.touched.add(rowOwner); s.diskWork.add(rowOwner); }
+				for (const id of s.pendingChanges) {
+					const n = s.notes.get(id);
+					if (n && (desiredPath(n) === input.path || n.change?.path === input.path)) { s.touched.add(id); s.diskWork.add(id); }
+				}
+				for (const id of s.inFlightNotes) {
+					const n = s.notes.get(id);
+					if (n && desiredPath(n) === input.path) { s.touched.add(id); s.diskWork.add(id); }
+				}
+				for (const id of s.diskWork) {
+					const n = s.notes.get(id);
+					if (n && desiredPath(n) === input.path) s.touched.add(id);
 				}
 			}
 			return s;
@@ -711,8 +803,9 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 				for (const key of ids) { approved.add(key); held.delete(key); }
 			} else {
 				for (const key of ids) held.add(key);
-				for (const n of s.notes.values()) {
-					if (n.change?.t === "del" && !n.inFlight && selected.has(noteDeletionKey(n, false))) {
+				for (const id of [...s.pendingDeletes]) {
+					const n = s.notes.get(id);
+					if (n?.change?.t === "del" && !n.inFlight && selected.has(noteDeletionKey(n, false))) {
 						// Undoing a delete before its first set still needs a row for the saved body.
 						const change = n.row ? undefined : { t: "set" as const, path: n.change.path };
 						setEntry(s, { ...n, change, missing: undefined, diskPath: undefined, forkedHash: undefined });
@@ -722,6 +815,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			s.brakePaused = { count: held.size, declined: !!held.size, declinedIds: [...held], approvedIds: [...approved] };
 			s.emittedNotices.clear();
 			s.fullScan = true;
+			s.fullDiskWork = true;
 			return s;
 		}
 
@@ -750,6 +844,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 		case "yjsUpdate": {
 			s.docs.set(input.id, input.docState);
 			s.touched.add(input.id);
+			s.diskWork.add(input.id);
 			const n = s.notes.get(input.id);
 			if (!n) return s;
 			let next: NoteEntry = n;
@@ -790,7 +885,11 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 		}
 
 		case "answer": {
-			const owner = [...s.notes.values()].find(n => n.inFlight?.req === input.req);
+			let owner: NoteEntry | undefined;
+			for (const id of s.inFlightNotes) {
+				const candidate = s.notes.get(id);
+				if (candidate?.inFlight?.req === input.req) { owner = candidate; break; }
+			}
 			if (!owner || !owner.inFlight || owner.inFlight.accepted !== undefined) return s;
 			const p = owner.inFlight;
 			if (input.ok !== undefined) {
@@ -957,6 +1056,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			if (isFullScan) {
 				s.listingComplete = input.listingComplete;
 				s.fullScan = true;
+				s.fullDiskWork = true;
 				if (input.listingComplete) s.observed = new Map(input.files);
 				else for (const [p, f] of input.files) s.observed.set(p, f);
 				if (input.event === "startup" && input.listingComplete && s.intent) {
@@ -970,17 +1070,12 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 					if (id && input.event === "changed" && !s.intent) blockNote(s, id, id, s.notes.get(id)?.row?.seq ?? 0, [input.path]);
 				}
 				if (input.from && !input.files.has(input.from) && input.listingComplete) s.observed.delete(input.from);
-				if (input.path) {
-					const owner = s.byPath.get(input.path) ?? s.rowsByPath.get(input.path);
-					if (owner) s.touched.add(owner);
-				}
-				if (input.from) {
-					const owner = s.byPath.get(input.from) ?? s.rowsByPath.get(input.from);
-					if (owner) s.touched.add(owner);
-				}
-				if (input.to) {
-					const owner = s.byPath.get(input.to) ?? s.rowsByPath.get(input.to);
-					if (owner) s.touched.add(owner);
+				for (const p of [input.path, input.from, input.to]) {
+					if (!p) continue;
+					const diskOwner = s.byPath.get(p);
+					if (diskOwner) { s.touched.add(diskOwner); s.diskWork.add(diskOwner); }
+					const rowOwner = s.rowsByPath.get(p);
+					if (rowOwner) { s.touched.add(rowOwner); s.diskWork.add(rowOwner); }
 				}
 			}
 			clearResolvedBlockers(s);
@@ -1018,8 +1113,21 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			}
 
 			// Clear missing & handle causal fingerprint-matched own-write confirmation on visible files.
-			for (const [id, n] of [...s.notes]) {
-				if (!n.diskPath) continue;
+			const touchedIds: string[] = [];
+			if (isFullScan) {
+				for (const id of s.notes.keys()) touchedIds.push(id);
+			} else {
+				const seenIds = new Set<string>();
+				for (const p of [...input.files.keys(), input.path, input.from, input.to]) {
+					if (!p) continue;
+					const id = s.byPath.get(p);
+					if (id && !seenIds.has(id)) { seenIds.add(id); touchedIds.push(id); }
+				}
+				if (s.intent && !seenIds.has(s.intent.id)) touchedIds.push(s.intent.id);
+			}
+			for (const id of touchedIds) {
+				const n = s.notes.get(id);
+				if (!n?.diskPath) continue;
 				const obs = s.observed.get(n.diskPath);
 				if (!obs) continue;
 				if (obs.unreadable) {
@@ -1051,7 +1159,8 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			}
 
 			// First-sync join vs new file creation for unowned readable paths.
-			for (const [path, obs] of s.observed) {
+			const unownedSource = isFullScan ? s.observed : input.files;
+			for (const [path, obs] of unownedSource) {
 				if (s.byPath.has(path)) continue;
 				if (s.intent?.path === path) continue;
 				if (obs.unreadable || obs.text === undefined) continue;
@@ -1123,7 +1232,13 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 						} else markMissingNote(s, n, n.diskPath, env);
 					}
 				};
-				for (const n of [...s.notes.values()]) checkDelete(n);
+				if (input.event === "startup") {
+					for (const n of [...s.notes.values()]) checkDelete(n);
+				} else if (input.event === "deleted" && input.mayDelete !== false && input.path) {
+					const id = s.byPath.get(input.path);
+					const n = id ? s.notes.get(id) : undefined;
+					if (n) checkDelete(n);
+				}
 			}
 			return s;
 		}
@@ -1352,12 +1467,15 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 	// Known limit: deletions made one by one while the app runs don't trip the brake (catching that would need a time window).
 	const pendingDeleteIds: string[] = [];
 	const incomingRemoveIds: string[] = [];
-	let totalLiveFiles = env.attachmentTotalLive ?? 0;
+	const totalLiveFiles = (env.attachmentTotalLive ?? 0) + s.liveNotes.size;
 
-	for (const n of s.notes.values()) {
-		if (n.row?.deleted == null || n.diskPath !== undefined) totalLiveFiles++;
-		if (n.change?.t === "del" && !n.inFlight) pendingDeleteIds.push(noteDeletionKey(n, false));
-		if (n.row?.deleted != null && n.diskPath && !s.blocked.has(n.id)) {
+	for (const id of s.pendingDeletes) {
+		const n = s.notes.get(id);
+		if (n?.change?.t === "del" && !n.inFlight) pendingDeleteIds.push(noteDeletionKey(n, false));
+	}
+	for (const id of s.tombstonesOnDisk) {
+		const n = s.notes.get(id);
+		if (n?.row?.deleted != null && n.diskPath && !s.blocked.has(n.id)) {
 			const docState = s.docs.get(n.id);
 			if (!docState || !env.crdt.outsideDeletion(n.row, docState)) incomingRemoveIds.push(noteDeletionKey(n, true));
 		}
@@ -1421,8 +1539,9 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 	}
 
 	// Emit Worker requests (unless paused by brake above).
-	for (const n of [...s.notes.values()]) {
-		if (!n.change || n.inFlight || n.firstTextPending || n.legacy || noteRequestBlocked(s, n)) continue;
+	for (const id of [...s.pendingChanges]) {
+		const n = s.notes.get(id);
+		if (!n || !n.change || n.inFlight || n.firstTextPending || n.legacy || noteRequestBlocked(s, n)) continue;
 		const change = n.change;
 		if (isDirty(s, change.path)) continue;
 		if (change.t === "set" && n.row && (n.row.deleted !== null || n.row.path === change.path || n.row.path !== change.basePath)) {
@@ -1529,9 +1648,21 @@ function handleConflictOrHold(
 	return updatedOriginal;
 }
 
-function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undefined {
-	const sorted = [...s.notes.values()].sort((a, b) => a.id.localeCompare(b.id));
+function isSettledOnDisk(s: VaultNoteState, n: NoteEntry, env: StepEnv): boolean {
+	if (n.row?.deleted != null) return n.change?.t !== "restore";
+	const want = desiredPath(n);
+	if (!want || n.diskPath !== want || n.editor !== "closed" || n.held || s.blocked.has(n.id)) return false;
+	if (n.intended !== undefined || n.forkedHash !== undefined || n.copyOf !== undefined) return false;
+	const docState = s.docs.get(n.id);
+	if (docState === undefined || docState !== n.baseState || isDirty(s, want)) return false;
+	if (!s.listingComplete) return false;
+	const obs = s.observed.get(want);
+	if (!obs || obs.unreadable) return false;
+	const docText = cachedText(env.crdt, docState);
+	return docText !== undefined && obs.text === docText;
+}
 
+function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undefined {
 	const declinedIncoming = new Set(s.brakePaused?.declined ? (s.brakePaused.declinedIds ?? []) : []);
 	const placementPath = (n: NoteEntry) => {
 		const want = desiredPath(n);
@@ -1540,8 +1671,10 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 	};
 
 	// P1: Remove live disk files for confirmed tombstones (held when brake declined).
-	for (const n of sorted) {
-		if (declinedIncoming.has(noteDeletionKey(n, true))) continue;
+	const tombstoneIds = [...s.tombstonesOnDisk].sort();
+	for (const id of tombstoneIds) {
+		const n = s.notes.get(id);
+		if (!n || declinedIncoming.has(noteDeletionKey(n, true))) continue;
 		if (!n.diskPath || n.held || n.editor === "open" || s.blocked.has(n.id) || isDirty(s, n.diskPath)) continue;
 		if (n.row?.deleted == null) continue;
 		const docState = s.docs.get(n.id);
@@ -1555,6 +1688,26 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 		if (obs.text !== storedBase && obs.text !== storedDoc && !(n.forkedHash !== undefined && expectedHash === n.forkedHash)) continue;
 		return { kind: "remove", id: n.id, path: n.diskPath, expectedHash, seq: n.row.seq };
 	}
+
+	let candidateIds: string[];
+	if (s.fullDiskWork) {
+		s.fullDiskWork = false;
+		s.diskWork.clear();
+		candidateIds = [...s.notes.keys()].sort();
+		for (const id of candidateIds) {
+			const n = s.notes.get(id)!;
+			if (!isSettledOnDisk(s, n, env)) s.diskWork.add(id);
+		}
+		candidateIds = [...s.diskWork];
+	} else {
+		candidateIds = [...s.diskWork].sort();
+		for (const id of candidateIds) {
+			const n = s.notes.get(id);
+			if (!n || isSettledOnDisk(s, n, env)) s.diskWork.delete(id);
+		}
+		candidateIds = candidateIds.filter(id => s.diskWork.has(id));
+	}
+	const sorted = candidateIds.map(id => s.notes.get(id)!);
 
 	// P2: Move placed files whose desired path moved to a free path (run before vacating occupants).
 	for (const n of sorted) {
@@ -1720,13 +1873,16 @@ export class NoteDevice {
 			state.forget = new Map(meta.forget);
 			if (meta.blocked) state.blocked = new Map(meta.blocked);
 		}
+		const states = entries.length ? new Map((await store.list<Uint8Array>("state:")).map(([k, v]) => [k.slice("state:".length), v])) : new Map<string, Uint8Array>();
 		for (const [k, entry] of entries) {
 			const id = k.slice(NOTE_STATE_PREFIX.length);
 			setEntry(state, { ...entry, id });
-			const doc = await store.get<Uint8Array>("state:" + id);
+			const doc = states.get(id);
 			if (doc) state.docs.set(id, doc);
 		}
 		state.fullScan = true;
+		state.fullDiskWork = true;
+		state.mutated.clear();
 		checkNoteInvariants(state);
 		return new NoteDevice(store, state);
 	}
@@ -1742,7 +1898,6 @@ export class NoteDevice {
 			const before = this.state;
 			const result = step(before, input, env);
 			const after = result.state;
-			checkNoteInvariants(after);
 
 			const puts = new Map<string, unknown>();
 			const deletes: string[] = [];
@@ -1756,15 +1911,19 @@ export class NoteDevice {
 					}
 				}
 			}
-			for (const [id, entry] of after.notes) {
+			for (const id of after.mutated) {
+				const entry = after.notes.get(id);
+				if (!entry) continue;
 				if (before.notes.get(id) !== entry) puts.set(NOTE_STATE_PREFIX + id, entry);
 				// Catch-up can defer publication while a disk event creates a new note.
 				// Its private body and the obligation to publish must survive the same crash.
 				const doc = after.docs.get(id);
 				if (entry.unpublished && doc && doc !== before.docs.get(id)) puts.set("state:" + id, doc);
 			}
-			for (const id of before.notes.keys()) {
-				if (!after.notes.has(id)) deletes.push(NOTE_STATE_PREFIX + id);
+			if (after.notes.size < before.notes.size) {
+				for (const id of before.notes.keys()) {
+					if (!after.notes.has(id)) deletes.push(NOTE_STATE_PREFIX + id);
+				}
 			}
 			const metaChanged =
 				before.firstSync !== after.firstSync ||

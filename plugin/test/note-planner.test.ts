@@ -637,3 +637,27 @@ test("a storage refusal preserves the note request without scheduling an immedia
 		assert.ok(!r.actions.some(a => a.t === "workerReq" || a.t === "forget"));
 	}
 });
+
+test("NoteDevice.open batch-loads note states via list rather than per-note gets", async () => {
+	const env = makeEnv();
+	const mem = new Memory();
+	const entries = new Map<string, unknown>();
+	let gets = 0, lists = 0;
+	for (let i = 0; i < 5; i++) {
+		const id = `note-${i}`.padEnd(16, "0");
+		const doc = env.crdt.create(`body ${i}`, 1);
+		entries.set("table/note-state/" + id, { id, file: "f" + id, editor: "closed", baseState: doc });
+		entries.set("state:" + id, doc);
+	}
+	await mem.commit(entries, []);
+	const counted = {
+		async get<T>(k: string) { gets++; return mem.get<T>(k); },
+		async list<T>(prefix: string) { lists++; return mem.list<T>(prefix); },
+		commit: mem.commit.bind(mem),
+	};
+	const dev = await NoteDevice.open(counted);
+	assert.equal(dev.snapshot().notes.size, 5);
+	assert.equal(dev.snapshot().docs.size, 5);
+	assert.equal(gets, 1);
+	assert.equal(lists, 2);
+});

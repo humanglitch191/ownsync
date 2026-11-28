@@ -26,13 +26,17 @@ export class TableSync {
 	private synced = false;
 	private initialized = false;
 	private startup = true;
+	private attachmentsDirty = true;
+	private pendingAttachmentDrain = true;
 	private queue: Promise<unknown> = Promise.resolve();
 	private inputs: DiskInputs;
 	private key?: Promise<Uint8Array>;
 	constructor(private store: Store, private keys: VaultKeys, private disk: DiskPort, allowed: (p: string) => boolean,
 		attachments: boolean, maxFileSize: number, private problem: (what: string, err: unknown) => void) {
 		this.notes = new NoteSession(store);
-		this.notes.beforeInventory = () => this.planAttachments({kind:"settle"});
+		this.notes.beforeInventory = async () => {
+			if (this.attachmentsDirty || this.notes.env.attachmentTotalLive === undefined) await this.planAttachments({kind:"settle"});
+		};
 		this.inputs = {
 			id, attachments, maxFileSize, allowed, problem,
 			holdRemove: (file, seq) => !!this.notes.state?.brakePaused?.declinedIds?.includes(`remove/${file}/${seq}`),
@@ -162,11 +166,14 @@ export class TableSync {
 	}
 	async connect(ask: Ask, engine?: Engine) {
 		this.engine = engine; this.textCaughtUp = false; this.noteActive = false;
-		this.ask = ask; this.synced = false; this.notes.env.catchingUp = !!engine;
+		this.ask = ask; this.synced = false; this.pendingAttachmentDrain = true; this.notes.env.catchingUp = !!engine;
 		await this.open();
 		return this.device!.change(s => s.cursor);
 	}
-	disconnect() { this.ask = undefined; this.synced = false; this.notes.env.catchingUp = false; }
+	disconnect() {
+		this.ask = undefined; this.synced = false; this.notes.env.catchingUp = false;
+		if (this.engine?.tableNotesReady) this.attachmentsDirty = true;
+	}
 	row(frame: AttachmentRow) {
 		const session = this.ask;
 		return this.run(async () => {
@@ -176,10 +183,12 @@ export class TableSync {
 					const note = await this.openNote(frame);
 					await this.notes.input({t:"row", row:note, catchUp:!!this.engine && !this.synced});
 					await this.device!.change(s => catchUp(s, { cursor: frame.seq }));
-					if (this.noteActive) this.schedule();
+					if (this.noteActive) this.schedule(false);
 					return;
 				}
 				const row = await this.openRow(frame);
+				this.attachmentsDirty = true;
+				this.pendingAttachmentDrain = true;
 				await this.device!.change(s => catchUp(s, row));
 				if (this.synced) this.schedule();
 			} catch (e) {
@@ -196,6 +205,7 @@ export class TableSync {
 		const session = this.ask;
 		return this.run(async () => {
 			if (!session || this.ask !== session) return;
+			this.pendingAttachmentDrain = true;
 			await this.device!.change(s => catchUp(s, { cursor }));
 			if (!this.initialized) await this.store.commit(new Map([["table/initialized", true]]), []);
 			this.initialized = true; this.synced = true;
@@ -217,14 +227,14 @@ export class TableSync {
 	private async startNotesWhenReady() {
 		if (!this.engine || !this.textCaughtUp || !this.synced || this.noteActive) return;
 		this.notes.env.catchingUp = false;
-		if (this.engine.tableNotesReady) await this.planAttachments({kind: "settle"});
+		if (this.engine.tableNotesReady && this.attachmentsDirty) await this.planAttachments({kind: "settle"});
 		await this.engine.initializeNoteFiles();
 		await this.notes.input({t:"recheck"});
 		if (!this.engine.tableNotesReady) throw new Error("Note handoff did not complete");
 		this.noteActive = true;
 		this.schedule();
 	}
-	noteWork() { if (this.synced && this.noteActive) this.schedule(); }
+	noteWork() { if (this.synced && this.noteActive) this.schedule(false); }
 	private async transmitNote(doc: string, p: NoteRequest) {
 		const {action, file, base, path, req, change} = p;
 		const deletion = action === "del" && change.t === "del";
@@ -261,6 +271,7 @@ export class TableSync {
 		return this.run(async () => {
 			if (!this.device) return;
 			this.newDrain();
+			this.attachmentsDirty = true;
 			if (this.startup && !this.synced) {
 				// A returning device knows its old file IDs. Keep explicit offline moves; D13
 				// cannot infer them later when several files had identical bytes.
@@ -308,8 +319,10 @@ export class TableSync {
 		if (this.startup) {
 			await planDisk(d,this.disk,this.inputs,{kind:"startup"},this.failedDownloads,false);
 			this.startup = false;
+			if (event.kind !== "settle") await planDisk(d, this.disk, this.inputs, event, this.failedDownloads);
+		} else {
+			await planDisk(d, this.disk, this.inputs, event, this.failedDownloads);
 		}
-		await planDisk(d, this.disk, this.inputs, event, this.failedDownloads);
 		const counts = await d.change(s => {
 			const deletes: {key: string; incoming: boolean}[] = [];
 			const live = new Set(s.local.keys());
@@ -330,22 +343,28 @@ export class TableSync {
 			return {attachmentTotalLive:live.size, attachmentDeletes:deletes};
 		});
 		Object.assign(this.notes.env, counts);
+		this.attachmentsDirty = false;
+		this.pendingAttachmentDrain = true;
 	}
 	private async drive(event: Event) {
 		const d = this.device!, before = d.revision;
 		if (this.keys.state.pending?.tokenHash) return;
-		await this.planAttachments(event);
+		const ranAttachments = this.attachmentsDirty || this.notes.env.attachmentTotalLive === undefined;
+		if (ranAttachments) await this.planAttachments(event);
 		if (this.engine && !this.noteActive) return;
 		if (this.noteActive) await this.notes.input({t:"recheck"});
 		const brake = this.notes.state?.brakePaused;
 		if (brake?.awaiting) return;
 		const held = new Set(brake?.declinedIds);
-		await d.change(s => {
-			if (s.intent?.kind === "remove" && held.has(`remove/${s.intent.file}/${s.intent.seq}`)) s.intent = undefined;
-			for (const [file,p] of s.pending) if (p.request.t === "del" && p.acceptedDelete === undefined && held.has(`del/${file}/${p.request.req}`)) {
-				s.pending.delete(file); s.local.delete(file); // The confirmed row will be materialized again.
-			}
-		});
+		if (held.size) {
+			await d.change(s => {
+				if (s.intent?.kind === "remove" && held.has(`remove/${s.intent.file}/${s.intent.seq}`)) s.intent = undefined;
+				for (const [file,p] of s.pending) if (p.request.t === "del" && p.acceptedDelete === undefined && held.has(`del/${file}/${p.request.req}`)) {
+					s.pending.delete(file); s.local.delete(file); // The confirmed row will be materialized again.
+				}
+			});
+			if (d.revision !== before) this.attachmentsDirty = true;
+		}
 		if (this.noteActive && this.synced) {
 			for (const req of this.notes.state!.forget.keys()) {
 				await this.request({ t: "forget", req: unhex(req) }, f => f.t === "forgotten" && hex(f.req) === req);
@@ -357,8 +376,10 @@ export class TableSync {
 				catch (err) { this.failedNotes.add(n.id); this.problem(n.inFlight.path, err); }
 			}
 		}
-		if (!this.inputs.attachments) return;
+		if (!this.inputs.attachments) { this.attachmentsDirty = false; this.pendingAttachmentDrain = false; return; }
 		if (!this.synced || !this.ask) return;
+		if (!ranAttachments && !this.attachmentsDirty && !this.pendingAttachmentDrain) return;
+		this.pendingAttachmentDrain = false;
 		await d.sendForgets(p => this.forget(p));
 		// An accepted delete waits for its ordered row. Let incoming rows run between passes.
 		const files = await d.change(s => [...s.pending].filter(([, p]) => p.acceptedDelete === undefined).map(([file]) => file));
@@ -370,7 +391,9 @@ export class TableSync {
 		}
 		if (await d.change(s => s.intent && !(s.intent.kind === "remove" && held.has(`remove/${s.intent.file}/${s.intent.seq}`)))) await executeIntent(d, this.disk, this.inputs, this.failedDownloads);
 		await this.collectStages();
-		if (await d.needsAnotherPass(before, this.passes, [this.failedDownloads, this.failedSends])) this.schedule(false);
+		const another = await d.needsAnotherPass(before, this.passes, [this.failedDownloads, this.failedSends]);
+		this.attachmentsDirty = another;
+		if (another) this.schedule(false);
 		else this.passes.clear();
 	}
 	private async collectStages() {
@@ -406,6 +429,7 @@ export class TableSync {
 			while (await d.change(s => s.pending.get(file)?.request.t === "restore")) {
 				if ((await this.send(file)).gone) return "gone";
 			}
+			this.attachmentsDirty = true;
 			this.schedule();
 			return d.change(s => { const r = s.latest.get(file); return r?.deleted === null ? r.path : undefined; });
 		});
