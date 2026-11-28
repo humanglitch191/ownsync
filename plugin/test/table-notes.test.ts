@@ -16,7 +16,7 @@ const key = new Uint8Array(32), keys = { vmk: key, epoch: 0, vaultId: new Uint8A
 const note: NoteRow = { kind: "note", id: "3a".repeat(8), path: "draft.md", file: "ff".repeat(16), seq: 1, deleted: null };
 function table(device: Device) {
 	const { store } = attachmentFs(device.files, device.data);
-	return new TableSync(store, keys, new Files(), () => true, false, 0, (_, e) => device.problems.push(String(e)));
+	return new TableSync(store, keys, new Files(), () => true, false, 0, (context, e) => device.problems.push(context + ": " + String(e)));
 }
 
 test("table note editors use the placed ID and the durable Yjs stream regardless of row/text arrival order", async () => {
@@ -672,4 +672,51 @@ test("a three-name legacy gap keeps the table name and tells the holder both nam
 		assert.match(d.problems[0]!,/after\.md/);
 		assert.match(d.problems[0]!,/before\.md/);
 	} finally { projection.close(); index.destroy(); d.crash(); }
+});
+
+test("a refused note stays pending while a second note publishes, then retries on reconnect", async () => {
+	const { d, disk, t } = await planner();
+	let refuse = true, seq = 1;
+	const attempts: string[] = [];
+	const ask = async (packet: Uint8Array): Promise<ServerFrame> => {
+		const f = decodeClient(packet);
+		if (f.t === "forget") return {t:"forgotten",req:f.req};
+		assert.equal(f.t, "set");
+		const req = Buffer.from(f.req).toString("hex");
+		attempts.push(req);
+		if (refuse && req === attempts[0]) return { t: "refused", req: f.req, row: null, missing: true };
+		const row = {file:f.file, pathkey:f.pathkey, record:f.record, deleted:null, seq:++seq, version:null};
+		void t.row(row);
+		return {t:"ok", req:f.req, seq};
+	};
+	await t.connect(ask, d.engine!); await t.ready(seq); await t.notesCaughtUp();
+	for (const path of ["first.md", "second.md"]) {
+		disk.edit(path, path); d.engine!.diskChanged(path);
+	}
+	await d.idle(); d.connect(); await quiesce([d]); await t.idle();
+	const entries = [...t.notes.state!.notes.values()];
+	const pending = entries.find(n => n.inFlight?.req === attempts[0]);
+	assert.ok(pending?.inFlight);
+	assert.ok(entries.some(n => n.row && n.id !== note.id && n.id !== pending.id));
+	const settled = attempts.length;
+	await t.idle(); assert.equal(attempts.length, settled);
+	refuse = false;
+	t.disconnect(); await t.connect(ask, d.engine!); await t.ready(seq);
+	await t.notesCaughtUp(); await t.idle();
+	assert.equal(t.notes.get(pending.id)?.deleted, null);
+	assert.equal(attempts[attempts.length - 1], attempts[0], "the retained request ID was replayed");
+	d.crash();
+});
+
+test("an invalid sealed table row reports its sequence and stops the page cursor", async () => {
+	const { d, t } = await planner();
+	await t.connect(async () => assert.fail("Unexpected request"));
+	const valid = await t.wireNote({...note, seq:2});
+	valid.record[valid.record.length - 1]! ^= 1;
+	const received = t.row(valid), end = t.ready(valid.seq);
+	await assert.rejects(received, { name: "OperationError" });
+	await end; await t.idle();
+	assert.ok(d.problems.some(p => p.includes("Cannot apply file table row at sequence 2")));
+	assert.ok(((d.data.get("table/meta") as {cursor:number} | undefined)?.cursor ?? 0) < valid.seq);
+	d.crash();
 });

@@ -623,3 +623,17 @@ test("the deletion prompt counts both file types and a stale answer covers only 
 	assert.equal(r.state.brakePaused?.awaiting,true);
 	assert.deepEqual(r.state.brakePaused?.reviewIds,env.attachmentDeletes.map(d => d.key));
 });
+
+test("a storage refusal preserves the note request without scheduling an immediate retry", () => {
+	const env = makeEnv(), path = "kept.md";
+	let r = runStep(emptyVaultNoteState(), {t:"diskObs", event:"changed", path, listingComplete:true,
+		files:new Map([[path,obsFile(path,"kept")]])}, env);
+	const [id] = r.state.notes.keys();
+	r = runStep(r.state, {t:"yjsUpdate", id:id!, docState:r.state.docs.get(id!)!, isFirstTextAck:true}, env);
+	const req = r.state.notes.get(id!)!.inFlight!.req;
+	for (const missing of [true, false]) {
+		r = runStep(r.state, {t:"answer", req, refused:{row:null,missing}}, env);
+		assert.equal(r.state.notes.get(id!)!.inFlight?.req, req);
+		assert.ok(!r.actions.some(a => a.t === "workerReq" || a.t === "forget"));
+	}
+});

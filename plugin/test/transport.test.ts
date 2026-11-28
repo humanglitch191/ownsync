@@ -420,3 +420,25 @@ test("an oversized note reaches a live peer and a fresh device across multipart 
 	await until([a.d, c.d], () => disk(c.d)["Large.md"] === text && c.link.status === "synced");
 	assert.deepEqual([...a.problems, ...b.problems, ...c.problems], []);
 });
+
+test("transport reports a rejected table row or catch-up marker before disconnecting", async () => {
+	const vault = "vault-unreadable-row", writer = await device("writer", vault);
+	await writer.link.connect();
+	await until([writer.d], () => writer.link.status === "synced");
+	writer.d.write("Example.md", "hello");
+	await until([writer.d], () => !!writer.table.notes.at("Example.md"));
+
+	for (const method of ["row", "ready", "notesCaughtUp"] as const) {
+		const reader = await device("reader-" + method, vault);
+		const failure = new Error("cannot apply " + method);
+		reader.table[method] = async () => { throw failure; };
+		let problemsAtClose: string[] | undefined;
+		const disconnect = reader.table.disconnect.bind(reader.table);
+		reader.table.disconnect = () => { problemsAtClose ??= [...reader.problems]; disconnect(); };
+		try {
+			await reader.link.connect();
+			await until([reader.d], () => problemsAtClose !== undefined);
+			assert.ok(problemsAtClose!.includes("a message from the Worker: " + failure), method);
+		} finally { reader.link.disconnect(); }
+	}
+});

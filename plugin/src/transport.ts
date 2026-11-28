@@ -101,7 +101,7 @@ export class Transport {
 			if (ws !== this.ws) return;
 			let frame: ServerFrame;
 			try { frame = decodeServer(new Uint8Array(e.data as ArrayBuffer)); }
-			catch (err) { this.opts.onProblem?.("a message from the Worker", err); ws.close(); return; }
+			catch (err) { this.receiveFailed(ws, err); return; }
 			// A rotation can be waiting for an upload inside the engine's receive queue.
 			// Upload receipts have no engine effects and must be delivered independently.
 			if (frame.t === "multipart") this.multipart = frame.enabled;
@@ -111,10 +111,7 @@ export class Transport {
 				}
 				return;
 			}
-			this.receiving = this.receiving.then(() => this.receive(ws, frame)).catch((err) => {
-				this.opts.onProblem?.("a message from the Worker", err);
-				ws.close();
-			});
+			this.receiving = this.receiving.then(() => this.receive(ws, frame)).catch(err => this.receiveFailed(ws, err));
 		};
 		ws.onclose = (e: CloseEvent) => this.closed(ws, e.code);
 	}
@@ -263,6 +260,12 @@ export class Transport {
 		});
 	}
 
+	private receiveFailed(ws: WebSocket, err: unknown) {
+		if (ws !== this.ws) return;
+		this.opts.onProblem?.("a message from the Worker", err);
+		ws.close();
+	}
+
 	private async receive(ws: WebSocket, f: ServerFrame): Promise<void> {
 		if (ws !== this.ws) return;
 		if (this.incoming && f.t === "more") {
@@ -292,7 +295,7 @@ export class Transport {
 		if (this.switched) {
 			if (f.t === "row" || f.t === "tableSynced") {
 				const apply = f.t === "row" ? sync.row(f.row) : sync.ready(f.seq);
-				void apply.then(() => this.finishCatchUp(ws)).catch(() => ws.close()); return;
+				void apply.then(() => this.finishCatchUp(ws)).catch(err => this.receiveFailed(ws, err)); return;
 			}
 			if (f.t === "tableMore") { ws.send(encodeClient({t:"since",after:f.seq})); return; }
 			if (f.t === "stored" || f.t === "chunk" || f.t === "missing" || f.t === "marked") return;
@@ -309,7 +312,7 @@ export class Transport {
 			await this.engine.receive(f);
 			if (f.t === "synced") {
 				this.textCaughtUp = true;
-				void sync.notesCaughtUp().then(() => this.finishCatchUp(ws)).catch(() => ws.close());
+				void sync.notesCaughtUp().then(() => this.finishCatchUp(ws)).catch(err => this.receiveFailed(ws, err));
 			}
 			return;
 		}

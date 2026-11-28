@@ -793,8 +793,8 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			const owner = [...s.notes.values()].find(n => n.inFlight?.req === input.req);
 			if (!owner || !owner.inFlight || owner.inFlight.accepted !== undefined) return s;
 			const p = owner.inFlight;
-			s.forget.set(p.req, true);
 			if (input.ok !== undefined) {
+				s.forget.set(p.req, true);
 				// If the ordered Row stream already delivered seq >= ok, finish immediately instead of wedging inFlight.
 				if (owner.row && owner.row.seq >= input.ok) {
 					const next: NoteEntry = { ...owner, inFlight: undefined };
@@ -811,6 +811,9 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 				}
 				return s;
 			}
+			// A storage refusal provides no new base. Keep the durable request for the
+			// next drain; replacing it here would immediately schedule it again.
+			if (input.refused && (!input.refused.row || input.refused.missing)) return s;
 			const refusedRow = input.refused?.row ?? null;
 			if (refusedRow) receiveRow(s, refusedRow, env);
 			const next: NoteEntry = { ...s.notes.get(owner.id)!, inFlight: undefined };

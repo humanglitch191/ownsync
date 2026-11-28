@@ -547,7 +547,8 @@ class HistoryModal extends Modal {
 						const result = await engine.restoreAttachment(entry.id);
 						if (result === "gone") throw new Error("Its file is no longer stored.");
 						if (result === "offline") throw new Error("Ownsync needs to be connected to your Worker for that. Try again once it has synced.");
-						say(result ? `Restored ${result}.` : "Attachment restored.");
+						if (!result) throw new Error("This deletion is no longer available. Reopen Recently deleted notes.");
+						say(`Restored ${result}.`);
 					}), { what: "the attachment" }),
 				});
 			} else {

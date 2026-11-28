@@ -144,9 +144,9 @@ export class TableSync {
 			if (reply.t !== "stored") throw new Error("Worker could not store attachment chunk");
 		}
 	}
-	private run<T>(work: () => Promise<T>) {
+	private run<T>(work: () => Promise<T>, context = "attachment sync") {
 		const result = this.queue.then(work);
-		this.queue = result.catch(err => this.problem("attachment sync", err));
+		this.queue = result.catch(err => this.problem(context, err));
 		return result;
 	}
 	async idle() {
@@ -187,9 +187,10 @@ export class TableSync {
 					await this.device!.change(s => catchUp(s, { cursor: frame.seq })); return;
 				}
 				// A later page-end marker must never commit past an unreadable row.
-				this.disconnect(); throw e;
+				this.disconnect();
+				throw e;
 			}
-		});
+		}, `Cannot apply file table row at sequence ${frame.seq}`);
 	}
 	ready(cursor: number) {
 		const session = this.ask;
@@ -233,17 +234,20 @@ export class TableSync {
 		const frame: ClientFrame = action === "set" ? { ...common, t: action, base, version: null } : { ...common, t: action, base: base! };
 		const answer = await this.request(frame, f => (f.t === "ok" || f.t === "refused") && hex(f.req) === req);
 		if (answer.t === "ok") await this.notes.input({t: "answer", req, ok: answer.seq});
-		else if (answer.t === "refused" && answer.row && !answer.missing)
-			await this.notes.input({t: "answer", req, refused: {row: await this.openNote(answer.row), missing: false}});
-		else throw new Error("Worker could not store the note change");
+		else if (answer.t === "refused") {
+			await this.notes.input({ t: "answer", req, refused: { row: answer.row && await this.openNote(answer.row), missing: answer.missing } });
+			if (!answer.row || answer.missing) throw new Error("Worker could not store the note change");
+		} else throw new Error("Unexpected note answer");
 	}
 	// Scoped to one drain. A missing chunk must not starve other downloads or spin the socket.
 	private failedDownloads = new Set<string>();
 	private failedSends = new Set<string>();
+	private failedNotes = new Set<string>();
 	private passes = new Set<string>();
 	private newDrain() {
 		this.failedDownloads.clear();
 		this.failedSends.clear();
+		this.failedNotes.clear();
 		this.passes.clear();
 	}
 	private scheduled = false;
@@ -348,7 +352,9 @@ export class TableSync {
 				await this.notes.input({ t: "forgotten", req });
 			}
 			for (const n of this.notes.state!.notes.values()) {
-				if (n.inFlight && n.inFlight.accepted === undefined && !noteRequestBlocked(this.notes.state!, n) && visiblePath(n.inFlight.path)) await this.transmitNote(n.id, n.inFlight);
+				if (!n.inFlight || n.inFlight.accepted !== undefined || this.failedNotes.has(n.id) || noteRequestBlocked(this.notes.state!, n) || !visiblePath(n.inFlight.path)) continue;
+				try { await this.transmitNote(n.id, n.inFlight); }
+				catch (err) { this.failedNotes.add(n.id); this.problem(n.inFlight.path, err); }
 			}
 		}
 		if (!this.inputs.attachments) return;
