@@ -398,8 +398,24 @@ export class Transport {
 		}
 		if (!this.authed) {
 			// Joined after a rotation: first the older keys, which attachments uploaded before then are sealed with.
-			if (this.keys.missingOlder) await fetchRecords(this.host, this.keys.vaultId).then(({ records }) => this.keys.learnOlder(records)).catch((err) => this.opts.onProblem?.("fetching older keys", err));
-			if (ws !== this.ws) return;
+			if (this.keys.missingOlder) {
+				try {
+					const { records } = await fetchRecords(this.host, this.keys.vaultId);
+					if (ws !== this.ws) return;
+					await this.keys.learnOlder(records);
+				} catch (err) {
+					if (ws !== this.ws) return;
+					this.opts.onProblem?.("fetching older keys", err);
+					ws.close();
+					return;
+				}
+				if (ws !== this.ws) return;
+				if (this.keys.missingOlder) {
+					this.opts.onProblem?.("fetching older keys", new Error("Missing original vault key"));
+					ws.close();
+					return;
+				}
+			}
 			const token = await this.keys.token();
 			if (ws !== this.ws) return;
 			let capable: boolean;

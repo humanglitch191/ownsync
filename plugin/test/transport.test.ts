@@ -235,6 +235,38 @@ test("a device paired after a key rotation still gets attachments uploaded befor
 	assert.deepEqual([...a.problems, ...c.problems, ...a.d.problems, ...c.d.problems], []);
 });
 
+test("incomplete or failed older-key fetch closes and retries before proceeding with catch-up", async () => {
+	const a = await device("oka", "vault-missing-older"), b = await device("okb", "vault-missing-older"), b2 = await device("okb2", "vault-missing-older");
+	await Promise.all([a.link.connect(), b.link.connect(), b2.link.connect()]);
+	await until([a.d, b.d, b2.d], () => [a, b, b2].every((x) => x.link.status === "synced" && x.keys.state.head?.members.length === 3));
+	const scan = Uint8Array.from({ length: 1024 }, (_, i) => (i * 11) & 0xff);
+	a.d.write("older.bin", scan);
+	await a.table.event({ kind: "changed", path: "older.bin" });
+	await until([a.d, b.d, b2.d], () => b.d.files.get("older.bin")?.content instanceof Uint8Array, 30000);
+	await a.keys.remove(b.keys.me.id);
+	a.link.offer();
+	await until([a.d, b2.d], () => a.keys.epoch === 1 && a.link.status === "synced" && !a.keys.state.resnapshot);
+	await a.keys.remove(b2.keys.me.id);
+	a.link.offer();
+	await until([a.d], () => a.keys.epoch === 2 && a.link.status === "synced" && !a.keys.state.resnapshot);
+
+	const p = unpackPairing(a.keys.pairingPayload()!);
+	const keys = await VaultKeys.fresh("vault-missing-older", memoryPorts(), {}, new Map([[p.epoch, p.vmk]]), { number: p.number, hash: p.hash, pairedBy: p.pairerId });
+	const learn = keys.learnOlder.bind(keys);
+	let failMode: "empty" | "throw" | "ok" = "empty";
+	keys.learnOlder = async (records) => {
+		if (failMode === "empty") { failMode = "throw"; return; } // leaves missingOlder = true
+		if (failMode === "throw") { failMode = "ok"; throw new Error("network blip"); }
+		return learn(records);
+	};
+	const c = await device("okc", "vault-missing-older", key, {}, keys);
+	await c.link.connect();
+	await until([a.d, c.d], () => c.keys.keyFor(0)?.length === 32 && c.link.status === "synced", 30000);
+	assert.ok(c.problems.some(msg => msg.includes("fetching older keys") && msg.includes("Missing original vault key")));
+	assert.ok(c.problems.some(msg => msg.includes("fetching older keys") && msg.includes("network blip")));
+	await until([a.d, c.d], () => { const got = c.d.files.get("older.bin")?.content; return got instanceof Uint8Array && Buffer.compare(got, scan) === 0; }, 30000);
+});
+
 test("recovering through the Worker: a new device with only the code gets every note, and the old device is removed", async () => {
 	const vaultId = await vaultIdOf("vault-five"), r1 = await newRecovery(vaultId);
 	const created = await VaultKeys.fresh("vault-five", memoryPorts(), {}, new Map([[0, unhex(key)]]));
