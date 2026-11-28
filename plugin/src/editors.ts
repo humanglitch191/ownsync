@@ -4,7 +4,7 @@
 // Everything else counts as closed to the engine, which then keeps the file itself up to date:
 // reading view (its hidden editor is never saved), and tabs Obsidian hasn't loaded yet.
 
-import { type App, type Editor, MarkdownView } from "obsidian";
+import { type App, type Editor, MarkdownView, type TFile } from "obsidian";
 import { Compartment } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
@@ -23,6 +23,7 @@ const inView = () => activeDocument.visibilityState === "visible" && activeDocum
 
 export class Editors {
 	private bound = new Map<EditorView, Binding>();
+	private waiting = new Map<EditorView, TFile>();
 	private presence = new Map<string, Awareness>(); // note ID → this device's presence there, while an editor shows it
 	private queue: Promise<void> = Promise.resolve();
 	private stopped = false;
@@ -60,9 +61,13 @@ export class Editors {
 	}
 
 	/** Bring the bindings in line with what is on screen. Calls are handled one after another. */
-	refresh(): void {
+	refresh(modified?: TFile): void {
 		if (!this.engine.readyForEditors || this.stopped) return;
-		this.queue = this.queue.then(() => (this.stopped ? undefined : this.sync())).catch((err) => this.onProblem("connecting an editor to sync", err));
+		if (modified && ![...this.waiting.values()].includes(modified)) return;
+		this.queue = this.queue.then(async () => {
+			if (modified) await this.engine.idle(); // let the planner ingest the save before looking up the note
+			if (!this.stopped) await this.sync(modified);
+		}).catch((err) => this.onProblem("connecting an editor to sync", err));
 	}
 
 	async stop(): Promise<void> {
@@ -80,20 +85,29 @@ export class Editors {
 		});
 	}
 
-	private async sync(): Promise<void> {
+	private async sync(modified?: TFile): Promise<void> {
 		const onScreen = this.editors();
-		for (const [cm, { id }] of [...this.bound]) {
-			const view = onScreen.find((e) => e.cm === cm)?.view;
-			const showing = view?.file ? this.engine.noteAt(view.file.path) : undefined;
-			if (showing !== id || !this.engine.isOpen(id)) await this.unbind(cm, !!view);
+		if (!modified) {
+			this.waiting.clear();
+			for (const [cm, { id }] of [...this.bound]) {
+				const view = onScreen.find((e) => e.cm === cm)?.view;
+				const showing = view?.file ? this.engine.noteAt(view.file.path) : undefined;
+				if (showing !== id || !this.engine.isOpen(id)) await this.unbind(cm, !!view);
+			}
 		}
-		for (const { cm, view } of onScreen) if (!this.bound.has(cm)) await this.bind(cm, view);
+		for (const { cm, view } of onScreen) {
+			if (!this.bound.has(cm) && (!modified || (this.waiting.get(cm) === modified && view.file === modified)))
+				await this.bind(cm, view, modified);
+		}
 	}
 
-	private async bind(cm: EditorView, view: MarkdownView): Promise<void> {
+	private async bind(cm: EditorView, view: MarkdownView, modified?: TFile): Promise<void> {
 		for (let attempt = 0; attempt < 3; attempt++) {
 			// What the editor holds goes to the file first; opening the note then takes it in as an edit.
-			await view.save();
+			// A modify event already supplied disk input. Saving again here can trigger another modify.
+			if (modified && view.file !== modified) return;
+			if (view.file) this.waiting.set(cm, view.file);
+			if (!modified) await view.save();
 			const id = view.file && this.engine.noteAt(view.file.path);
 			if (!id) return; // not a synced note yet; a later refresh binds it
 			const doc = await this.engine.open(id);
@@ -116,6 +130,7 @@ export class Editors {
 			// CodeMirror's history, past any keymap.
 			Object.assign(editor, { undo: () => undo.undo(), redo: () => undo.redo() });
 			this.bound.set(cm, { id, view, editor, undo });
+			this.waiting.delete(cm);
 			this.showPeople(id);
 			return;
 		}

@@ -6,7 +6,8 @@ import { createJiti } from "jiti";
 const stub = fileURLToPath(new URL("./obsidian-events.ts", import.meta.url));
 const jiti = createJiti(import.meta.url, {alias: {obsidian: stub}, tryNative: false});
 const load = <T>(path: string): T => jiti(path) as T;
-const { Events, TFile } = load<typeof import("./obsidian-events")>(stub);
+const { Events, TFile, MarkdownView } = load<typeof import("./obsidian-events")>(stub);
+const { Doc } = load<typeof import("yjs")>("yjs");
 const Plugin = load<typeof import("../src/main")>("../src/main.ts").default;
 const { Engine } = load<typeof import("../src/core/engine")>("../src/core/engine.ts");
 const { VaultKeys } = load<typeof import("../src/keys")>("../src/keys.ts");
@@ -34,7 +35,7 @@ function sessionHost(t: TestContext) {
 	t.mock.method(VaultKeys, "open", async () => ({vaultId: new Uint8Array(16), me:{id:new Uint8Array(16)}, state:{}}));
 	t.mock.method(Transport.prototype, "connect", async () => { sockets.push("connected"); });
 	const listeners = () => vault.refs.size + workspace.refs.size;
-	return {plugin, closed, sockets, listeners};
+	return {plugin, closed, sockets, listeners, vault, workspace};
 }
 
 test("concurrent restart and attachment setting changes serialize; shutdown detaches before history drains", async t => {
@@ -96,6 +97,57 @@ function dbRequest<T>(result: T) {
 	const request = { result, onsuccess() {} };
 	queueMicrotask(() => request.onsuccess());
 	return request;
+}
+
+for (const last of ["disk reconciliation", "editor reload"]) {
+	test("a visible editor binds after " + last + " resolves a save mismatch", async t => {
+		const {plugin, vault, workspace} = sessionHost(t);
+		t.mock.method(Engine.prototype, "start", async () => {});
+		await plugin.restart();
+		const {engine} = plugin.session!;
+		const note = new Doc(), file = new TFile("open.md");
+		const text = note.getText("t");
+		text.insert(0, "base");
+		let displayed = "base edited";
+		const dispatch = t.mock.fn(), save = t.mock.fn(async () => {});
+		const view = Object.assign(new MarkdownView(), {file, save, getMode: () => "source",
+			editor: {cm: {state: {doc: {toString: () => displayed}}, dispatch}},
+			containerEl: {querySelector: () => null},
+		});
+		Object.assign(workspace, {getLeavesOfType: () => [{view}]});
+		Object.defineProperty(engine, "readyForEditors", {get: () => true});
+		t.mock.method(engine, "noteAt", () => "note");
+		const open = t.mock.method(engine, "open", async () => note);
+		const close = t.mock.method(engine, "close", async () => {});
+		const settled = latch();
+		t.mock.method(engine, "idle", () => settled.done);
+		try {
+			workspace.trigger("file-open", file);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.equal(close.mock.callCount(), 1);
+			assert.equal(dispatch.mock.callCount(), 0);
+			vault.trigger("modify", new TFile("unrelated.md"));
+			vault.trigger("modify", file);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.equal(open.mock.callCount(), 1);
+			text.insert(text.length, last === "disk reconciliation" ? " edited" : " merged");
+			settled.release();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.equal(open.mock.callCount(), 2);
+			if (last === "editor reload") {
+				assert.equal(dispatch.mock.callCount(), 0);
+				displayed = text.toString();
+				workspace.trigger("editor-change", view.editor, {file});
+				await new Promise<void>(resolve => setImmediate(resolve));
+			}
+			assert.equal(dispatch.mock.callCount(), 1);
+			assert.equal(save.mock.callCount(), 1);
+		} finally {
+			settled.release();
+			await plugin.onunload();
+			note.destroy();
+		}
+	});
 }
 
 // The save goes through the real history transaction and registered editor and vault listeners.

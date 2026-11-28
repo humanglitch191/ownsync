@@ -24,5 +24,7 @@ export class TFile {
 	stat = {size: 1, mtime: 1};
 }
 export class TFolder {}
+export class MarkdownView {}
+export const normalizePath = (path: string) => path;
 export const Platform = {};
 export const debounce = (callback: () => void) => Object.assign(callback, {cancel() {}});

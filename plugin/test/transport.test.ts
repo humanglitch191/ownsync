@@ -114,7 +114,48 @@ test("a wrong vault key is refused, and nothing is retried", async () => {
 	const bad = await device("x", "vault-one", "ab".repeat(32));
 	await bad.link.connect();
 	await until([bad.d], () => bad.link.status === "unauthorized");
+	await bad.link.wake();
+	assert.equal(bad.link.status, "unauthorized");
 	assert.equal(bad.d.files.size, 0);
+});
+
+test("successive wakes recover synced, connecting and catching-up sockets once per suspension", async () => {
+	const a = await device("awake", "vault-wake"), b = await device("asleep", "vault-wake");
+	await Promise.all([a.link.connect(), b.link.connect()]);
+	await until([a.d, b.d], () => a.link.status === "synced" && b.link.status === "synced");
+	const stale = b.link["ws"]!;
+	stale.onmessage = null; // sleep drops incoming frames without a close event
+	a.d.write("While asleep.md", "missed this");
+	await until([a.d], () => !!a.table.notes.at("While asleep.md"));
+	assert.equal(disk(b.d)["While asleep.md"], undefined);
+	async function resume(from: "synced" | "connecting" | "catching up") {
+		assert.equal(b.link.status, from);
+		const before = b.link["ws"];
+		b.link.suspended();
+		await b.link.wake();
+		const fresh = b.link["ws"];
+		assert.ok(fresh && fresh !== before, `replaced the ${from} socket`);
+		await b.link.wake(); // paired online and visible events
+		assert.equal(b.link["ws"], fresh);
+		return fresh;
+	}
+	const connecting = await resume("synced");
+	connecting.onmessage = null; // the membership reply never reaches this connection
+	await until([b.d], () => connecting.readyState === WebSocket.OPEN);
+	const catchingUp = await resume("connecting");
+	const receive = catchingUp.onmessage!;
+	catchingUp.onmessage = event => {
+		if (b.link.status !== "catching up") receive.call(catchingUp, event);
+	};
+	await until([b.d], () => b.link.status === "catching up");
+	const fresh = await resume("catching up");
+	await until([b.d], () => b.link.status === "synced" && disk(b.d)["While asleep.md"] === "missed this");
+	await b.link.wake(); // the second notification may arrive after catch-up finished
+	assert.equal(b.link["ws"], fresh);
+	assert.deepEqual(b.problems, []);
+	b.link.disconnect();
+	await b.link.wake();
+	assert.equal(b.link["ws"], null);
 });
 
 test("presence reaches the other device's editors, never its engine, and is throttled", async () => {

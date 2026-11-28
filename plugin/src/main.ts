@@ -151,9 +151,14 @@ export default class OwnsyncPlugin extends Plugin {
 			checkCallback: checking => this.session?.engine.reviewHeldDeletions(checking) ?? false });
 		this.addCommand({ id: "show-status", name: "Show sync status", callback: () => say(this.describe(), 10000) });
 		// Phones suspend the app and drop its connection without telling it: reconnect when it comes back.
-		const wake = () => { if (activeDocument.visibilityState === "visible" && this.status === "offline") void this.session?.transport.connect().catch(() => {}); };
+		const wake = () => {
+			const transport = this.session?.transport;
+			if (activeDocument.visibilityState !== "visible" || !navigator.onLine) transport?.suspended();
+			else void transport?.wake().catch(err => this.problem("reconnecting to the Worker", err));
+		};
 		this.registerDomEvent(activeDocument, "visibilitychange", wake);
 		this.registerDomEvent(window, "online", wake);
+		this.registerDomEvent(window, "offline", wake);
 		// Presence (cursors, avatars) goes out only while Obsidian is in view: each frame wakes the vault's Durable Object.
 		const viewChanged = () => this.session?.editors.viewChanged();
 		this.registerDomEvent(activeDocument, "visibilitychange", viewChanged);
@@ -454,7 +459,11 @@ export default class OwnsyncPlugin extends Plugin {
 		};
 		const refs: [{ offref(ref: EventRef): void }, EventRef][] = [
 			[vault, vault.on("create", (f) => { if (synced(f)) { changed(f.path); refresh(); } })],
-			[vault, vault.on("modify", (f) => { if (synced(f)) changed(f.path); })],
+			[vault, vault.on("modify", (f) => {
+				if (!synced(f)) return;
+				changed(f.path);
+				if (f.path.endsWith(".md")) editors.refresh(f);
+			})],
 			[vault, vault.on("delete", (f) => { if (synced(f)) { changed(f.path,true); refresh(); } })],
 			[vault, vault.on("rename", (f, from) => {
 				if (!(f instanceof TFile || f instanceof TFolder) || !engine.tableActive) return;
@@ -476,6 +485,8 @@ export default class OwnsyncPlugin extends Plugin {
 			})],
 			[workspace, workspace.on("layout-change", () => editors.refresh())],
 			[workspace, workspace.on("file-open", () => editors.refresh())],
+			// A file reload can update the displayed text after the vault's modify callback.
+			[workspace, workspace.on("editor-change", (_, {file}) => { if (file) editors.refresh(file); })],
 			[workspace, workspace.on("active-leaf-change", () => editors.refresh())],
 		];
 		const initialize = async () => {

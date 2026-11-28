@@ -57,6 +57,7 @@ export interface TransportOptions {
 export class Transport {
 	status: Status = "offline";
 	private ws: WebSocket | null = null;
+	private wakeSocket: WebSocket | null = null;
 	private wanted = false;
 	private attempts = 0;
 	private retry: number | null = null;
@@ -94,6 +95,7 @@ export class Transport {
 		this.reported = -1;
 		this.set("connecting");
 		ws.onopen = () => {
+			if (ws !== this.ws) return;
 			this.attempts = 0;
 			ws.send(encodeClient({ t: "fetch", from: this.keys.fetchFrom() }));
 		};
@@ -123,6 +125,20 @@ export class Transport {
 		if (!ws) return;
 		ws.close();
 		this.closed(ws, 1000); // don't wait for the close handshake
+	}
+
+	/** A hide or network loss starts a new wake cycle, even during a previous wake's handshake. */
+	suspended(): void {
+		this.wakeSocket = null;
+	}
+
+	/** Both visible and online may fire on return. Replace the pre-sleep socket only once. */
+	async wake(): Promise<void> {
+		if (!this.wanted || (this.ws && this.ws === this.wakeSocket)) return;
+		this.disconnect();
+		const connecting = this.connect();
+		this.wakeSocket = this.ws;
+		await connecting;
 	}
 
 	/** Relay this device's presence in a note to the others. At most one batch per PRESENCE_MS; only the newest per note goes. */
@@ -166,6 +182,7 @@ export class Transport {
 	private closed(ws: WebSocket, code: number): void {
 		if (this.ws !== ws) return;
 		this.ws = null;
+		this.wakeSocket = null;
 		this.partReply?.reject(new Error("Note upload interrupted")); this.partReply = undefined;
 		this.opts.attachments.disconnect();
 		this.waiting?.reject(new Error("Attachment connection closed")); this.waiting = undefined;
