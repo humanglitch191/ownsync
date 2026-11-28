@@ -5,7 +5,7 @@
 import { type App, Modal, Platform, Setting } from "obsidian";
 import { say } from "./notice";
 import { decodeRecoveryCode, hex, openRecoveryPrivate, randomBytes } from "../../protocol/ownsync";
-import { type Candidate, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
+import { type Candidate, type KeyState, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
 import { isAllowedHost, trimHost } from "./links";
 import { type Transport, fetchRecords } from "./transport";
 
@@ -13,7 +13,7 @@ export interface DevicesHost {
 	app: App;
 	settings: { host: string; vaultId: string };
 	session: { keys: VaultKeys; transport: Transport } | null;
-	setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>): Promise<void>;
+	setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string): Promise<void>;
 }
 
 const guarded = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => (...args: A): Promise<void> =>
@@ -79,11 +79,12 @@ function showRecoveryKit(app: App, why: string, host: string, vaultId: string, c
 	});
 }
 
-export const createVault = guarded(async (host: DevicesHost, server: string, vaultId: string = hex(randomBytes(16))) => {
+export const createVault = guarded(async (host: DevicesHost, server: string, ownerCode: string) => {
+	const vaultId = hex(randomBytes(16));
 	const recovery = await newRecovery(await vaultIdOf(vaultId));
 	const saved = await showRecoveryKit(host.app, "A recovery key is optional, and recommended.", server, vaultId, recovery.code, "Skip: no recovery key");
 	if (!saved) return void say("Nothing was created.");
-	await host.setUp(server, vaultId, new Map([[0, randomBytes(32)]]), (keys) => keys.genesis(saved === true ? recovery : undefined));
+	await host.setUp(server, vaultId, new Map([[0, randomBytes(32)]]), (keys) => keys.genesis(saved === true ? recovery : undefined), undefined, ownerCode);
 });
 
 export const removeDevice = guarded(async (host: DevicesHost, id: Uint8Array) => {

@@ -264,3 +264,11 @@ test("two valid records at the head freeze the device until the user picks one; 
 	assert.equal(b!.keys.state.fork, undefined);
 	assert.equal(b!.alerts.filter((m) => /competing with one this device already accepted/.test(m)).length, 1);
 });
+
+test("fresh setup prepares and validates replacement keys before changing a previous replica", async () => {
+	const ring = new Map([[0, new Uint8Array(32)]]);
+	await assert.rejects(VaultKeys.prepare(VAULT, ring, {}, undefined, async () => { throw new Error("invalid recovery"); }), /invalid recovery/);
+	const ready = await VaultKeys.prepare(VAULT, ring, {});
+	assert.deepEqual(Object.keys(JSON.parse(ready.ring)), ["0"]);
+	assert.ok(ready.state.me);
+});

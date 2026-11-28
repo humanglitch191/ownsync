@@ -472,16 +472,19 @@ export default class OwnsyncPlugin extends Plugin {
 
 	// A new vault on the Worker, with a fresh vault ID and key; the Worker lets only its owner create one.
 	async createVault(host: string, ownerCode: string): Promise<void> {
-		this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
-		const vaultId = hex(randomBytes(16));
-		this.settings.createdHere = vaultId;
-		await createVault(this, host, vaultId);
+		await createVault(this, host, ownerCode);
 	}
 
 	/** This device stops syncing the vault and forgets its key ring. The notes stay as ordinary files. */
 	async leave(): Promise<void> {
 		const { vaultId } = this.settings;
-		if (vaultId) this.app.secretStorage.setSecret(this.ringId(vaultId), "");
+		await this.session?.stop();
+		this.setSession(null);
+		if (vaultId) {
+			await IdbStore.erase("ownsync:" + vaultId);
+			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
+		}
+		this.app.saveLocalStorage("ownsync-owner-code", null);
 		await this.saveConnection(this.settings.host, "");
 	}
 
@@ -501,19 +504,22 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** Starts this device afresh in a vault (created, paired or recovered): new device keys, then `init`. */
-	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"]): Promise<void> {
+	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string): Promise<void> {
+		const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, init);
 		await this.session?.stop();
 		this.setSession(null);
-		const store = new IdbStore(`ownsync:${vaultId}`);
+		const store = new IdbStore("ownsync:" + vaultId), ports = this.ports(store, vaultId);
+		const prior = ports.loadRing();
 		try {
-			const keys = await VaultKeys.fresh(vaultId, this.ports(store, vaultId), { onProblem: (what, err) => this.problem(what, err) }, ring, pin);
-			await init?.(keys);
+			ports.saveRing(prepared.ring);
+			await store.replaceReplica(prepared.state);
 		} catch (err) {
-			await this.restart(); // nothing changed: carry on with the vault this device had
+			ports.saveRing(prior ?? "");
+			await this.restart();
 			throw err;
-		} finally {
-			await store.close();
-		}
+		} finally { await store.close(); }
+		this.settings.createdHere = ownerCode !== undefined ? vaultId : "";
+		this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
 		await this.saveConnection(host, vaultId);
 	}
 

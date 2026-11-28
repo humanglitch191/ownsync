@@ -104,6 +104,16 @@ export class VaultKeys {
 		return keys;
 	}
 
+	/** Pairing and recovery verify the entire key change before replacing a previous local replica. */
+	static async prepare(vaultId: string, ring: Map<number, Uint8Array>, opts: KeyOptions, pin?: KeyState["pin"], init?: (keys: VaultKeys) => Promise<void>) {
+		let encoded = "";
+		const keys = await VaultKeys.fresh(vaultId, { load: async () => undefined, save: async () => {},
+			loadRing: () => encoded || null, saveRing: value => { encoded = value; } }, opts, ring, pin);
+		await init?.(keys);
+		if (!encoded) throw new Error("Setup produced no vault keys");
+		return { state: keys.s, ring: encoded };
+	}
+
 	get state(): Readonly<KeyState> { return this.s; }
 	get me(): Identity { return this.s.me; }
 	/** The newest epoch this device holds the key of. */
