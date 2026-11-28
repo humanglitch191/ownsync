@@ -436,11 +436,17 @@ export class Transport {
 		if (k.resnapshot && this.status === "synced") await this.resnapshot();
 	}
 
+	private resnapshotting?: Promise<void>;
 	// After taking in a new epoch, every device sends all it holds under it: the rotating device's snapshots
 	// lack whatever other devices wrote under the old key that it hadn't seen.
-	private async resnapshot(): Promise<void> {
-		if (!(await this.engine.snapshotAll())) return;
-		await this.sending;
-		await this.keys.snapshotted();
+	private resnapshot(): Promise<void> {
+		return this.resnapshotting ??= (async () => {
+			try {
+				if (!this.keys.state.resnapshot) return;
+				if (!(await this.engine.snapshotAll())) return;
+				await this.sending;
+				await this.keys.snapshotted();
+			} finally { this.resnapshotting = undefined; }
+		})();
 	}
 }
