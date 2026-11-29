@@ -112,6 +112,37 @@ test("private backup and guarded installation preserve racing saves across resta
 	}
 });
 
+for (const recovery of ["discardTemp", "restoreDisplaced"] as const) {
+	test(recovery + " discards an interrupted private copy only when its visible source survives", async () => {
+		const { TableDisk } = await import("../src/tableDisk");
+		const { attachmentFs } = await import("./table-fs");
+		const encode = (s: string) => new TextEncoder().encode(s);
+		const decode = (b: Uint8Array) => new TextDecoder().decode(b);
+		for (const kind of ["install", "move"]) for (const original of ["present", "changed", "missing"]) {
+			const {fs, store, files, bytes} = attachmentFs();
+			const path = kind === "install" ? "Draft.md" : "Photo.png";
+			const open = () => new TableDisk(fs, store, ".private", p => !p.startsWith("."), async b => decode(b), async () => "abcdef");
+			const disk = open(), copy = fs.copy;
+			const full = "original contents", partial = "origi";
+			await fs.writeBinary(path, encode(full).buffer);
+			await disk.writeTemp(encode("remote"));
+			fs.copy = async (from, to) => {
+				if (from !== path) return copy(from, to);
+				await fs.writeBinary(to, encode(partial).buffer);
+				throw new Error("interrupted during backup");
+			};
+			await assert.rejects(kind === "install" ? disk.installTemp(path, full) : disk.moveIf(path, "Renamed.png", full), /interrupted during backup/);
+			fs.copy = copy;
+			if (original === "missing") await fs.remove(path);
+			if (original === "changed") await fs.writeBinary(path, encode("newer save").buffer);
+			await open()[recovery]();
+			assert.deepEqual([...files.keys()], [path], `${kind}, ${original}`);
+			assert.equal(decode(bytes(path)), original === "missing" ? partial : original === "changed" ? "newer save" : full);
+			assert.equal((await store.list("table/fs")).length, 0);
+		}
+	});
+}
+
 test("a notes-only device catches up across its excluded config path without touching disk", async () => {
 	const { TableSync } = await import("../src/tableSync");
 	const { attachmentFs } = await import("./table-fs");

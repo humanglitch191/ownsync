@@ -76,13 +76,15 @@ export class TableDisk implements DiskPort {
 			dest = path.replace(/(\.[^./]*)?$/, (_, ext) => ` (conflict ${suffix})${ext ?? ""}`);
 		}
 	}
+	private async restoreBackup(op: Mutation, backup: string, hash: string) {
+		// An interrupted copy can leave a prefix in scratch. The visible source
+		// survives copying. Recover the prefix only if it is all that remains.
+		if (op.copied && hash !== op.expected && (await this.fs.stat(op.from))?.type === "file") return;
+		await this.putBack(backup, op.from, hash);
+	}
 	// For replacements and renames the original stays visible while we snapshot it.
 	// A replay can encounter either side of the visible operation.
 	private async applyCopy(op: Mutation, slot: string, backup: string, actual: string | null) {
-		if (actual !== op.expected) {
-			if (actual !== null) await this.putBack(backup, op.from, actual);
-			return false;
-		}
 		if (op.kind === "move") {
 			const dest = op.to!;
 			if (!await this.fs.exists(op.from)) return await this.fs.exists(dest) && await this.digest(dest) === actual;
@@ -126,15 +128,17 @@ export class TableDisk implements DiskPort {
 		const held = await this.fs.exists(displaced);
 		// Older journals moved the original into scratch. Finish those using copy without replacement.
 		const actual = held ? await this.digest(displaced) : null;
-		if (op.copied) {
+		if (actual !== op.expected) {
+			if (actual !== null) {
+				if (replay) await this.restoreBackup(op, displaced, actual);
+				else await this.putBack(displaced, op.from, actual);
+			}
+		} else if (op.copied) {
 			applied = await this.applyCopy(op, slot, displaced, actual);
 			// A crash can interrupt a binary write after truncation. An unfamiliar
 			// visible file might also be a newer user save; keep it and the backup.
-			if (replay && !applied && actual !== null && actual === op.expected)
+			if (replay && !applied && actual !== null)
 				await this.putBack(displaced, op.from, actual);
-		}
-		else if (actual !== op.expected) {
-			if (held) await this.putBack(displaced, op.from, actual!);
 		} else if (op.kind === "remove") applied = true;
 		else {
 			const source = op.kind === "move" ? displaced : this.privateFile("incoming", slot);
@@ -174,7 +178,7 @@ export class TableDisk implements DiskPort {
 			this.check(op.from);
 			const slot = key.slice(this.journal.length);
 			const source = this.privateFile("displaced", slot);
-			if (await this.fs.exists(source)) await this.putBack(source, op.from, await this.digest(source));
+			if (await this.fs.exists(source)) await this.restoreBackup(op, source, await this.digest(source));
 			await this.store.commit(new Map(), [key]);
 			await this.remove(source);
 			await this.remove(this.privateFile("incoming", slot));
