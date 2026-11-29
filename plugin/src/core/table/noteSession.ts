@@ -1,7 +1,7 @@
 import { hex, randomBytes } from "../../../../protocol/ownsync";
 import type { Store } from "../ports";
 import { noteHash } from "./noteFiles";
-import { NoteDevice, yjsTextCrdt, type NoteInput, type StepEnv } from "./notePlanner";
+import { includedNote, NoteDevice, yjsTextCrdt, type NoteInput, type StepEnv } from "./notePlanner";
 import type { NoteRow } from "./notes";
 
 // Both subscriptions share one durable planner. Once attached, all inputs go through
@@ -20,9 +20,12 @@ export class NoteSession {
 		try { return this.device = await this.opening; } catch (e) { this.opening = undefined; throw e; }
 	}
 	get state() { return this.device?.snapshot(); }
-	get(id: string) { return this.state?.notes.get(id)?.row; }
+	get(id: string) {
+		const row = this.state?.notes.get(id)?.row;
+		return row && includedNote(this.env, row.path) ? row : undefined;
+	}
 	at(path: string) { const id = this.state?.rowsByPath.get(path); return id ? this.get(id) : undefined; }
-	*ids() { for (const n of this.state?.notes.values() ?? []) if (n.row) yield n.id; }
+	*ids() { for (const n of this.state?.notes.values() ?? []) if (n.row && includedNote(this.env, n.row.path)) yield n.id; }
 	async input(input: NoteInput) {
 		if (this.deliver) return this.deliver(input);
 		await (await this.load()).dispatch(input, this.env);

@@ -78,7 +78,7 @@ function bindEvent(s: State, view: Map<string, Observation>, event: Event, input
 			if (included(inputs, to) && view.has(to)) move(file, to);
 		}
 	}
-	const missing = [...s.local].filter(([, f]) => !view.has(f.path));
+	const missing = [...s.local].filter(([, f]) => included(inputs, f.path) && !view.has(f.path));
 	const unknown = [...view.values()].filter(f => !owners.has(f.path));
 	const defer = new Set<string>();
 	if (event.kind === "startup") {

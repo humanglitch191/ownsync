@@ -299,7 +299,7 @@ test("an older Worker leaves attachment changes local and receives no re-seal re
 	a.disk.edit("unsent.bin", "");
 	await a.sync.connect(worker.ask, false);
 	await a.sync.ready(worker.seq); await a.sync.notesCaughtUp(); await a.sync.idle();
-	assert.deepEqual(worker.requests, []);
+	assert.equal(worker.requests.length, 0);
 	assert.equal((await a.store.list("table/pending/")).length, 1);
 	assert.equal(a.disk.text("unsent.bin"), "");
 	assert.match(a.problems.join(" "), /update.*worker/i);
@@ -327,4 +327,38 @@ test("a mismatched attachment tombstone reserves its path while later rows catch
 	await worker.connect(restarted.sync);
 	assert.deepEqual(worker.requests, []);
 	assert.equal(await restarted.sync.connect(worker.ask, true), note.seq);
+});
+
+test("a hidden rename accepted by an older Worker clears its claim without sending a visible deletion", async () => {
+	const author = replica(), a = replica(), worker = new TableWorker(), hidden = ".trash/draft.md";
+	const change = { t: "set", path: hidden, basePath: note.path };
+	a.store.values.set("table/note-state/"+note.id, { id: note.id, file: note.file, editor: "closed", row: note,
+		basePath: note.path, diskPath: hidden, change, inFlight: { req: "bb".repeat(16), file: note.file,
+			path: hidden, action: "set", change, base: note.seq } });
+	a.store.values.set("state:"+note.id, a.sync.notes.env.crdt.create("draft", 1));
+	const row = await author.sync.wireNote({ ...note, path: hidden, seq: note.seq + 1 });
+	worker.insert(row);
+	await a.sync.connect(worker.ask, true);
+	await a.sync.row(row); await a.sync.ready(row.seq);
+	await a.sync.notes.input({ t: "setFirstSync", firstSync: false, noteAuthority: true });
+	await a.sync.notes.input({ t: "diskObs", event: "startup", listingComplete: true, files: new Map() });
+	const entry = a.sync.notes.state!.notes.get(note.id)!;
+	assert.equal(entry.inFlight, undefined);
+	assert.equal(entry.change, undefined);
+	assert.equal(a.sync.notes.state!.intent, undefined);
+	assert.deepEqual([...a.sync.notes.ids()], []);
+});
+
+test("a pending attachment update in this device's new config folder stays local", async () => {
+	const store = new Memory(), disk = new Files(), a = replica(store, disk, true), worker = new TableWorker();
+	const path = "Config/asset.bin";
+	disk.edit(path, "");
+	await a.sync.connect(worker.ask, false);
+	await a.sync.ready(0); await a.sync.idle();
+	assert.equal((await store.list("table/pending/")).length, 1);
+	a.sync.disconnect();
+	const b = new TableSync(store, a.keys as unknown as VaultKeys, disk, p => !p.startsWith("Config/"), true, 1024, () => {});
+	await worker.connect(b);
+	assert.deepEqual(worker.requests, []);
+	assert.equal(disk.text(path), "");
 });

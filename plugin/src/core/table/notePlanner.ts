@@ -4,11 +4,12 @@ import * as Y from "yjs";
 import { conflictName } from "../places";
 import type { DiskFile, Store } from "../ports";
 import { applyText, onlyInserts } from "../text";
+import { visiblePath } from "./path";
 import type { NoteRow } from "./notes";
 
 export type NoteStructure =
 	| { t: "set"; path: string; basePath?: string; legacyRestore?: true }
-	| ({ t: "del"; path: string } & ({ snapshot: string; vector?: never } | { vector: string; snapshot?: never }))
+	| ({ t: "del"; path: string; legacyRenameBase?: number } & ({ snapshot: string; vector?: never } | { vector: string; snapshot?: never }))
 	| { t: "restore"; path: string; base: number };
 
 export interface NoteRequest {
@@ -235,6 +236,7 @@ export type NoteAction =
 	| { t: "problem"; path: string; message: string };
 
 export interface StepEnv {
+	allowed?(path: string): boolean;
 	crdt: TextCrdt;
 	clientId: number;
 	newId(): string;
@@ -487,6 +489,10 @@ function caseClashPath(state: VaultNoteState, want: string): string | undefined 
 	return undefined;
 }
 
+export function includedNote(env: StepEnv, path: string) {
+	return visiblePath(path) && path.endsWith(".md") && (env.allowed?.(path) ?? true);
+}
+
 function desiredPath(n: NoteEntry): string | undefined {
 	if (n.row?.deleted != null) return n.change?.t === "restore" ? n.change.path : undefined;
 	if (n.inFlight && n.inFlight.action !== "del") return n.inFlight.path;
@@ -504,7 +510,7 @@ function captureSnapshot(state: VaultNoteState, n: NoteEntry, env: StepEnv): str
 	return cachedSnap(env.crdt, src);
 }
 
-function markMissingNote(state: VaultNoteState, n: NoteEntry, path: string, env: StepEnv): void {
+function markMissingNote(state: VaultNoteState, n: NoteEntry, path: string, env: StepEnv, legacyRenameBase?: number): void {
 	if (n.editor === "open") {
 		if (n.missing?.path === path) return;
 		const doc = state.docs.get(n.id);
@@ -533,7 +539,7 @@ function markMissingNote(state: VaultNoteState, n: NoteEntry, path: string, env:
 		conflictOriginPath: undefined,
 		forkedHash: undefined,
 		held: false,
-		change: dropChange ? undefined : { t: "del", path, snapshot: snap },
+		change: dropChange ? undefined : { t: "del", path, snapshot: snap, ...(legacyRenameBase !== undefined ? { legacyRenameBase } : {}) },
 	});
 }
 
@@ -1222,7 +1228,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			// Missing owned files: only on explicit delete event (mayDelete !== false) or complete startup scan.
 			if (s.listingComplete) {
 				const checkDelete = (n: NoteEntry) => {
-					if (!n.diskPath || isDirty(s, n.diskPath)) return;
+					if (!n.diskPath || !includedNote(env, n.diskPath) || isDirty(s, n.diskPath)) return;
 					if (s.observed.has(n.diskPath)) return;
 					if (input.event === "startup" || (input.event === "deleted" && input.mayDelete !== false && input.path === n.diskPath)) {
 						if (s.intent?.id === n.id) {
@@ -1266,6 +1272,27 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 		let n = s.notes.get(id);
 		if (!n) continue;
 
+		// A 0.2.6 pending rename into a hidden directory cannot be replayed.
+		// Use the exact current row and complete inventory to decide the visible endpoint.
+		const pending = n.inFlight;
+		if (pending && !visiblePath(pending.path) && s.listingComplete) {
+			s.forget.set(pending.req, true);
+			const hiddenPlacement = n.diskPath === pending.path;
+			n = { ...n, inFlight: undefined, diskPath: hiddenPlacement ? undefined : n.diskPath,
+				change: n.change && !visiblePath(n.change.path) ? undefined : n.change };
+			setEntry(s, n);
+			const row = n.row;
+			if (!n.change && hiddenPlacement && pending.action === "set" && pending.accepted === undefined &&
+				row?.deleted === null && row.seq === pending.base && includedNote(env, row.path) && !s.observed.has(row.path)) {
+				markMissingNote(s, n, row.path, env, row.seq);
+				n = s.notes.get(id)!;
+			}
+		}
+		if (n.change?.t === "del" && n.change.legacyRenameBase !== undefined && n.change.legacyRenameBase !== n.row?.seq) {
+			if (n.inFlight?.action === "del") s.forget.set(n.inFlight.req, true);
+			n = { ...n, change: undefined, inFlight: n.inFlight?.action === "del" ? undefined : n.inFlight };
+			setEntry(s, n);
+		}
 		if (n.legacy && n.row) {
 			// Catch-up can commit the row and restart before the first inventory.
 			// Keep the holder's legacy name until settlement can report the choice.
@@ -1544,7 +1571,7 @@ export function next(prev: VaultNoteState, env: StepEnv): { state: VaultNoteStat
 		const n = s.notes.get(id);
 		if (!n || !n.change || n.inFlight || n.firstTextPending || n.legacy || noteRequestBlocked(s, n)) continue;
 		const change = n.change;
-		if (isDirty(s, change.path)) continue;
+		if (!includedNote(env, change.path) || isDirty(s, change.path)) continue;
 		if (change.t === "set" && n.row && (n.row.deleted !== null || n.row.path === change.path || n.row.path !== change.basePath)) {
 			setEntry(s, { ...n, change: undefined });
 			continue;
@@ -1667,6 +1694,7 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 	const declinedIncoming = new Set(s.brakePaused?.declined ? (s.brakePaused.declinedIds ?? []) : []);
 	const placementPath = (n: NoteEntry) => {
 		const want = desiredPath(n);
+		if (want && !includedNote(env, want)) return;
 		const confirmed = want && s.rowsByPath.get(want);
 		return confirmed && confirmed !== n.id ? undefined : want;
 	};
@@ -1733,7 +1761,7 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 	for (const n of sorted) {
 		if (s.blocked.has(n.id) || n.row?.deleted != null) continue;
 		const want = desiredPath(n);
-		if (!want || n.diskPath === want) continue;
+		if (!want || !includedNote(env, want) || n.diskPath === want) continue;
 		if (isDirty(s, want)) continue;
 		const clash = caseClashPath(s, want);
 		if (clash) {

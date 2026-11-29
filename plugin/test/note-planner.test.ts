@@ -661,3 +661,37 @@ test("NoteDevice.open batch-loads note states via list rather than per-note gets
 	assert.equal(gets, 1);
 	assert.equal(lists, 2);
 });
+
+test("a startup inventory cannot delete a note inside this device's config directory", () => {
+	const env = makeEnv(), path = "Config/kept.md", id = "11", file = "22";
+	const row: NoteRow = { kind: "note", id, file, path, seq: 1, deleted: null };
+	let state = runStep(emptyVaultNoteState(), { t: "row", row }, env).state;
+	state = runStep(state, { t: "yjsUpdate", id, docState: env.crdt.create("keep me", 1) }, env).state;
+	state = runStep(state, { t: "intentDone", intent: state.intent!, outcome: "applied", after: obsFile(path, "keep me") }, env).state;
+	const result = runStep(state, { t: "diskObs", event: "startup", listingComplete: true, files: new Map() },
+		{ ...env, allowed: p => !p.startsWith("Config/") });
+	assert.equal(result.state.notes.get(id)?.inFlight, undefined);
+	assert.equal(result.state.notes.get(id)?.diskPath, path);
+	assert.equal(result.state.intent, undefined);
+});
+
+test("a pending legacy move into trash retires against the caught-up visible row", async () => {
+	const env = makeEnv(), path = "draft.md", hidden = ".trash/draft.md", id = "11", file = "22";
+	for (const movedRemotely of [false, true]) {
+		const store = new Memory(), doc = env.crdt.create("draft", 1);
+		const row: NoteRow = { kind: "note", id, file, path: movedRemotely ? "peer.md" : path, seq: movedRemotely ? 2 : 1, deleted: null };
+		const change = { t: "set" as const, path: hidden, basePath: path };
+		store.values.set("table/note-state/"+id, { id, file, diskPath: hidden, basePath: path, baseState: doc, editor: "closed", row, change,
+			inFlight: { action: "set", req: "old-req", file, path: hidden, base: 1, change } });
+		store.values.set("state:"+id, doc);
+		const device = await NoteDevice.open(store);
+		await device.dispatch({ t: "setFirstSync", firstSync: false, noteAuthority: true }, env);
+		const result = await device.dispatch({ t: "diskObs", event: "startup", listingComplete: true, files: new Map() }, env);
+		const entry = result.state.notes.get(id)!;
+		assert.equal(entry.inFlight?.action, movedRemotely ? undefined : "del");
+		assert.equal(entry.inFlight?.path, movedRemotely ? undefined : path);
+		assert.equal(entry.diskPath, undefined);
+		assert.ok(result.state.forget.has("old-req"));
+		assert.equal(result.state.intent?.path, movedRemotely ? "peer.md" : undefined);
+	}
+});

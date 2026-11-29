@@ -10,7 +10,7 @@ import { TableDevice, applyRow, catchUp, conflictSuffix, packRequest, restore, t
 import { executeIntent, planDisk, type DiskInputs, type DiskPort, type Event } from "./core/table/disk";
 import type { Engine } from "./core/engine";
 import { NoteSession } from "./core/table/noteSession";
-import { noteRequestBlocked, type NoteRequest } from "./core/table/notePlanner";
+import { includedNote, noteRequestBlocked, type NoteRequest } from "./core/table/notePlanner";
 import type { GenesisRow } from "./core/table/migration";
 import { visiblePath } from "./core/table/path";
 
@@ -113,8 +113,12 @@ export class TableSync {
 		const opened = await openEnvelope(f.record, this.keys.vaultId, f.file, this.keys.keyFor);
 		if (opened.kind !== KIND.noteRecord) throw new Error("Invalid note envelope kind");
 		const { kind, path, id, vector, snapshot } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext));
-		if (typeof path === "string" && !visiblePath(path)) throw new ExcludedRow("Excluded note path");
-		if (kind !== "note" || typeof path !== "string" || !path.endsWith(".md") || path.includes("\\") ||
+		// Keep an authenticated hidden successor only for an already-known identity:
+		// its sequence retires old rename proposals without exposing the hidden note.
+		if (typeof path === "string" && !visiblePath(path) &&
+			(this.notes.state?.filesToDocs.get(hex(f.file)) !== id || !path.split("/").some(part => part.startsWith("."))))
+			throw new ExcludedRow("Excluded note path");
+		if (kind !== "note" || typeof path !== "string" || !path.endsWith(".md") || /^[a-z]:|[\\\0]/i.test(path) ||
 			path.split("/").some(part => !part || part === "." || part === "..") ||
 			typeof id !== "string" || !/^(?:[0-9a-f]{2})+$/.test(id) ||
 			hex(await this.pathkey(path)) !== hex(f.pathkey) ||
@@ -287,7 +291,7 @@ export class TableSync {
 	}
 	private applied(file: string) {
 		const doc = this.notes.state?.filesToDocs.get(file);
-		return doc ? this.notes.get(doc) : this.device!.latest(file);
+		return doc ? this.notes.state?.notes.get(doc)?.row : this.device!.latest(file);
 	}
 	private async release(file: string, seq: number) {
 		const wait = this.waiting.get(file);
@@ -432,7 +436,8 @@ export class TableSync {
 	}
 	private async send(file: string) {
 		const d = this.device!;
-		if (!this.supportsSealedRows || this.waiting.get(file)?.conflictingSeal) return { gone: false, missing: true };
+		const path = d.proposal(file)?.request.data?.path ?? d.latest(file)?.path;
+		if (!this.supportsSealedRows || this.waiting.get(file)?.conflictingSeal || (path && !this.inputs.allowed(path))) return { gone: false, missing: true };
 		// Preserve the request ID on replay. An unsent record must use the new epoch
 		// after removal, even if this proposal was prepared while offline.
 		await d.change(async s => {
@@ -536,7 +541,7 @@ export class TableSync {
 				await this.notes.input({ t: "forgotten", req });
 			}
 			for (const n of this.notes.state!.notes.values()) {
-				if (!n.inFlight || n.inFlight.accepted !== undefined || this.failedNotes.has(n.id) || noteRequestBlocked(this.notes.state!, n) || !visiblePath(n.inFlight.path)) continue;
+				if (!n.inFlight || n.inFlight.accepted !== undefined || this.failedNotes.has(n.id) || noteRequestBlocked(this.notes.state!, n) || !includedNote(this.notes.env, n.inFlight.path)) continue;
 				try { await this.transmitNote(n.id, n.inFlight); }
 				catch (err) { this.failedNotes.add(n.id); this.problem(n.inFlight.path, err); }
 			}
@@ -588,7 +593,7 @@ export class TableSync {
 				if (data && "bytes" in data) return { ...data, file, seq: wait.seq, deleted: wait.deleted ?? 0 };
 			}
 		}
-		if (!row || (wait && wait.seq > row.seq)) return;
+		if (!row || !visiblePath(row.path) || (wait && wait.seq > row.seq)) return;
 		const epoch = "kind" in row ? row.epoch ?? 0 : row.epoch;
 		if (epoch !== this.keys.epoch || wait?.seq === row.seq) return row;
 	}
@@ -608,7 +613,7 @@ export class TableSync {
 			this.scanEpoch = epoch;
 		}
 		let job = await this.store.get<Reseal>("table/reseal");
-		if (job && this.waiting.get(job.row.file)?.conflictingSeal) {
+		if (job && (!visiblePath(job.row.path) || this.waiting.get(job.row.file)?.conflictingSeal)) {
 			await this.store.commit(new Map(), ["table/reseal"]);
 			job = undefined;
 		}
@@ -618,7 +623,7 @@ export class TableSync {
 			if (first.done) return;
 			this.candidates.delete(first.value);
 			const row = this.source(first.value);
-			if (row) {
+			if (row && visiblePath(row.path)) {
 				job = { req: id(), row, epoch };
 				await this.store.commit(new Map([["table/reseal", job]]), []);
 			}

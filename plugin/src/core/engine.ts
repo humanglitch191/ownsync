@@ -653,6 +653,7 @@ export class Engine {
 
 	private attachNoteSession() {
 		const session = this.opts.tableNotes;
+		session.env.allowed = this.opts.noteDisk.allowed;
 		session.env.clientId = this.clientId;
 		session.env.newId = () => this.opts.newId() + this.opts.newId();
 		session.env.announcedPaths = this.dirty;
