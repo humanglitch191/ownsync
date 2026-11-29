@@ -80,6 +80,7 @@ export default class OwnsyncPlugin extends Plugin {
 	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false, skipUpdate: "" };
 	session: Session | null = null;
 	private transitions = Promise.resolve();
+	private setupAttempt?: symbol;
 	private leaveReports = Promise.resolve();
 	private lifetime = new AbortController();
 	startupFailed = false;
@@ -687,6 +688,7 @@ export default class OwnsyncPlugin extends Plugin {
 	leave(target: VaultTarget = this.vaultTarget()): Promise<void> {
 		return this.transition(() => {
 			this.requireVaultTarget(target);
+			this.setupAttempt = undefined;
 			return this.leaveSession(target);
 		});
 	}
@@ -793,6 +795,7 @@ export default class OwnsyncPlugin extends Plugin {
 		if (!session) throw new Error("Ownsync isn't running for this vault");
 		const workerVaultId = hex(await vaultIdOf(target.vaultId));
 		if (workerVaultId !== hex(session.keys.vaultId)) throw new Error("The vault changed. Confirm again for the current vault.");
+		this.setupAttempt = undefined;
 		const token = await session.keys.token();
 		session.transport.disconnect(); // this device leaves anyway: it needn't be told "deleted" like the others
 		const res = await requestUrl({ url: `${target.host}/vault/${workerVaultId}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength) as ArrayBuffer, throw: false }).catch(() => null);
@@ -806,19 +809,32 @@ export default class OwnsyncPlugin extends Plugin {
 
 	/** Starts this device afresh in a vault (created, paired or recovered): new device keys, then `init`. */
 	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string, preferences?: PairingPreferences): Promise<void> {
-		return this.transition(async () => {
-			if (pin && this.hasKey()) throw new Error("Leave the current vault before pairing this device.");
-			const initialize = pin ? async (keys: VaultKeys) => {
-				const { records } = await fetchRecords(host, keys.vaultId);
-				await keys.validatePairing(records);
-			} : init;
+		const attempt = this.setupAttempt = Symbol();
+		const before = this.vaultTarget();
+		const checkPairing = () => {
+			if (!pin) return;
+			if (this.lifetime.signal.aborted || this.setupAttempt !== attempt) throw new Error("This pairing attempt is no longer current.");
+			this.requireVaultTarget(before);
+			if (this.session || this.hasKey()) throw new Error("Leave the current vault before pairing this device.");
+		};
+		checkPairing();
+		// The Worker can stall. Keep its read out of the queue that protects local session and storage changes.
+		const records = pin ? (await fetchRecords(host, await vaultIdOf(vaultId))).records : undefined;
+		checkPairing();
+		await this.transition(async () => {
+			checkPairing();
+			const initialize = records ? (keys: VaultKeys) => keys.validatePairing(records) : init;
 			const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, initialize);
+			checkPairing();
 			if (this.lifetime.signal.aborted) return;
 			await this.stopSession();
 			if (this.lifetime.signal.aborted) return;
 			const store = new IdbStore("ownsync:" + vaultId), ports = this.ports(store, vaultId);
 			const prior = ports.loadRing();
-			try { await this.restoreBeforeReset(store, vaultId); } catch (err) { await store.close(); throw err; }
+			try {
+				await this.restoreBeforeReset(store, vaultId);
+				checkPairing();
+			} catch (err) { await store.close(); throw err; }
 			try {
 				ports.saveRing(prepared.ring);
 				await store.replaceReplica(prepared.state);
@@ -835,6 +851,7 @@ export default class OwnsyncPlugin extends Plugin {
 			this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
 			await this.saveConnection(host, vaultId);
 		});
+		if (pin && this.lifetime.signal.aborted) throw new Error("This pairing attempt is no longer current.");
 	}
 
 	private get statusText() {

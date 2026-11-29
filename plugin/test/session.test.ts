@@ -186,6 +186,67 @@ test("pairing validates the pinned membership record for the target vault before
 	} finally { await plugin.onunload(); }
 });
 
+for (const interrupt of ["unload", "leave", "a newer invitation"] as const) {
+	const title = interrupt === "a newer invitation" ? "a newer invitation supersedes a stalled pairing pin fetch"
+		: `a stalled pairing pin fetch cannot block ${interrupt} or later change the vault`;
+	test(title, async t => {
+		const {plugin, app} = sessionHost(t);
+		plugin.settings.vaultId = "";
+		t.mock.method(app.secretStorage, "getSecret", () => "");
+		t.mock.method(IdbStore.prototype, "get", async () => undefined);
+		t.mock.method(IdbStore.prototype, "list", async () => []);
+		t.mock.method(Engine.prototype, "start", async () => {});
+		const replace = t.mock.method(IdbStore.prototype, "replaceReplica", async () => {});
+		const erase = t.mock.method(IdbStore, "erase", async () => {});
+		const host = "https://worker.example", vaultId = "feedfacefeedfacefeedfacefeedface";
+		const ring = new Map([[0, new Uint8Array(32).fill(5)]]);
+		const prepared = await VaultKeys.prepare(vaultId, ring, {}, undefined, keys => keys.genesis());
+		const blob = prepared.state.pending!.blob;
+		const pin = {number:0, hash:await recordHash(unpackStored(blob).record), pairedBy:prepared.state.me.id};
+		const fetching = latch(), complete = latch();
+		let fetched = false;
+		class RecordSocket {
+			onopen?: () => void;
+			onmessage?: (event: {data: Uint8Array}) => void;
+			constructor() { queueMicrotask(() => this.onopen?.()); }
+			send() {
+				const reply = () => {
+					this.onmessage?.({data: encodeServer({t: "record", number: 0, blob})});
+					this.onmessage?.({data: encodeServer({t: "records", recovery: new Uint8Array()})});
+				};
+				if (fetched) reply();
+				else { fetched = true; fetching.release(); void complete.done.then(reply); }
+			}
+			close() {}
+		}
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+		Object.defineProperty(globalThis, "WebSocket", {configurable:true, value:RecordSocket});
+		t.after(() => { if (descriptor) Object.defineProperty(globalThis, "WebSocket", descriptor); else Reflect.deleteProperty(globalThis, "WebSocket"); });
+		const pairing = plugin.setUp(host, vaultId, ring, undefined, pin);
+		const result = Promise.allSettled([pairing]);
+		let other: Promise<unknown> | undefined;
+		try {
+			await fetching.done;
+			other = interrupt === "unload" ? plugin.onunload() : interrupt === "leave" ? plugin.leave() :
+				assert.rejects(plugin.setUp(host, vaultId, new Map([[0, new Uint8Array(32)]]), undefined, pin));
+			if (interrupt !== "a newer invitation") {
+				const ready = await Promise.race([other.then(() => true), new Promise<boolean>(resolve => setImmediate(() => resolve(false)))]);
+				assert.equal(ready, true, `${interrupt} must finish before the first Worker replies`);
+			}
+			complete.release();
+			await other;
+			await assert.rejects(pairing, /pairing|vault changed/i);
+			assert.equal(plugin.settings.vaultId, "");
+			assert.equal(replace.mock.callCount(), 0);
+			assert.equal(erase.mock.callCount(), 0);
+		} finally {
+			complete.release();
+			await Promise.allSettled([result, other]);
+			await plugin.onunload();
+		}
+	});
+}
+
 for (const action of ["leave", "deleteFromServer"] as const) {
 	for (const field of ["host", "vaultId"] as const) {
 		test(`${action} checks the confirmed ${field} inside the transition`, async t => {
