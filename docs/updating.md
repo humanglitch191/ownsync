@@ -22,7 +22,7 @@ Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, d
 
 **Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
 
-**Updating to 0.2.7? Update your Worker first**, then update the plugin on each device. With a 0.2.6 Worker, an oversized note edit waits on the device that made it.
+**Updating to 0.2.7? Update your Worker first**, then update the plugin on each device. With a 0.2.6 Worker, attachment changes and oversized note edits wait on the device that made them. Ordinary note edits in a migrated vault can still sync. Re-sealing also waits for the Worker update.
 
 A 0.2.6 plugin shows **offline** and retries when the upgraded Worker closes its connection with code 4005. This happens if that plugin tries to delete an attachment without a sealed deletion record. In the current build it also happens after the vault switches to multipart sync on its first oversized publish or snapshot. An older device can then miss later edits, including small notes. Update its plugin to resume syncing.
 
