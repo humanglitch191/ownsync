@@ -292,6 +292,9 @@ const regressions = [2728545, 2747157, 2781512, 2808104, 2833507, 2845892, 28608
 test("table fuzz: regression seeds", { skip: !!seed || !!process.env.FUZZ_FIRST }, async () => {
 	for (const n of regressions) await run(n,250);
 });
+test("all-files table note fuzz: regression seeds", { skip: !!seed || !!process.env.FUZZ_FIRST }, async () => {
+	await runNoteSeed(900008, 250);
+});
 const count = seed === undefined ? Number(process.env.FUZZ_RUNS ?? 20) : 1;
 const first = Number(seed ?? process.env.FUZZ_FIRST ?? 1), steps = Number(process.env.FUZZ_STEPS ?? 250);
 test(`table fuzz: seeds ${first}–${first+count-1}, ${steps} steps`, async t => {

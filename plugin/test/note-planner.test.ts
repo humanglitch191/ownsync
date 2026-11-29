@@ -760,3 +760,78 @@ test("the rename event after moving a pending editor save keeps the original not
 	assert.equal(s.byPath.get(to), row.id);
 	assert.equal(s.notes.size, noteCount);
 });
+
+test("two local renames before the first row echo keep the latest path and edit on the same note", () => {
+	const env = makeEnv();
+	const row: NoteRow = {kind: "note", id: "original", file: "file", path: "draft.md", seq: 1, deleted: null};
+	let s = runStep(emptyVaultNoteState(), {t: "row", row}, env).state;
+	s = runStep(s, {t: "yjsUpdate", id: row.id, docState: env.crdt.create("draft", 1)}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after: obsFile(row.path, "draft")}, env).state;
+	const rename = (from: string, to: string) => runStep(s, {t: "diskObs", event: "renamed", from, to, path: from,
+		listingComplete: true, files: new Map([[to, obsFile(to, "draft")]])}, env).state;
+	s = rename(row.path, "first.md");
+	const first = s.notes.get(row.id)!.inFlight!;
+	s = runStep(s, {t: "answer", req: first.req, ok: 2}, env).state;
+	s = rename("first.md", "final.md");
+	assert.equal(s.intent, undefined, "the Worker still owes the first row echo; the file stays where the user moved it");
+	s = runStep(s, {t: "diskObs", event: "changed", path: "final.md", listingComplete: true,
+		files: new Map([["final.md", obsFile("final.md", "draft and edit", 2)]])}, env).state;
+	s = runStep(s, {t: "row", row: {...row, seq: 2, path: "first.md"}}, env).state;
+	assert.equal(s.notes.size, 1);
+	assert.equal(s.byPath.get("final.md"), row.id);
+	assert.equal(env.crdt.completeText(s.docs.get(row.id)!), "draft and edit");
+	assert.equal(s.notes.get(row.id)?.inFlight?.path, "final.md");
+	assert.equal(s.notes.get(row.id)?.inFlight?.base, 2);
+});
+
+function movedDraft(env: StepEnv) {
+	const row: NoteRow = {kind: "note", id: "original", file: "file", path: "before.md", seq: 1, deleted: null};
+	let s = runStep(emptyVaultNoteState(), {t: "row", row}, env).state;
+	s = runStep(s, {t: "yjsUpdate", id: row.id, docState: env.crdt.create("draft", 1)}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after: obsFile(row.path, "draft")}, env).state;
+	const to = "after.md";
+	s = runStep(s, {t: "row", row: {...row, path: to, seq: 2}}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after: obsFile(to, "draft")}, env).state;
+	return {state: s, row, to};
+}
+
+test("a save after a completed remote move belongs to that note when the rename watcher reads it", () => {
+	for (const queued of [false, true]) {
+		const env = makeEnv(), {state, row, to} = movedDraft(env);
+		const files = new Map([[to, obsFile(to, "draft and edit", 2)]]);
+		let s = runStep(state, {t: "diskObs", event: "renamed", path: row.path, from: row.path, to, files, listingComplete: true},
+			{...env, announcedPaths: queued ? new Map([[to, 1]]) : new Map()}).state;
+		assert.equal(s.byPath.get(to), row.id);
+		s = runStep(s, {t: "diskObs", event: "changed", path: to, files, listingComplete: true},
+			{...env, announcedPaths: new Map()}).state;
+		assert.equal(s.notes.size, 1);
+		assert.equal(env.crdt.completeText(s.docs.get(row.id)), "draft and edit");
+	}
+});
+
+test("a completed move and a replacement from its reused source preserve both note identities", () => {
+	for (const tracked of [false, true]) {
+		const env = makeEnv(), {state, row, to} = movedDraft(env);
+		const replacement = "an independent note";
+		let s = state;
+		if (tracked) s = runStep(s, {t: "diskObs", event: "changed", path: row.path, listingComplete: true,
+			files: new Map([[row.path, obsFile(row.path, replacement)]])}, env).state;
+		const sourceId = s.byPath.get(row.path);
+		assert.equal(!!sourceId, tracked);
+		// The second file is already at the destination. Both queued rename events
+		// read its bytes, first for our move and then for the replacement.
+		const observed: NoteInput = {t: "diskObs", event: "renamed", from: row.path, path: row.path, to,
+			files: new Map([[to, obsFile(to, replacement)]]), listingComplete: true};
+		s = runStep(s, observed, env).state;
+		assert.equal(s.byPath.get(to), row.id);
+		assert.equal(s.byPath.get(row.path), sourceId);
+		assert.equal(env.crdt.completeText(s.docs.get(row.id)), "draft");
+		s = runStep(s, observed, env).state;
+		const other = s.byPath.get(to);
+		assert.ok(other && other !== row.id);
+		if (tracked) assert.equal(other, sourceId);
+		assert.equal(s.notes.size, 2);
+		assert.equal(env.crdt.completeText(s.docs.get(row.id)), "draft");
+		assert.equal(env.crdt.completeText(s.docs.get(other)), replacement);
+	}
+});

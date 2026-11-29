@@ -127,7 +127,7 @@ export interface NoteEntry {
 
 export interface DiskObsFile {
 	stat: DiskFile;
-	movedFrom?: string; // set by the completed disk move until its watcher event arrives
+	completedMove?: { from: string; id: string }; // consumed by the matching rename event
 	text?: string;
 	hash?: string;
 	unreadable?: boolean;
@@ -499,7 +499,13 @@ export function includedNote(env: StepEnv, path: string) {
 
 function desiredPath(n: NoteEntry): string | undefined {
 	if (n.row?.deleted != null) return n.change?.t === "restore" ? n.change.path : undefined;
-	if (n.inFlight && n.inFlight.action !== "del") return n.inFlight.path;
+	if (n.inFlight && n.inFlight.action !== "del") {
+		// A second local rename can land while the first request is waiting for
+		// its row echo. Keep the file at its new name until the request resolves.
+		if (n.change?.t === "set" && n.change.path === n.diskPath && n.change.path !== n.inFlight.change.path)
+			return n.diskPath;
+		return n.inFlight.path;
+	}
 	let want = n.row?.path ?? n.diskPath;
 	if (n.change?.t === "set" && (!n.row || n.row.path === n.change.basePath)) want = n.change.path;
 	if (n.change?.t === "restore") want = n.change.path;
@@ -1024,7 +1030,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			if (op.kind === "move") {
 				if (input.outcome === "applied" || input.outcome === "landed") {
 					s.observed.delete(op.from);
-					if (input.after) s.observed.set(op.path, {...input.after, movedFrom: op.from});
+					if (input.after) s.observed.set(op.path, {...input.after, completedMove: {from: op.from, id: op.id}});
 					let change = n.change;
 					let conflictOriginPath = n.conflictOriginPath;
 					if (op.park) {
@@ -1075,6 +1081,15 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 		}
 
 		case "diskObs": {
+			if (input.event === "renamed" && input.to) {
+				const placed = s.observed.get(input.to), move = placed?.completedMove;
+				if (placed && move && move.from === input.from && s.byPath.get(input.to) === move.id) {
+					// The intent already recorded this move. Its delayed watcher can
+					// read a later edit or replacement, each with its own event.
+					s.observed.set(input.to, {...placed, completedMove: undefined});
+					return s;
+				}
+			}
 			const isFullScan = input.event === "startup" || input.event === "settle";
 			if (isFullScan) {
 				s.listingComplete = input.listingComplete;
@@ -1113,11 +1128,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 					const obsToHash = obsTo && !obsTo.unreadable && obsTo.text !== undefined
 						? (obsTo.hash ?? env.hash(obsTo.text))
 						: undefined;
-					// The move result recorded the exact bytes at the new path. They can
-					// include a pending save already preserved in a conflict copy.
-					const landed = prev.observed.get(input.to);
 					const ownMoveEcho = !id && prior && obsTo && obsToHash !== undefined && (
-						(landed?.movedFrom === input.from && landed.hash === obsToHash && landed.stat.mtime === obsTo.stat.mtime && landed.stat.size === obsTo.stat.size) ||
 						obsToHash === prior.baseStat?.hash ||
 						obsTo.text === cachedText(env.crdt, s.docs.get(priorId))
 					);
