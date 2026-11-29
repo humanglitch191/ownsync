@@ -18,6 +18,20 @@ export class Plugin {
 }
 export class Modal {}
 export class PluginSettingTab {}
+export class Setting {
+	name = "";
+	description = "";
+	buttons: string[] = [];
+	constructor(container: Setting[]) { container.push(this); }
+	setName(name: string) { this.name = name; return this; }
+	setDesc(description: string) { this.description = description; return this; }
+	setHeading() { return this; }
+	addButton(configure: (button: { setButtonText(text: string): unknown; setCta(): unknown; onClick(): unknown }) => unknown) {
+		const button = { setButtonText: (text: string) => { this.buttons.push(text); return button; }, setCta: () => button, onClick: () => button };
+		configure(button);
+		return this;
+	}
+}
 export class TFile {
 	constructor(public path: string) {}
 	extension = "md";

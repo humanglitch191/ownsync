@@ -1130,9 +1130,11 @@ class OwnsyncSettingTab extends PluginSettingTab {
 				void plugin.refreshNames().then((changed) => { if (changed) this.display(); });
 			}
 			for (const m of head.members) {
+				const left = plugin.leftDevices.has(shortId(m.id)) ? "Left this vault. " : "";
+				const paired = `Paired ${new Date(m.pairedAt).toLocaleString()} by ${hex(m.pairedBy) === hex(m.id) ? "itself" : name(m.pairedBy)}.`;
 				const row = new Setting(containerEl)
 					.setName(`${label(m.id)}${hex(m.id) === me ? " (this device)" : ""}`)
-					.setDesc(plugin.leftDevices.has(shortId(m.id)) ? "Left this vault." : `Paired ${new Date(m.pairedAt).toLocaleString()} by ${hex(m.pairedBy) === hex(m.id) ? "itself" : name(m.pairedBy)}.`);
+					.setDesc(left + paired);
 				if (hex(m.id) !== me) row.addButton((b) => b.setButtonText("Remove").onClick(async () => { await removeDevice(plugin, m.id); this.display(); }));
 			}
 		}

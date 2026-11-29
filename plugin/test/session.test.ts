@@ -140,6 +140,33 @@ test("a scratch cleanup failure keeps the saved cursor and pending edit offline 
 	}
 });
 
+test("Settings keeps the pairing date and pairing device visible for a device that left", async t => {
+	const {plugin} = sessionHost(t);
+	const me = new Uint8Array(16).fill(1), left = new Uint8Array(16).fill(2), pairedAt = Date.UTC(2026, 0, 1);
+	const members = [{id:me, pairedAt, pairedBy:me}, {id:left, pairedAt, pairedBy:me}];
+	t.mock.method(VaultKeys, "open", async () => ({vaultId: await vaultIdOf(plugin.settings.vaultId), me:{id:me}, state:{head:{members}}}));
+	t.mock.method(Engine.prototype, "start", async () => {});
+	t.mock.method(plugin, "refreshNames", async () => false);
+	const captured = new Error("Captured Settings tab");
+	let tab: {devices(rows: InstanceType<typeof obsidian.Setting>[]): void} | undefined;
+	Object.assign(plugin, {
+		loadData: async () => plugin.settings, addStatusBarItem: () => ({addClass() {}}),
+		registerDomEvent() {}, addRibbonIcon() {},
+		addSettingTab(added: typeof tab) { tab = added; throw captured; },
+	});
+	try {
+		await assert.rejects(plugin.onload(), caught => caught === captured);
+		await plugin.restart();
+		plugin.deviceNames.set("02020202", "iPad");
+		plugin.leftDevices.add("02020202");
+		const rows: InstanceType<typeof obsidian.Setting>[] = [];
+		tab!.devices(rows);
+		const row = rows.find(setting => setting.name === "iPad (02020202)");
+		assert.equal(row?.description, `Left this vault. Paired ${new Date(pairedAt).toLocaleString()} by this device.`);
+		assert.deepEqual(row?.buttons, ["Remove"]);
+	} finally { await plugin.onunload(); }
+});
+
 test("pairing validates the pinned membership record for the target vault before replacing its replica", async t => {
 	const {plugin, app} = sessionHost(t);
 	const host = "https://worker.example", vaultId = "feedfacefeedfacefeedfacefeedface";
