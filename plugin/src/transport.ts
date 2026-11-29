@@ -4,6 +4,7 @@
 // before it says hello with the epoch's token. Editors' presence (cursors) travels as live frames, but
 // never reaches the engine.
 
+import { WORKER_AUTO_UPDATE } from "./noticeText";
 import { importGenesis } from "./genesis";
 import type { TableSync } from "./tableSync";
 import type { Engine } from "./core/engine";
@@ -46,6 +47,8 @@ export interface TransportOptions {
 	owner?: string;
 	onStatus?(status: Status): void;
 	onNotice?(message: string): void;
+	onUnidentifiedUpdate?(at: number): void;
+	onDeviceUpdateNeeded?(id: string, needed: boolean): void;
 	onProblem?(what: string, err: unknown): void;
 	/** Another device's presence in a note: an awareness update, still to be validated. */
 	onPresence?(note: string, update: Uint8Array): void;
@@ -72,6 +75,9 @@ export class Transport {
 	private presenceTimer: number | null = null;
 	private reported = -1; // the conflict count last reported on this socket
 
+	private blockedBy?: string;
+	private deferredLarge = new Map<string, Extract<ClientMsg, {t:"publish" | "snapshot"}>>();
+	private announcedWait = new Map<string,string>();
 	private multipart?: boolean; // undefined on a Worker predating the feature
 	private partReply?: { type: "multipart" | "partStored"; resolve(): void; reject(e: Error): void };
 	private incoming?: { group: string; tag: string; count: number; last: number; parts: Uint8Array[] };
@@ -85,10 +91,11 @@ export class Transport {
 	async connect(): Promise<void> {
 		this.wanted = true;
 		if (this.ws) return;
-		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?multipart");
+		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?multipart&deviceUpdates");
 		ws.binaryType = "arraybuffer";
 		this.ws = ws;
 		this.authed = false; this.engineConnected = false; this.switched = false;
+		this.blockedBy = undefined; this.deferredLarge.clear(); this.announcedWait.clear();
 		this.batch = []; this.textCaughtUp = false; this.multipart = undefined; this.incoming = undefined;
 		this.held = []; // the engine sends what it still needs again on the new connection
 		this.offered = -1;
@@ -106,7 +113,31 @@ export class Transport {
 			catch (err) { this.receiveFailed(ws, err); return; }
 			// A rotation can be waiting for an upload inside the engine's receive queue.
 			// Upload receipts have no engine effects and must be delivered independently.
-			if (frame.t === "multipart") this.multipart = frame.enabled;
+			if (frame.t === "unidentifiedUpdate") {
+				this.opts.onUnidentifiedUpdate?.(frame.at);
+				return;
+			}
+			if (frame.t === "deviceUpdateNeeded") {
+				this.opts.onDeviceUpdateNeeded?.(hex(frame.id).toUpperCase(), frame.needed);
+				return;
+			}
+			if (frame.t === "multipartBlocked") {
+				this.blockedBy = frame.device;
+				if (this.partReply?.type === "multipart") { this.partReply.resolve(); this.partReply = undefined; }
+				for (const msg of this.deferredLarge.values()) this.noticeWait(msg);
+				return;
+			}
+			if (frame.t === "multipart") {
+				this.multipart = frame.enabled;
+				if (frame.enabled && this.blockedBy) {
+					this.blockedBy = undefined;
+					const pending = [...this.deferredLarge.values()];
+					this.deferredLarge.clear(); this.announcedWait.clear();
+					for (const msg of pending) if (msg.t === "publish" || !this.keys.state.resnapshot) void this.send(ws,msg);
+					if (this.keys.state.resnapshot) void Promise.resolve(this.resnapshotting).then(() => this.resnapshot())
+						.catch(err => this.opts.onProblem?.("resuming snapshots",err));
+				}
+			}
 			if (frame.t === "partStored" || frame.t === "multipart") {
 				if (this.partReply?.type === frame.t && (frame.t !== "multipart" || frame.enabled)) {
 					this.partReply.resolve(); this.partReply = undefined;
@@ -229,6 +260,13 @@ export class Transport {
 		});
 	}
 
+	private noticeWait(msg: Extract<ClientMsg, {t:"publish" | "snapshot"}>) {
+		const doc = msg.t === "publish" ? msg.entry.doc : msg.doc;
+		if (!this.blockedBy || this.announcedWait.get(doc) === this.blockedBy) return;
+		this.announcedWait.set(doc,this.blockedBy);
+		this.opts.onNotice?.((this.engine.pathOf(doc) ?? "A large note") + " waits until " + this.blockedBy + " updates. Everything else is syncing.");
+	}
+
 	private async sendSealed(ws: WebSocket, msg: ClientMsg | Presence): Promise<boolean> {
 		if (msg.t === "subscribe") { ws.send(encodeClient(msg)); return true; }
 		const { vaultId, epoch, vmk } = this.keys;
@@ -239,10 +277,14 @@ export class Transport {
 		const header = { vmk, vaultId, docId: doc, epoch, deviceId: this.keys.me.id };
 		if (payload.length + ENVELOPE_OVERHEAD > MAX_ENVELOPE) {
 			if (msg.t !== "publish" && msg.t !== "snapshot") return false; // the stored update follows
-			if (this.multipart === undefined) throw new Error("Update the Worker to sync this large note. The change is saved on this device.");
+			if (this.multipart === undefined) throw new Error((this.engine.pathOf(entry.doc) ?? "This large note") + " is saved on this device. " + WORKER_AUTO_UPDATE);
 			if (!this.multipart) {
-				this.opts.onNotice?.("Large note saved locally. Waiting for the Worker to enable multipart sync. Other devices will need Ownsync 0.2.7 or later.");
-				await this.uploadFrame(ws, { t: "enableMultipart" }, "multipart");
+				if (!this.blockedBy) await this.uploadFrame(ws, { t: "enableMultipart" }, "multipart");
+				if (!this.multipart) {
+					this.deferredLarge.set(msg.t === "publish" ? "publish/"+msg.id : "snapshot/"+entry.doc, msg);
+					this.noticeWait(msg);
+					return false;
+				}
 			}
 			const parts = splitUpdate(concat(Uint8Array.of(kind), payload));
 			for (const [index, plaintext] of parts.entries()) {
@@ -428,7 +470,7 @@ export class Transport {
 			// The owner code goes along only when this device is creating the vault (see main.ts).
 			ws.send(encodeClient(this.opts.owner ? { t: "hello", token, owner: unhex(this.opts.owner) } : { t: "hello", token }));
 			this.set("catching up");
-			if (capable) ws.send(encodeClient({t:"table"}));
+			if (capable) { ws.send(encodeClient({t:"table"})); this.report(true); }
 			else this.opts.onProblem?.("migration",new Error("Update your Worker to start vault migration"));
 		}
 		this.offer();

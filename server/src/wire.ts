@@ -92,6 +92,9 @@ export type ClientFrame =
 
 export type ServerFrame =
 	| { t: "multipart"; enabled: boolean }
+	| { t: "multipartBlocked"; device: string }
+	| { t: "deviceUpdateNeeded"; id: Uint8Array; needed: boolean }
+	| { t: "unidentifiedUpdate"; at: number }
 	| { t: "partStored" }
 	| { t: "forgotten"; req: Uint8Array }
 	| AttachmentAnswer
@@ -134,7 +137,7 @@ export const MAX_MARK = 1024;
 export const MARK = { retired: 1, current: 2, last: 4, deleted: 8, start: 16 } as const;
 
 const CLIENT = { hello: 1, subscribe: 2, publish: 3, snapshot: 4, live: 5, fetch: 6, append: 7, rotate: 8, put: 9, get: 10, status: 11, vput: 12, mark: 13, table: 14, since: 15, set: 16, del: 17, restore: 18, stageRow: 19, genesis: 20, forget: 21, stagePart: 23, migrationEstimate: 24, enableMultipart: 25, stageUpdate: 26, finishUpdate: 27, reseal: 28 } as const;
-const SERVER = { entry: 16, more: 17, synced: 18, ack: 19, live: 20, record: 21, records: 22, stored: 24, chunk: 25, missing: 26, marked: 27, format: 28, row: 29, tableMore: 30, tableSynced: 31, ok: 32, refused: 33, stagedPart: 34, forgotten: 35, migrationWriteFailed: 37, migrationFailed: 38, migrationBudget: 39, multipart: 40, partStored: 41 } as const;
+const SERVER = { entry: 16, more: 17, synced: 18, ack: 19, live: 20, record: 21, records: 22, stored: 24, chunk: 25, missing: 26, marked: 27, format: 28, row: 29, tableMore: 30, tableSynced: 31, ok: 32, refused: 33, stagedPart: 34, forgotten: 35, migrationWriteFailed: 37, migrationFailed: 38, migrationBudget: 39, multipart: 40, partStored: 41, multipartBlocked: 42, deviceUpdateNeeded: 43, unidentifiedUpdate: 44 } as const;
 
 /** Legacy messages retain their original limit. A table record has additional fixed fields
  * and at most two fixed-width IDs; the decoder checks the record itself. */
@@ -320,6 +323,9 @@ function tags(rest: Uint8Array): Uint8Array[] {
 
 export function encodeServer(f: ServerFrame): Uint8Array {
 	switch (f.t) {
+		case "unidentifiedUpdate": return build(SERVER.unidentifiedUpdate, [8, f.at]);
+		case "multipartBlocked": return build(SERVER.multipartBlocked, new TextEncoder().encode(f.device));
+		case "deviceUpdateNeeded": return build(SERVER.deviceUpdateNeeded, f.id, [1, Number(f.needed)]);
 		case "multipart": return build(SERVER.multipart, [1, Number(f.enabled)]);
 		case "partStored": return build(SERVER.partStored);
 		case "migrationBudget": return build(SERVER.migrationBudget, [1, Number(f.allowed)]);
@@ -351,6 +357,9 @@ export function encodeServer(f: ServerFrame): Uint8Array {
 export function decodeServer(bytes: Uint8Array): ServerFrame {
 	const r = new Reader(bytes);
 	switch (bytes[0]) {
+		case SERVER.unidentifiedUpdate: return r.end({ t: "unidentifiedUpdate", at: r.seq() });
+		case SERVER.multipartBlocked: return { t: "multipartBlocked", device: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(r.rest()) };
+		case SERVER.deviceUpdateNeeded: return r.end({ t: "deviceUpdateNeeded", id: r.take(SHORT_ID_BYTES), needed: r.bool() });
 		case SERVER.multipart: return r.end({ t: "multipart", enabled: r.bool() });
 		case SERVER.partStored: return r.end({ t: "partStored" });
 		case SERVER.migrationBudget: return r.end({ t: "migrationBudget", allowed: r.bool() });

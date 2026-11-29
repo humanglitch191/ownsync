@@ -515,3 +515,40 @@ test("transport reports a rejected table row or catch-up marker before disconnec
 		} finally { reader.link.disconnect(); }
 	}
 });
+
+test("a large note waits for the named old device as smaller edits sync, then uploads without a new edit", async () => {
+	const vault = "vault-large-waits", a = await device("writer", vault), b = await device("reader", vault);
+	await Promise.all([a.link.connect(), b.link.connect()]);
+	await until([a.d,b.d], () => a.link.status === "synced" && b.link.status === "synced");
+	const id = Uint8Array.of(0xab,0xcd,0,9), token = await a.keys.token();
+	const root = host + "/vault/" + hex(a.keys.vaultId);
+	const connectIPad = async (upgraded: boolean) => {
+		const ws = new WebSocket(root.replace("http:", "ws:") + (upgraded ? "?multipart&deviceUpdates" : ""));
+		ws.binaryType = "arraybuffer";
+		const format = new Promise<void>(resolve => { ws.onmessage = e => {
+			if (decodeServer(new Uint8Array(e.data as ArrayBuffer)).t === "format") resolve();
+		}; });
+		await new Promise<void>(resolve => { ws.onopen = () => resolve(); });
+		ws.send(encodeClient({t:"hello",token})); ws.send(encodeClient({t:"table"}));
+		await format;
+		ws.send(encodeClient({t:"status",id,conflicts:0,version:upgraded ? "0.2.7" : "0.2.6"}));
+		return ws;
+	};
+	let iPad = await connectIPad(false);
+	try {
+		await fetch(root+"/names",{method:"POST",body:Buffer.concat([token,new TextEncoder().encode(JSON.stringify({device:"ABCD0009",name:"iPad"}))])});
+		const notices: string[] = [];
+		a.link["opts"].onNotice = msg => notices.push(msg);
+		const text = "x".repeat(MAX_ENVELOPE);
+		a.d.write("Transcript.md", text);
+		await until([a.d,b.d], () => notices.some(m => m.includes("Transcript.md") && m.includes("iPad")));
+		assert.equal(disk(b.d)["Transcript.md"],undefined);
+		a.d.write("Other.md","unrelated text");
+		await until([a.d,b.d], () => disk(b.d)["Other.md"] === "unrelated text");
+		assert.equal(disk(a.d)["Transcript.md"], text);
+		const closed = new Promise<void>(resolve => { iPad.onclose = () => resolve(); }); iPad.close(); await closed;
+		iPad = await connectIPad(true);
+		await until([a.d,b.d], () => disk(b.d)["Transcript.md"] === text);
+		assert.equal(a.link.status, "synced");
+	} finally { iPad.close(); }
+});

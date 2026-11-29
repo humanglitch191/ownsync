@@ -23,7 +23,7 @@ const MIN_SETUP_KEY = 12;
 
 // token: hex hash of the token this socket said hello with; null before hello. device: the short ID its status gave.
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
-type Session = { multipart?: boolean; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
+type Session = { multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16));
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
@@ -186,6 +186,15 @@ export class Vault extends DurableObject<Env> {
 		// Added in 0.1.2: a device's name, as Obsidian has it. Vaults made earlier get the column now.
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().some((c) => c.name === "name")) this.sql.exec("ALTER TABLE devices ADD COLUMN name TEXT NOT NULL DEFAULT ''");
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().some((c) => c.name === "left_vault")) this.sql.exec("ALTER TABLE devices ADD COLUMN left_vault INTEGER NOT NULL DEFAULT 0");
+		const deviceColumns = this.sql.exec<{name:string}>("PRAGMA table_info(devices)").toArray();
+		if (!deviceColumns.some(c => c.name === "multipart_capable")) {
+			this.sql.exec("ALTER TABLE devices ADD COLUMN multipart_capable INTEGER NOT NULL DEFAULT 0");
+			// An older Worker retained only the newest MAX_DEVICES reports.
+			if (this.sql.exec<{n:number}>("SELECT COUNT(*) AS n FROM devices").one().n >= MAX_DEVICES)
+				this.sql.exec("INSERT OR REPLACE INTO settings(key,value) VALUES ('untrackedDeviceSeen',?)", Date.now());
+		}
+		if (!deviceColumns.some(c => c.name === "update_needed"))
+			this.sql.exec("ALTER TABLE devices ADD COLUMN update_needed INTEGER NOT NULL DEFAULT 0");
 		// Added in 0.2.0: when the usage counters were last written, so a wake from hibernation doesn't write them again.
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(usage)").toArray().some((c) => c.name === "flushed_at")) this.sql.exec("ALTER TABLE usage ADD COLUMN flushed_at INTEGER NOT NULL DEFAULT 0");
 	}
@@ -222,10 +231,13 @@ export class Vault extends DurableObject<Env> {
 				if (device) this.write("INSERT INTO devices (id, last_online, version, conflicts, name) VALUES (?, ?, '', 0, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name", device, Date.now(), clean(n.name));
 				const removedDevice = typeof n.removedDevice === "string" && /^[0-9A-F]{8}$/.test(n.removedDevice) && n.removedDevice !== device ? n.removedDevice : undefined;
 				if (removedDevice) {
+					const wasStopped = this.sql.exec("SELECT 1 FROM devices WHERE id = ? AND update_needed = 1", removedDevice).toArray().length > 0;
 					this.ctx.storage.transactionSync(() => {
 						this.write("DELETE FROM devices WHERE id = ?", removedDevice);
 						this.write("DELETE FROM lists WHERE device = ?", removedDevice);
 					});
+					if (wasStopped) this.announceUpdate(removedDevice, false);
+					this.refreshMultipart();
 				}
 				if (typeof n.vault === "string") this.write("INSERT OR REPLACE INTO vault_name (id, name) VALUES (0, ?)", clean(n.vault));
 				// A 0.2.x device's own choice carries over while the vault has none: snapshots on, or history backup off. So
@@ -235,10 +247,11 @@ export class Vault extends DurableObject<Env> {
 				const latest = await (owner(this.env) as unknown as { latest(): Promise<string | null> }).latest().catch(() => null);
 				// And the names the vault's devices gave themselves, for each device's list (they were sent readable anyway).
 				const names = Object.fromEntries(this.sql.exec<{ id: string; name: string }>("SELECT id, name FROM devices WHERE name != ''").toArray().map((r) => [r.id, r.name]));
+				const updateNeeded = this.sql.exec<{id:string}>("SELECT id FROM devices WHERE update_needed = 1 AND left_vault = 0 ORDER BY id").toArray().map(d => d.id);
 				const left = this.sql.exec<{ id: string }>("SELECT id FROM devices WHERE left_vault = 1 ORDER BY id").toArray().map((r) => r.id);
 				// And whether every recent device can read version-scoped chunks. A Worker that sends no `scoped` has neither vput nor mark.
 				// And the vault's settings, which every device follows.
-				return Response.json({ ok: true, worker: VERSION, latest, names, left, removedDevice, scoped: this.scoped(device), settings: this.settings() });
+				return Response.json({ ok: true, worker: VERSION, latest, names, left, removedDevice, updateNeeded, unidentifiedUpdateAt: this.unidentifiedUpdateAt(), scoped: this.scoped(device), settings: this.settings() });
 			}
 			if (action !== "delete") return new Response("not found", { status: 404 });
 			await this.erase();
@@ -247,7 +260,7 @@ export class Vault extends DurableObject<Env> {
 		if (req.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426, headers: { "X-Ownsync-Table": "1" } });
 		const { 0: client, 1: server } = new WebSocketPair();
 		this.ctx.acceptWebSocket(server);
-		server.serializeAttachment({ token: null, live: false, multipart: new URL(req.url).searchParams.has("multipart") } satisfies Session);
+		server.serializeAttachment({ token: null, live: false, multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
@@ -260,10 +273,13 @@ export class Vault extends DurableObject<Env> {
 			return Response.json({ error: "unauthorized" }, { status: 401 });
 		}
 		const id = hex(device).toUpperCase();
+		const wasStopped = this.sql.exec("SELECT 1 FROM devices WHERE id = ? AND update_needed = 1 AND left_vault = 0", id).toArray().length > 0;
 		this.ctx.storage.transactionSync(() => {
-			this.write("UPDATE devices SET left_vault = 1 WHERE id = ? AND left_vault = 0", id);
+			this.write("UPDATE devices SET left_vault = 1, update_needed = 0 WHERE id = ? AND left_vault = 0", id);
 			this.write("DELETE FROM lists WHERE device = ?", id);
 		});
+		if (wasStopped) this.announceUpdate(id, false);
+		this.refreshMultipart();
 		return Response.json({ left: true });
 	}
 
@@ -492,32 +508,27 @@ export class Vault extends DurableObject<Env> {
 				// Held while it awaits the owner object, or the device's next frames would arrive before it is let in.
 				const refused = await this.ctx.blockConcurrencyWhile(() => this.admit(f.token, f.owner));
 				if (refused) return ws.close(refused, refused === CLOSE.notOwner ? "owner code needed" : "unauthorized");
-				if (this.multipart && !session.multipart) return ws.close(CLOSE.updateNeeded, "update needed");
+				ws.serializeAttachment({ ...session, token: this.token });
+				if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 				this.cleanAbandonedParts();
 				// History copies expire after 30 days even in a vault where nobody opens history.
 				this.dropHistory("WHERE at < ?", Date.now() - HISTORY_RETENTION_MS);
 				this.expireSnapshots(Date.now());
-				return ws.serializeAttachment({ ...session, token: this.token });
+				return;
 			}
-			if (this.multipart && !session.multipart) return ws.close(CLOSE.updateNeeded, "update needed");
+			if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 			if (f.t === "table") {
 				if (session.multipart) ws.send(encodeServer({ t: "multipart", enabled: this.multipart }));
 				if (!session.table && (session.subscribed || session.live)) return ws.close(CLOSE.badMessage, "negotiate before subscribe");
 				if (!session.table) ws.serializeAttachment({ ...session, table: crypto.randomUUID() });
 				return ws.send(encodeServer({ t: "format", table: this.migrated }));
 			}
-			if (this.migrated && !session.table) return ws.close(CLOSE.updateNeeded, "update needed");
+			if (this.migrated && !session.table) return this.refuseUpdate(ws);
 			if (f.t === "enableMultipart") {
 				if (!this.migrated || !session.table || !session.multipart) return ws.close(CLOSE.badMessage, "multipart handshake required");
-				if (!this.multipart) {
-					this.write("INSERT INTO settings(key,value) VALUES ('multipart',1)");
-					this.multipart = true;
-					for (const peer of this.ctx.getWebSockets()) {
-						const s = peer.deserializeAttachment() as Session;
-						if (s.token && !s.multipart) peer.close(CLOSE.updateNeeded, "update needed");
-					}
-				}
-				return ws.send(encodeServer({ t: "multipart", enabled: true }));
+				if (this.multipart) return ws.send(encodeServer({ t: "multipart", enabled: true }));
+				ws.serializeAttachment({ ...session, waitingMultipart: "" });
+				return this.refreshMultipart();
 			}
 			if (f.t === "stageUpdate" || f.t === "finishUpdate") {
 				if (!this.multipart || !session.multipart || !session.table) return ws.close(CLOSE.badMessage, "multipart required");
@@ -695,7 +706,7 @@ export class Vault extends DurableObject<Env> {
 					if (peer === ws) continue;
 					const s = peer.deserializeAttachment() as Session;
 					if (s.token !== this.token) continue;
-					if (!s.table) peer.close(CLOSE.updateNeeded, "update needed");
+					if (!s.table) this.refuseUpdate(peer);
 					else peer.send(encodeServer({ t: "format", table: true }));
 				}
 			}
@@ -757,7 +768,7 @@ export class Vault extends DurableObject<Env> {
 	private changeAttachment(ws: WebSocket, f: AttachmentMutation, available = Infinity): void {
 		const current = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE file = ?", f.file).toArray()[0];
 		if (f.t === "del" && !f.record && current?.version.byteLength)
-			return ws.close(CLOSE.updateNeeded, "update needed for attachment deletion");
+			return this.refuseUpdate(ws);
 		const replay = this.sql.exec<{ answer: ArrayBuffer }>("SELECT answer FROM attachment_answers WHERE req = ?", f.req).toArray()[0];
 		if (replay) return ws.send(replay.answer);
 		let changed: AttachmentRow | undefined, resealWrites = 0;
@@ -859,6 +870,7 @@ export class Vault extends DurableObject<Env> {
 		// The last device going: write the counts now, as the object may sleep before the next minute is up.
 		if (!this.deleted && this.ctx.getWebSockets().length <= 1) this.flush();
 		try { ws.close(code === 1000 || code >= 3000 ? code : 1000, "closing"); } catch { /* already closed */ }
+		if (!this.deleted) this.refreshMultipart();
 	}
 
 	// The first hello sets the vault's token, and only with the Worker's owner code. Returns a close code, or 0.
@@ -908,14 +920,93 @@ export class Vault extends DurableObject<Env> {
 		this.sendRecords(ws, f.number);
 	}
 
+	// Only opted-in, authenticated peers receive these frames. A 0.2.6 peer
+	// has no decoder for either the wait reply or another device's status.
+	private announceUpdate(device: string, needed: boolean) {
+		this.announceDeviceStatus({ t: "deviceUpdateNeeded", id: unhex(device), needed });
+	}
+
+	private announceDeviceStatus(frame: Extract<ServerFrame, { t: "deviceUpdateNeeded" | "unidentifiedUpdate" }>) {
+		const packet = encodeServer(frame);
+		for (const peer of this.ctx.getWebSockets()) {
+			const s = peer.deserializeAttachment() as Session;
+			if (s.deviceUpdates && s.token === this.token && peer.readyState === WebSocket.OPEN) peer.send(packet);
+		}
+	}
+
+	private unidentifiedUpdateAt(): number | null {
+		return this.sql.exec<{ value: number }>("SELECT value FROM settings WHERE key='unidentifiedUpdateAt'").toArray()[0]?.value ?? null;
+	}
+
+	private refuseUpdate(ws: WebSocket) {
+		const s = ws.deserializeAttachment() as Session;
+		if (!s.device && s.token !== null && s.token === this.token) {
+			const at = Date.now();
+			if (at > (this.unidentifiedUpdateAt() ?? 0)) {
+				this.write("INSERT OR REPLACE INTO settings(key,value) VALUES('unidentifiedUpdateAt',?)", at);
+				this.announceDeviceStatus({ t: "unidentifiedUpdate", at });
+			}
+		} else if (s.device && s.token !== null && s.token === this.token) {
+			if (this.sql.exec("SELECT 1 FROM devices WHERE id=? AND left_vault=0 AND update_needed=0", s.device).toArray().length) {
+				this.write("UPDATE devices SET update_needed=1 WHERE id=?", s.device);
+				this.announceUpdate(s.device, true);
+			}
+		}
+		ws.close(CLOSE.updateNeeded, "update needed");
+	}
+
+	private refreshMultipart() {
+		if (this.multipart || this.deleted) return;
+		const open = this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN)
+			.map(ws => ({ws, s:ws.deserializeAttachment() as Session})).filter(p => p.s.token && p.s.token === this.token);
+		const waiting = open.filter(p => p.s.waitingMultipart !== undefined);
+		if (!waiting.length) return;
+		const now = Date.now(), since = now - SCOPED_SINCE_MS;
+		const recent = this.sql.exec<{id:string;name:string;last_online:number;left_vault:number;multipart_capable:number}>(
+			"SELECT id,name,last_online,left_vault,multipart_capable FROM devices").toArray();
+		const activeOld = open.find(p => !p.s.multipart && !recent.some(d => d.id === p.s.device && d.left_vault));
+		const old = recent.filter(d => !d.left_vault && !d.multipart_capable && d.last_online > since)
+			.sort((a,b) => a.last_online - b.last_online)[0];
+		const unknown = this.sql.exec<{value:number}>("SELECT value FROM settings WHERE key='untrackedDeviceSeen'").toArray()[0]?.value;
+		if (activeOld || old || (unknown !== undefined && unknown > since)) {
+			const holder = activeOld ? recent.find(d => d.id === activeOld.s.device) : old;
+			const device = holder?.name || holder?.id || "another device";
+			for (const {ws,s} of waiting) if (s.waitingMultipart !== device) {
+				ws.serializeAttachment({...s, waitingMultipart:device});
+				ws.send(encodeServer(s.deviceUpdates ? {t:"multipartBlocked",device} : {t:"multipart",enabled:false}));
+			}
+			const expiry = old?.last_online ?? unknown;
+			if (!activeOld && expiry !== undefined) this.ctx.waitUntil(this.ctx.storage.setAlarm(expiry + SCOPED_SINCE_MS));
+			return;
+		}
+		this.write("INSERT INTO settings(key,value) VALUES ('multipart',1)");
+		this.multipart = true;
+		for (const {ws,s} of waiting) {
+			ws.serializeAttachment({...s,waitingMultipart:undefined});
+			ws.send(encodeServer({t:"multipart",enabled:true}));
+		}
+	}
+
+	async alarm() { this.refreshMultipart(); }
+
 	// One short ID per connection, so a device can't fill the list from one socket; the newest MAX_DEVICES are kept.
 	private status(ws: WebSocket, session: Session, f: Extract<ClientFrame, { t: "status" }>): void {
 		const id = toHex(f.id).toUpperCase();
 		if (session.device && session.device !== id) return;
 		if (!session.device) ws.serializeAttachment({ ...session, device: id });
 		// An upsert, not a replace: the device's name (sent separately) stays.
-		this.write("INSERT INTO devices (id, last_online, version, conflicts) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_online = excluded.last_online, version = excluded.version, conflicts = excluded.conflicts, left_vault = 0 WHERE devices.left_vault = 0 OR ?", id, Date.now(), f.version, f.conflicts, Number(!session.device));
-		this.write("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY left_vault, last_online DESC LIMIT ?)", MAX_DEVICES);
+		const previous = this.sql.exec<{update_needed:number}>("SELECT update_needed FROM devices WHERE id=?", id).toArray()[0];
+		this.write(`INSERT INTO devices (id,last_online,version,conflicts,multipart_capable) VALUES (?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET last_online=excluded.last_online,version=excluded.version,conflicts=excluded.conflicts,
+			multipart_capable=excluded.multipart_capable, update_needed=CASE WHEN excluded.multipart_capable THEN 0 ELSE devices.update_needed END,
+			left_vault=0 WHERE devices.left_vault=0 OR ?`, id, Date.now(), f.version, f.conflicts, Number(!!session.multipart), Number(!session.device));
+		if (previous?.update_needed && session.multipart) this.announceUpdate(id, false);
+		const evicted = this.sql.exec<{last_online:number}>(`SELECT MAX(last_online) AS last_online FROM
+			(SELECT * FROM devices ORDER BY left_vault, last_online DESC, id LIMIT -1 OFFSET ?)
+			WHERE left_vault=0 AND multipart_capable=0`, MAX_DEVICES).one();
+		if (evicted.last_online) this.write("INSERT INTO settings VALUES ('untrackedDeviceSeen',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",evicted.last_online);
+		this.write("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY left_vault, last_online DESC, id LIMIT ?)", MAX_DEVICES);
+		this.refreshMultipart();
 	}
 
 	// A chunk of one attachment version (DESIGN.md section 10). Stored as `put` stores it, and its name recorded under
@@ -1110,10 +1201,10 @@ export class Vault extends DurableObject<Env> {
 	rowsWrittenToday() { return this.usage.day === today() && !this.deleted ? this.usage.rows : 0; }
 
 	async stats(): Promise<VaultStats> {
-		if (this.token === null && !this.deleted) return { bytes: 0, requestsToday: 0, rowsWrittenToday: 0, history: [], lastActivity: null, name: "", deleted: false, devices: [], settings: { snapshots: null, historyBackup: null }, snapshots: [], historyCopies: { copies: 0, bytes: 0 } };
+		if (this.token === null && !this.deleted) return { bytes: 0, requestsToday: 0, rowsWrittenToday: 0, history: [], lastActivity: null, unidentifiedUpdateAt: null, name: "", deleted: false, devices: [], settings: { snapshots: null, historyBackup: null }, snapshots: [], historyCopies: { copies: 0, bytes: 0 } };
 		const online = new Set(this.ctx.getWebSockets().map((ws) => (ws.deserializeAttachment() as Session).device));
 		const fresh = this.usage.day === today();
-		const devices = this.sql.exec<{ id: string; last_online: number; version: string; conflicts: number; name: string; left_vault: number }>("SELECT id, last_online, version, conflicts, name, left_vault FROM devices ORDER BY left_vault, last_online DESC").toArray();
+		const devices = this.sql.exec<{ id: string; last_online: number; version: string; conflicts: number; name: string; left_vault: number; update_needed:number }>("SELECT id, last_online, version, conflicts, name, left_vault, update_needed FROM devices ORDER BY left_vault, last_online DESC").toArray();
 		// Earlier days as written; today as it stands in memory.
 		const days = new Map(this.sql.exec<{ day: number; requests: number; rows: number }>("SELECT day, requests, rows FROM usage_days WHERE day > ?", today() - HISTORY_DAYS).toArray().map((d) => [d.day, d]));
 		if (fresh && !this.deleted) days.set(this.usage.day, { day: this.usage.day, requests: this.usage.requests, rows: this.usage.rows });
@@ -1123,6 +1214,7 @@ export class Vault extends DurableObject<Env> {
 			rowsWrittenToday: this.rowsWrittenToday(),
 			history: [...days.values()].sort((a, b) => a.day - b.day),
 			lastActivity: this.usage.lastActivity,
+			unidentifiedUpdateAt: this.unidentifiedUpdateAt(),
 			name: this.sql.exec<{ name: string }>("SELECT name FROM vault_name").toArray()[0]?.name ?? "",
 			deleted: this.deleted,
 			settings: this.settings(),
@@ -1135,7 +1227,7 @@ export class Vault extends DurableObject<Env> {
 			devices: devices.map((d) => {
 				// A device reports "<version> mobile notes-only": its plugin version, then what kind of device it is.
 				const [version = "", ...flags] = d.version.split(" ");
-				return { id: d.id, name: d.name, lastOnline: d.last_online, online: !d.left_vault && online.has(d.id), left: !!d.left_vault, version, conflicts: d.conflicts, mobile: flags.includes("mobile"), notesOnly: flags.includes("notes-only") };
+				return { ...(d.update_needed && !d.left_vault ? {updateNeeded:true as const} : {}), id: d.id, name: d.name, lastOnline: d.last_online, online: !d.left_vault && online.has(d.id), left: !!d.left_vault, version, conflicts: d.conflicts, mobile: flags.includes("mobile"), notesOnly: flags.includes("notes-only") };
 			}),
 		};
 	}

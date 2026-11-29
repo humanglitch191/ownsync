@@ -116,6 +116,7 @@ test("every frame survives encoding and decoding", () => {
 	assert.throws(() => encodeClient({ t: "del", req: doc(1), file: name(2), base: 1 }), RangeError);
 	for (const f of client) assert.deepEqual(decodeClient(encodeClient(f)), f);
 	const server: ServerFrame[] = [
+		{ t: "unidentifiedUpdate", at: Date.now() },
 		{ t: "format", table: true }, { t: "row", row }, { t: "stagedPart", seq: 1 }, { t: "tableMore", seq: row.seq }, { t: "tableSynced", seq: row.seq },
 		{ t: "ok", req: doc(1), seq: row.seq }, { t: "refused", req: doc(2), row, missing: false }, { t: "refused", req: doc(3), row: null, missing: true },
 		{ t: "entry", seq: 2 ** 40 + 1, doc: doc(1), snapshot: true, envelope: bytes("e") }, { t: "more", seq: 5 }, { t: "synced", seq: 6 },
@@ -1272,9 +1273,22 @@ test("table CAS includes renames, replays exact answers and distinguishes restor
 		const refusal = { t: "refused", req: stale.req, missing: false, row };
 		assert.deepEqual(await change(stale), refusal);
 		assert.deepEqual(await change({ ...set, file: doc(8), pathkey: rename.pathkey, req: doc(4) }), { ...refusal, req: doc(4) });
+		const monitor = await connect(v + "?multipart&deviceUpdates", tok);
+		monitor.send({t:"table"}); assert.equal((await monitor.next()).t,"multipart"); assert.equal((await monitor.next()).t,"format");
 		const outdated = await tablePeer(v, tok, true);
+		outdated.send(status(9, 0, "0.2.6"));
 		outdated.send({ t: "del", req: doc(5), file: set.file, base: 2 });
 		assert.equal(await outdated.closed, CLOSE.updateNeeded);
+		assert.equal((await stats("http://localhost:"+PORT, v)).devices.find(d => d.id === "ABCD0009")?.updateNeeded, true);
+		const warning = {t:"deviceUpdateNeeded",id:Uint8Array.of(0xab,0xcd,0,9),needed:true};
+		assert.deepEqual(await monitor.next(),warning);
+		const names = async () => (await (await fetch("http://localhost:"+PORT+"/vault/"+v+"/names", {
+			method:"POST", body:Buffer.concat([tok,bytes("{}")])})).json() as {updateNeeded:string[]}).updateNeeded;
+		assert.deepEqual(await names(), ["ABCD0009"]);
+		monitor.send(status(9,0,"0.2.7"));
+		assert.deepEqual(await monitor.next(), {...warning,needed:false});
+		assert.deepEqual(await names(), []);
+		monitor.ws.close();
 		assert.deepEqual(await change(stale), refusal);
 		const del = { t: "del", req: doc(5), file: set.file, base: 2, record: bytes("sealed deletion") } as const;
 		assert.deepEqual(await change(del), ok(5, 3));
@@ -1449,13 +1463,13 @@ test("table paging resumes after the last row even when the reader changes a row
 	} finally { db.close(); legacy.ws.close(); peer.ws.close(); }
 });
 
-test("multipart switches only on demand, ejects old receivers and installs complete snapshots atomically", async () => {
+test("multipart waits for a recent named peer to update and installs complete snapshots atomically", async () => {
 	const v = vault(), tok = token(), old = await tablePeer(v, tok, false);
 	await budget(old, genesisWrites(0, 0, 0));
 	old.send({ t: "genesis", base: 0, rows: 0 });
 	assert.deepEqual(await old.next(), { t: "format", table: true });
 	const modern = async (enabled: boolean) => {
-		const peer = await connect(v + "?multipart", tok);
+		const peer = await connect(v + "?multipart&deviceUpdates", tok);
 		peer.send({ t: "table" });
 		assert.deepEqual(await peer.next(), { t: "multipart", enabled });
 		assert.deepEqual(await peer.next(), { t: "format", table: true });
@@ -1464,10 +1478,18 @@ test("multipart switches only on demand, ejects old receivers and installs compl
 	const a = await modern(false);
 	await old.catchUp(0);
 	assert.equal(await old.publish(doc(1), "old text"), 1);
+	old.send(status(7, 0, "0.2.6"));
+	await fetch("http://localhost:"+PORT+"/vault/"+v+"/names", { method:"POST", body:new Uint8Array([...tok, ...bytes(JSON.stringify({device:"ABCD0007", name:"iPad"}))]) });
 	a.send({ t: "enableMultipart" });
+	assert.deepEqual(await a.next(), { t: "multipartBlocked", device: "iPad" });
+	assert.equal(await old.publish(doc(2), "still syncing"), 2);
+	old.ws.close(); await old.closed;
+	const upgraded = await modern(false);
+	upgraded.send(status(7, 0, "0.2.7"));
 	assert.deepEqual(await a.next(), { t: "multipart", enabled: true });
-	assert.equal(await old.closed, CLOSE.updateNeeded);
+	upgraded.ws.close(); await upgraded.closed;
 	assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+	assert.equal((await a.next()).t, "unidentifiedUpdate");
 	const stage = async (peer: typeof a, index: number, value: string) => {
 		peer.send({ t: "stageUpdate", index, envelope: bytes(value) });
 		assert.deepEqual(await peer.next(), { t: "partStored" });
@@ -1476,10 +1498,83 @@ test("multipart switches only on demand, ejects old receivers and installs compl
 	a.ws.close(); await a.closed;
 	const b = await modern(true);
 	try {
-		assert.deepEqual((await b.catchUp(0)).got, ["1:1:u:old text"]);
+		assert.deepEqual((await b.catchUp(0)).got, ["1:1:u:old text", "2:2:u:still syncing"]);
 		await stage(b, 0, "first"); await stage(b, 1, "last");
 		b.send({ t: "finishUpdate", count: 2, doc: doc(1), base: 1, publish: null });
 		assert.deepEqual(await b.next(), { t: "partStored" });
-		assert.deepEqual((await b.catchUp(0)).got, ["2:1:S:first", "3:1:S:last"]);
+		assert.deepEqual((await b.catchUp(0)).got, ["2:2:u:still syncing", "3:1:S:first", "4:1:S:last"]);
 	} finally { b.ws.close(); }
+});
+
+test("a device that disconnects or leaves releases the waiting upload without another request", async () => {
+	const recentWindow = 30 * 24 * 60 * 60 * 1000;
+	for (const exit of ["expire", "leave"]) {
+		const {v,tok,a:legacy,db} = await snapshotVaultWithDb();
+		const old = await tablePeer(v,tok,false);
+		let modern: Awaited<ReturnType<typeof connect>> | undefined;
+		try {
+			await budget(old,genesisWrites(0,0,0));
+			old.send({t:"genesis",base:0,rows:0});
+			assert.deepEqual(await old.next(),{t:"format",table:true});
+			await legacy.closed;
+			old.send(status(9,0,"0.2.6"));
+			await statsUntil(v,s => s.devices.some(d => d.id === "ABCD0009"));
+			modern = await connect(v+"?multipart&deviceUpdates",tok);
+			modern.send({t:"table"});
+			assert.deepEqual(await modern.next(),{t:"multipart",enabled:false});
+			assert.deepEqual(await modern.next(),{t:"format",table:true});
+			modern.send({t:"enableMultipart"});
+			assert.deepEqual(await modern.next(),{t:"multipartBlocked",device:"ABCD0009"});
+			if (exit === "expire") {
+				// Compress the device's existing 30-day age at the close write. The
+				// production alarm must schedule itself and fire without a new frame.
+				db.exec(`CREATE TRIGGER age_device AFTER UPDATE OF last_online ON devices
+					WHEN NEW.id='ABCD0009' AND NEW.last_online >= OLD.last_online
+					BEGIN UPDATE devices SET last_online=NEW.last_online-${recentWindow}+1000 WHERE id=NEW.id; END`);
+				old.ws.close(); await old.closed;
+			} else {
+				const home = "http://localhost:"+PORT, device = Uint8Array.of(0xab,0xcd,0,9);
+				const proof = createHmac("sha256", createHash("sha256").update(tok).digest())
+					.update("ownsync/v1/leave\0"+home+"\0").update(Buffer.from(v,"hex")).update(device).digest();
+				const reply = await fetch(home+"/vault/"+v+"/leave", {method:"POST",body:Buffer.concat([proof,device])});
+				assert.equal(reply.status, 200);
+			}
+			assert.deepEqual(await modern.next(),{t:"multipart",enabled:true});
+		} finally { db.close(); modern?.ws.close(); old.ws.close(); legacy.ws.close(); }
+	}
+});
+
+test("an unidentified 4005 records and announces only the latest authenticated refusal", async () => {
+	const v = vault(), tok = token(), home = "http://localhost:"+PORT;
+	const monitor = await connect(v+"?multipart&deviceUpdates", tok);
+	try {
+		monitor.send({t:"table"});
+		assert.deepEqual(await monitor.next(), {t:"multipart",enabled:false});
+		assert.deepEqual(await monitor.next(), {t:"format",table:false});
+		await budget(monitor, genesisWrites(0,0,0));
+		monitor.send({t:"genesis",base:0,rows:0});
+		assert.deepEqual(await monitor.next(), {t:"format",table:true});
+		monitor.send({t:"enableMultipart"});
+		assert.deepEqual(await monitor.next(), {t:"multipart",enabled:true});
+		const names = async () => (await (await fetch(home+"/vault/"+v+"/names", {
+			method:"POST", body:Buffer.concat([tok,bytes("{}")])
+		})).json()) as {unidentifiedUpdateAt:number|null;updateNeeded:string[]};
+		assert.equal(await (await connect(v, token())).closed, CLOSE.unauthorized);
+		assert.equal((await names()).unidentifiedUpdateAt, null);
+		assert.equal((await stats(home,v)).unidentifiedUpdateAt, null);
+		let previous = 0;
+		for (let i = 0; i < 2; i++) {
+			assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+			const report = await names(), at = report.unidentifiedUpdateAt;
+			assert.ok(at !== null && Number.isSafeInteger(at) && at > previous);
+			assert.deepEqual(report.updateNeeded, []);
+			assert.deepEqual(await monitor.next(), {t:"unidentifiedUpdate",at});
+			const overview = await stats(home,v);
+			assert.equal(overview.unidentifiedUpdateAt, at);
+			assert.deepEqual(overview.devices, []);
+			previous = at;
+		}
+		assert.equal(await (await connect(v, token())).closed, CLOSE.unauthorized);
+		assert.equal((await names()).unidentifiedUpdateAt, previous);
+	} finally { monitor.ws.close(); }
 });

@@ -438,13 +438,13 @@ export class Engine {
 			await this.flush(); // the cursor they name must be on record first
 			if (!this.tableNotesReady) return;
 			const ids = this.opts.tableNotes.state!.notes.keys();
+			sent = true;
 			for (const doc of [INDEX, ...ids]) {
 				const data = doc === INDEX ? Y.encodeStateAsUpdate(this.index) : await this.state(doc);
 				if (!data) continue;
-				if (await this.link.send({ t: "snapshot", doc, base: this.meta.cursor, data }) === false) return;
+				if (await this.link.send({ t: "snapshot", doc, base: this.meta.cursor, data }) === false) { sent = false; continue; }
 				this.tail.set(doc, 0);
 			}
-			sent = true;
 		}).then(() => sent);
 	}
 
