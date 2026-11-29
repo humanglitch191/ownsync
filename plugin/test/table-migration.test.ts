@@ -458,21 +458,44 @@ for (const file of ["Agenda.md", "photo.png"]) {
 	});
 }
 
-test("on an old Worker an empty vault can start, while a legacy attachment keeps migration uncommitted", async t => {
+test("on an old Worker an empty or note-only vault migrates, but attachment identities and an incomplete index stay uncommitted", async t => {
 	const { Transport } = await import("../src/transport");
-	const { decodeClient, encodeServer } = await import("../../server/src/wire");
-	const { docTag, packEntry, sealEnvelope, KIND } = await import("../../protocol/ownsync");
-	const vaultId = key.slice(0, 16), keys = { epoch: 0, vaultId, vmk: key, vmks: [key], state: {}, token: async () => key, keyFor: () => key };
+	const { decodeClient, encodeServer, unpackGenesis } = await import("../../server/src/wire");
+	const { docTag, packEntry, sealEnvelope, openEnvelope, unpackEntry, KIND } = await import("../../protocol/ownsync");
+	const { TableSync } = await import("../src/tableSync");
+	const { Files, Memory } = await import("./table-sim");
+	type LogEntry = Extract<import("../../server/src/wire").ServerFrame, {t: "entry"}>;
+	const vaultId = key.slice(0, 16), keys = { epoch: 0, vaultId, vmk: key, vmks: [key], me: {id: vaultId}, state: {}, token: async () => key, keyFor: () => key };
 	const original = globalThis.WebSocket;
 	t.after(() => { globalThis.WebSocket = original; });
-	for (const withAttachment of [false, true]) {
-		const sent: string[] = [];
-		const index = new Y.Doc();
-		index.getMap("notes").set(id(1), { p: "kept.png" });
-		const tag = await docTag(key, vaultId, "index");
-		const record = await sealEnvelope({ kind: KIND.update, epoch: 0, vaultId, vmk: key, deviceId: vaultId, docId: tag,
-			plaintext: packEntry("index", Y.encodeStateAsUpdate(index)) });
+	for (const scenario of ["empty", "note only", "live attachment", "attachment tombstone", "incomplete index"]) {
+		const sent: string[] = [], staged: Uint8Array[] = [], log: LogEntry[] = [];
+		const addEntry = async (doc: string, update: Uint8Array) => {
+			const tag = await docTag(key, vaultId, doc);
+			const envelope = await sealEnvelope({ kind: KIND.update, epoch: 0, vaultId, vmk: key, deviceId: vaultId, docId: tag,
+				plaintext: packEntry(doc, update) });
+			log.push({t: "entry", seq: log.length + 1, doc: tag, envelope, snapshot: false});
+		};
+		const noteId = id(1), path = "Folder/Kept.md", text = "A note written before the migration.\n";
+		const index = new Y.Doc(), notes = index.getMap("notes");
+		if (scenario === "incomplete index") {
+			notes.set(id(2), {p: "unseen.png"});
+			const missing = Y.encodeStateVector(index);
+			notes.set(noteId, {p: path});
+			await addEntry("index", Y.encodeStateAsUpdate(index, missing));
+		} else if (scenario !== "empty") {
+			const record = scenario === "note only" ? {p: path} : scenario === "attachment tombstone" ?
+				{p: "kept.png", d: "AA==", t: 123} : {p: "kept.png"};
+			notes.set(noteId, record);
+			await addEntry("index", Y.encodeStateAsUpdate(index));
+		}
 		index.destroy();
+		if (scenario === "note only") {
+			const body = new Y.Doc();
+			body.getText("t").insert(0, text);
+			await addEntry(noteId, Y.encodeStateAsUpdate(body));
+			body.destroy();
+		}
 		let finish!: (reason?: unknown) => void;
 		const completed = new Promise<unknown>(resolve => { finish = resolve; });
 		class Socket {
@@ -485,25 +508,56 @@ test("on an old Worker an empty vault can start, while a legacy attachment keeps
 				sent.push(f.t);
 				if (f.t === "table") this.reply({t:"format", table:false});
 				if (f.t === "subscribe") {
-					if (withAttachment) this.reply({t:"entry", seq:1, doc:tag, envelope:record, snapshot:false});
-					this.reply({t:"synced",seq:withAttachment ? 1 : 0});
+					for (const e of log) this.reply(e);
+					this.reply({t:"synced",seq:log.length});
 				}
 				if (f.t === "migrationEstimate") this.reply({t:"migrationBudget",allowed:true});
-				if (f.t === "genesis") { this.reply({t:"format", table:true}); finish(); }
+				if (f.t === "stagePart") {
+					staged.push(f.data);
+					this.reply({t:"stagedPart",seq:f.part});
+				}
+				if (f.t === "genesis") {
+					assert.equal(f.base, log.length);
+					assert.equal(f.rows, [...unpackGenesis(staged)].length);
+					this.reply({t:"format", table:true}); finish();
+				}
 			}
 			close() {}
 		}
 		globalThis.WebSocket = Socket as unknown as typeof WebSocket;
-		const link = new Transport("http://worker.test",keys as never,{} as never,{attachments:{nameKey:async () => key},
+		const table = new TableSync(new Memory(), keys as never, new Files(), () => true, false, 0, () => {});
+		const link = new Transport("http://worker.test",keys as never,{} as never,{attachments:table,
 			onProblem:(what: string, e: unknown) => { if (what !== "migration gap") finish(e); }} as never);
 		const ws = {} as WebSocket;
 		link["ws"] = ws;
 		await link["receive"](ws,{t:"format",table:false});
 		const error = await completed;
-		assert.equal(sent.includes("genesis"), !withAttachment);
-		if (withAttachment) {
+		const canMigrate = scenario === "empty" || scenario === "note only";
+		assert.equal(sent.includes("genesis"), canMigrate, scenario);
+		if (!canMigrate) {
 			assert.match(String(error), /update.*worker/i);
 			assert.ok(!sent.includes("migrationEstimate") && !sent.includes("stagePart"));
-		} else assert.equal(error, undefined);
+		} else {
+			assert.equal(error, undefined);
+			const rows = [...unpackGenesis(staged)].map(f => f.row);
+			assert.equal(rows.length, scenario === "empty" ? 0 : 1);
+			if (scenario === "note only") {
+				await table.connect(async () => assert.fail("reading the committed note sent a mutation"), false);
+				await table.row(rows[0]!);
+				const row = table.notes.at(path);
+				assert.equal(row?.id, noteId);
+				assert.equal(row.deleted, null);
+				const bodyTag = await docTag(key, vaultId, row.id);
+				const body = new Y.Doc();
+				for (const entry of log.filter(e => hex(e.doc) === hex(bodyTag))) {
+					const opened = await openEnvelope(entry.envelope, vaultId, bodyTag, keys.keyFor);
+					const stored = unpackEntry(opened.plaintext);
+					assert.equal(stored.docId, row.id);
+					Y.applyUpdate(body, stored.update);
+				}
+				assert.equal(body.getText("t").toString(), text);
+				body.destroy();
+			}
+		}
 	}
 });
