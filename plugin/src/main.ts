@@ -448,7 +448,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
 		const rename = async (from: string, to: string) => {
 			const file = vault.getFileByPath(from);
-			if (file) await this.app.fileManager.renameFile(file, to);
+			if (file) await vault.rename(file, to);
 			else await vault.adapter.rename(from, to);
 		};
 		const tableDisk: TableDisk = new TableDisk(vault.adapter, store, scratch, allowed,
