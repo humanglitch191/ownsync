@@ -55,7 +55,7 @@ export async function executeNote(disk: DiskPort, intent: NoteIntent, problem?: 
 	} catch (err) {
 		if (!(err instanceof FileMutationError)) throw err;
 		problem?.(intent.path, err);
-		return { t: "intentDone", intent, outcome: "unreadable", after: await readFile(disk, intent.path),
+		return { t: "intentDone", intent, outcome: "unreadable", retryMutation: true, after: await readFile(disk, intent.path),
 			...(intent.kind === "move" ? { source: await readFile(disk, intent.from) } : {}) };
 	}
 	const after = await readFile(disk, intent.path);

@@ -43,7 +43,7 @@ export class TableSync {
 	private reportedWaiting = 0;
 	private scanEpoch?: number;
 	private candidates = new Set<string>();
-	private resealPaused = false;
+	private resealRetry?: ReturnType<typeof setTimeout>;
 	private startup = true;
 	private attachmentsDirty = true;
 	private pendingAttachmentDrain = true;
@@ -115,8 +115,8 @@ export class TableSync {
 		const { kind, path, id, vector, snapshot } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(opened.plaintext));
 		// Keep an authenticated hidden successor only for an already-known identity:
 		// its sequence retires old rename proposals without exposing the hidden note.
-		if (typeof path === "string" && !visiblePath(path) &&
-			(this.notes.state?.filesToDocs.get(hex(f.file)) !== id || !path.split("/").some(part => part.startsWith("."))))
+		if (typeof path === "string" && (this.notes.state?.filesToDocs.get(hex(f.file)) !== id ||
+			!path.split("/").some(part => part.startsWith("."))) && !visiblePath(path))
 			throw new ExcludedRow("Excluded note path");
 		if (kind !== "note" || typeof path !== "string" || !path.endsWith(".md") || /^[a-z]:|[\\\0]/i.test(path) ||
 			path.split("/").some(part => !part || part === "." || part === "..") ||
@@ -201,13 +201,18 @@ export class TableSync {
 		this.supportsSealedRows = supportsSealedRows;
 		if (!supportsSealedRows) this.problem("file sync", new Error("Update the Worker to sync attachment changes and re-seal file records. Changes stay on this device."));
 		this.engine = engine; this.textCaughtUp = false; this.noteActive = false;
-		this.scanEpoch = undefined; this.resealPaused = false; this.notes.textDrained = undefined;
+		this.scanEpoch = undefined; this.cancelResealRetry(); this.notes.textDrained = undefined;
 		this.ask = ask; this.synced = false; if (!this.startup) this.attachmentsDirty = true;
 		this.pendingAttachmentDrain = true; this.notes.env.catchingUp = !!engine;
 		await this.open();
 		return this.device!.change(s => s.cursor);
 	}
+	private cancelResealRetry() {
+		clearTimeout(this.resealRetry);
+		this.resealRetry = undefined;
+	}
 	disconnect() {
+		this.cancelResealRetry();
 		this.ask = undefined; this.synced = false; this.notes.env.catchingUp = false;
 		if (this.engine?.tableNotesReady) this.attachmentsDirty = true;
 	}
@@ -354,7 +359,7 @@ export class TableSync {
 		return this.run(async () => {
 			if (!session || session !== this.ask) return;
 			this.textCaughtUp = true; await this.startNotesWhenReady();
-			this.schedule();
+			this.schedule(false);
 		});
 	}
 	private async startNotesWhenReady() {
@@ -598,7 +603,7 @@ export class TableSync {
 		if (epoch !== this.keys.epoch || wait?.seq === row.seq) return row;
 	}
 	private async resealNext() {
-		if (!this.supportsSealedRows || this.scheduled || !this.synced || !this.textCaughtUp || !this.ask || this.resealPaused || this.keys.state.pending?.tokenHash) return;
+		if (!this.supportsSealedRows || this.scheduled || !this.synced || !this.textCaughtUp || !this.ask || this.resealRetry !== undefined || this.keys.state.pending?.tokenHash) return;
 		const epoch = this.keys.epoch, session = this.ask;
 		if (this.scanEpoch !== epoch) {
 			this.candidates = await this.device!.change(s => {
@@ -642,7 +647,17 @@ export class TableSync {
 				const current = await this.readFrame(answer.row);
 				if (current) await this.applyTrusted(current);
 			}
-			if (answer.missing) { this.resealPaused = true; return; }
+			if (answer.missing) {
+				if (this.ask === session) {
+					const now = new Date(), reset = new Date(now);
+					reset.setUTCHours(24, 0, 0, 0);
+					this.resealRetry = setTimeout(() => {
+						this.resealRetry = undefined;
+						if (this.ask === session) this.schedule();
+					}, reset.getTime() - now.getTime());
+				}
+				return;
+			}
 		} else if (answer.t === "ok") {
 			// A replay may acknowledge the previous epoch's packet. Credit the
 			// oldest possible seal and let the new epoch claim this exact seq.

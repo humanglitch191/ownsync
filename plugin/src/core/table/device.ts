@@ -43,6 +43,7 @@ export type Intent = { file: string; path: string; seq: number; authority?: stri
 	| { kind: "remove"; hash: string }
 );
 export interface Blocked {
+	retryMutation?: boolean;
 	authority: string;
 	seq: number;
 	endpoints: [string, Observation | null][];
@@ -88,7 +89,7 @@ export async function packRequest(r: Request, crypto: {
 		: { ...data, t: "restore", base: r.base });
 }
 
-const withSuffix = (path: string, suffix: string) => path.replace(/(\.[^./]*)?$/, (_, ext) => ` (${suffix})${ext ?? ""}`);
+export const withSuffix = (path: string, suffix: string) => path.replace(/(\.[^./]*)?$/, (_, ext) => ` (${suffix})${ext ?? ""}`);
 function occupant(s: State, path: string, except: string) {
 	let found: Row | undefined;
 	for (const row of s.latest.values()) if (row.file !== except && row.deleted === null && row.path === path && (!found || row.seq > found.seq)) found = row;

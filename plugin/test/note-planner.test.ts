@@ -695,3 +695,31 @@ test("a pending legacy move into trash retires against the caught-up visible row
 		assert.equal(result.state.intent?.path, movedRemotely ? "peer.md" : undefined);
 	}
 });
+
+test("a failed note creation retries on fresh input and after restart with its path still absent", async () => {
+	const { FileMutationError } = await import("../src/core/table/disk");
+	const { executeNote } = await import("../src/core/table/noteFiles");
+	const { Files } = await import("./table-sim");
+	for (const restart of [false, true]) {
+		const env = makeEnv(), store = new Memory(), disk = new Files();
+		let device = await NoteDevice.open(store);
+		const row: NoteRow = { kind: "note", id: "11", file: "22", path: "missed.md", seq: 1, deleted: null };
+		await device.dispatch({t: "setFirstSync", firstSync: false, noteAuthority: true}, env);
+		await device.dispatch({t: "diskObs", event: "startup", listingComplete: true, files: new Map()}, env);
+		await device.dispatch({t: "row", row}, env);
+		const docState = env.crdt.create("remote", 1);
+		store.values.set("state:"+row.id, docState);
+		await device.dispatch({t: "yjsUpdate", id: row.id, docState}, env);
+		const install = disk.installTemp.bind(disk);
+		disk.installTemp = async () => { throw new FileMutationError("ENOSPC"); };
+		const failed = await device.dispatch(await executeNote(disk, device.snapshot().intent!), env);
+		assert.equal(failed.state.intent, undefined, "no immediate retry");
+		disk.installTemp = install;
+		if (restart) device = await NoteDevice.open(store);
+		const fresh = await device.dispatch({t: "diskObs", event: restart ? "startup" : "changed", path: restart ? undefined : "other.md",
+			listingComplete: true, files: new Map()}, env);
+		assert.equal(fresh.state.intent?.path, row.path);
+		await device.dispatch(await executeNote(disk, fresh.state.intent!), env);
+		assert.equal(disk.text(row.path), "remote");
+	}
+});

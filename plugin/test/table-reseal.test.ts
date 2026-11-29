@@ -362,3 +362,38 @@ test("a pending attachment update in this device's new config folder stays local
 	assert.deepEqual(worker.requests, []);
 	assert.equal(disk.text(path), "");
 });
+
+test("a connected device resumes a refused re-seal at the next UTC budget reset", async t => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 10, 29, 23, 59, 59, 998) });
+	const a = replica(), worker = new TableWorker();
+	t.after(() => a.sync.disconnect());
+	worker.insert(await a.sync.wireNote(note));
+	await worker.connect(a.sync); a.sync.disconnect();
+	a.keys.epoch = 1; worker.budget = false;
+	await worker.connect(a.sync);
+	assert.equal(worker.requests.filter(r => r === "reseal").length, 1);
+	worker.budget = true;
+	t.mock.timers.tick(1);
+	await a.sync.idle();
+	assert.equal(a.sync.notes.get(note.id)?.epoch, 0);
+	t.mock.timers.tick(1);
+	await a.sync.idle();
+	assert.equal(a.sync.notes.get(note.id)?.epoch, 1);
+});
+
+test("an attachment retries a failed install once per fresh drain", async () => {
+	const { FileMutationError } = await import("../src/core/table/disk");
+	const a = replica(new Memory(), new Files(), true), worker = new TableWorker();
+	const frame = await a.sync.wireRow({ ...attachment, bytes: { ...attachment.bytes, h: await a.sync.hash(new Uint8Array()) } });
+	worker.insert(frame);
+	let attempts = 0;
+	const install = a.disk.installTemp.bind(a.disk);
+	a.disk.installTemp = async () => { attempts++; throw new FileMutationError("ENOSPC"); };
+	await worker.connect(a.sync);
+	assert.equal(attempts, 1);
+	await a.sync.event({kind: "settle"}); await a.sync.idle();
+	assert.equal(attempts, 2);
+	a.disk.installTemp = install;
+	await a.sync.event({kind: "settle"}); await a.sync.idle();
+	assert.equal(a.disk.text(attachment.path), "");
+});

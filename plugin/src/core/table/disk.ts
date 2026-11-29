@@ -159,7 +159,8 @@ async function planPass(device: TableDevice, disk: DiskPort, inputs: DiskInputs,
 		const defer = bindEvent(s, view, event, inputs, waiting);
 		for (const [id, block] of s.blocked) {
 			const at = s.local.get(id)?.path;
-			if ((at && !block.endpoints.some(([p]) => p === at)) || s.latest.get(block.authority)?.seq !== block.seq
+			if ((block.retryMutation && failedDownloads && !failedDownloads.has(id)) ||
+				(block.retryMutation === undefined && event.kind === "startup") || (at && !block.endpoints.some(([p]) => p === at)) || s.latest.get(block.authority)?.seq !== block.seq
 				|| block.endpoints.some(([p, seen]) => !sameObservation(seen, view.get(p)))) s.blocked.delete(id);
 		}
 		// Ingest local changes before creating remote files. Process authoritative missing events even
@@ -230,14 +231,14 @@ export async function executeIntent(device: TableDevice, disk: DiskPort, i: Disk
 		};
 		let dest = await read(op.path);
 		const source = op.kind === "rename" ? await read(op.from) : undefined;
-		const block = () => {
+		const block = (retryMutation = false) => {
 			const endpoints: Blocked["endpoints"] = [[op.path, dest ?? null]];
 			if (op.kind === "rename") endpoints.push([op.from, source ?? null]);
 			for (const [path, seen] of endpoints) {
 				if (seen?.hash === undefined) s.observed.delete(path);
 				else s.observed.set(path, seen);
 			}
-			s.blocked.set(op.file, { seq: op.seq, authority: op.authority ?? op.file, endpoints });
+			s.blocked.set(op.file, { seq: op.seq, authority: op.authority ?? op.file, endpoints, retryMutation });
 			s.intent = undefined;
 			return false;
 		};
@@ -274,7 +275,8 @@ export async function executeIntent(device: TableDevice, disk: DiskPort, i: Disk
 			} catch (err) {
 				if (!(err instanceof FileMutationError)) throw err;
 				i.problem?.(op.path, err);
-				return block();
+				failedDownloads?.add(op.file);
+				return block(true);
 			}
 			if (!applied) {
 				if (op.kind === "rename" && !source && dest && s.local.get(op.file)?.path === op.from) {

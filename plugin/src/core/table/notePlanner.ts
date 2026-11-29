@@ -138,6 +138,7 @@ export type NoteIntent =
 	| { kind: "remove"; id: string; path: string; expectedHash: string; seq: number };
 
 export interface NoteBlocked {
+	retryMutation?: boolean;
 	authority: string;
 	seq: number;
 	endpoints: [string, { mtime: number; size: number; hash?: string } | null][];
@@ -218,6 +219,7 @@ export type NoteInput =
 		t: "intentDone";
 		intent: NoteIntent;
 		outcome: "applied" | "landed" | "preconditionFailed" | "unreadable" | "caseClash";
+		retryMutation?: true;
 		after?: DiskObsFile;
 		source?: DiskObsFile;
 	}
@@ -566,12 +568,12 @@ function clearResolvedBlockers(state: VaultNoteState): void {
 	}
 }
 
-function blockNote(state: VaultNoteState, id: string, authority: string, seq: number, paths: string[]): void {
+function blockNote(state: VaultNoteState, id: string, authority: string, seq: number, paths: string[], retryMutation = false): void {
 	const endpoints: NoteBlocked["endpoints"] = paths.map(p => {
 		const obs = state.observed.get(p);
 		return [p, obs ? { mtime: obs.stat.mtime, size: obs.stat.size, hash: obs.hash } : null];
 	});
-	state.blocked.set(id, { authority, seq, endpoints });
+	state.blocked.set(id, { authority, seq, endpoints, retryMutation });
 }
 
 /** An observed deletion already carries its snapshot. Even an earlier in-flight
@@ -717,6 +719,17 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 	s.lastOpenResult = undefined;
 	s.pendingProblems = [];
 
+	// A new external observation is a fresh drain. Internal intent completions
+	// must leave the failed file blocked so a full disk cannot spin the planner.
+	if (input.t === "row" || input.t === "yjsUpdate" || (input.t === "diskObs" && input.listingComplete)) {
+		for (const [id, block] of s.blocked) {
+			const legacyStartup = block.retryMutation === undefined && input.t === "diskObs" && input.event === "startup";
+			if (!block.retryMutation && !legacyStartup) continue;
+			s.blocked.delete(id);
+			s.touched.add(id);
+			s.diskWork.add(id);
+		}
+	}
 	switch (input.t) {
 		case "intentDeferred": {
 			const n = s.intent && s.notes.get(s.intent.id);
@@ -968,7 +981,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 					if (input.after) s.observed.set(op.path, input.after);
 					else if (input.outcome === "preconditionFailed") s.observed.delete(op.path);
 					if (input.outcome === "unreadable" || input.outcome === "caseClash" || (op.expectedHash !== null && !input.after)) {
-						blockNote(s, op.id, op.id, op.seq, [op.path]);
+						blockNote(s, op.id, op.id, op.seq, [op.path], input.retryMutation);
 						if (input.outcome === "caseClash") s.pendingProblems.push([op.path, "Another note differs only by case on this device"]);
 					}
 					setEntry(s, { ...n, intended: undefined, intendedHash: undefined });
@@ -1026,7 +1039,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 						else s.observed.delete(op.from);
 					}
 					if (input.outcome === "caseClash") s.pendingProblems.push([op.path, "Another note differs only by case on this device"]);
-					blockNote(s, op.id, op.id, op.seq, [op.from, op.path]);
+					blockNote(s, op.id, op.id, op.seq, [op.from, op.path], input.retryMutation);
 				}
 				return s;
 			}
@@ -1050,7 +1063,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 				if (input.after) s.observed.set(op.path, input.after);
 				else s.observed.delete(op.path);
 				if (input.outcome === "unreadable" || input.outcome === "caseClash") {
-					blockNote(s, op.id, op.id, op.seq, [op.path]);
+					blockNote(s, op.id, op.id, op.seq, [op.path], input.retryMutation);
 				} else {
 					s.touched.add(op.id);
 				}
