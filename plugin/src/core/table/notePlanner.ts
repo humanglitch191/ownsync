@@ -127,6 +127,7 @@ export interface NoteEntry {
 
 export interface DiskObsFile {
 	stat: DiskFile;
+	movedFrom?: string; // set by the completed disk move until its watcher event arrives
 	text?: string;
 	hash?: string;
 	unreadable?: boolean;
@@ -1023,7 +1024,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			if (op.kind === "move") {
 				if (input.outcome === "applied" || input.outcome === "landed") {
 					s.observed.delete(op.from);
-					if (input.after) s.observed.set(op.path, input.after);
+					if (input.after) s.observed.set(op.path, {...input.after, movedFrom: op.from});
 					let change = n.change;
 					let conflictOriginPath = n.conflictOriginPath;
 					if (op.park) {
@@ -1112,8 +1113,11 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 					const obsToHash = obsTo && !obsTo.unreadable && obsTo.text !== undefined
 						? (obsTo.hash ?? env.hash(obsTo.text))
 						: undefined;
-					// Ignore delayed watcher echo of our own move (from already gone, to already matches priorId's stored bytes).
+					// The move result recorded the exact bytes at the new path. They can
+					// include a pending save already preserved in a conflict copy.
+					const landed = prev.observed.get(input.to);
 					const ownMoveEcho = !id && prior && obsTo && obsToHash !== undefined && (
+						(landed?.movedFrom === input.from && landed.hash === obsToHash && landed.stat.mtime === obsTo.stat.mtime && landed.stat.size === obsTo.stat.size) ||
 						obsToHash === prior.baseStat?.hash ||
 						obsTo.text === cachedText(env.crdt, s.docs.get(priorId))
 					);

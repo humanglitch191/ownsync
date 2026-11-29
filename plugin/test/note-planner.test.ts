@@ -737,3 +737,26 @@ test("a failed note creation retries on fresh input and after restart with its p
 		assert.equal(disk.text(row.path), "remote");
 	}
 });
+
+test("the rename event after moving a pending editor save keeps the original note ID", () => {
+	const env = makeEnv();
+	const row: NoteRow = {kind: "note", id: "original", file: "file", path: "old.md", seq: 1, deleted: null};
+	let s = runStep(emptyVaultNoteState(), {t: "row", row}, env).state;
+	s = runStep(s, {t: "yjsUpdate", id: row.id, docState: env.crdt.create("agreed", 1)}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after: obsFile(row.path, "agreed")}, env).state;
+	s = runStep(s, {t: "editorOpen", id: row.id}, env).state;
+	const text = "unrecorded save";
+	s = runStep(s, {t: "diskObs", event: "changed", path: row.path, listingComplete: true,
+		files: new Map([[row.path, obsFile(row.path, text)]])}, env).state;
+	const to = "new.md", after = obsFile(to, text);
+	s = runStep(s, {t: "row", row: {...row, path: to, seq: 2}}, env).state;
+	assert.equal(s.intent?.kind, "move");
+	s = runStep(s, {t: "editorClose", id: row.id}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after}, env).state;
+	const noteCount = s.notes.size;
+	s = runStep(s, {t: "diskObs", event: "renamed", from: row.path, to, listingComplete: true,
+		files: new Map([[to, after]])}, env).state;
+	assert.equal(s.notes.get(row.id)?.missing, undefined);
+	assert.equal(s.byPath.get(to), row.id);
+	assert.equal(s.notes.size, noteCount);
+});
