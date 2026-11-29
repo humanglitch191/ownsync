@@ -10,6 +10,8 @@ const { Events, TFile, MarkdownView } = load<typeof import("./obsidian-events")>
 const { Doc } = load<typeof import("yjs")>("yjs");
 const Plugin = load<typeof import("../src/main")>("../src/main.ts").default;
 const { Engine } = load<typeof import("../src/core/engine")>("../src/core/engine.ts");
+const { IdbStore } = load<typeof import("../src/idbStore")>("../src/idbStore.ts");
+const { TableDisk } = load<typeof import("../src/tableDisk")>("../src/tableDisk.ts");
 const { VaultKeys } = load<typeof import("../src/keys")>("../src/keys.ts");
 const { Transport } = load<typeof import("../src/transport")>("../src/transport.ts");
 const { installHistory } = load<typeof import("../src/history")>("../src/history.ts");
@@ -26,7 +28,7 @@ function sessionHost(t: TestContext) {
 	const app = {vault, workspace, loadLocalStorage: () => null, secretStorage: {getSecret: () => "ring"}};
 	const plugin = new Plugin(app as never, {id:"ownsync"} as never);
 	plugin.settings.host = "https://example.com"; plugin.settings.vaultId = "vault";
-	Object.assign(plugin, {setStatus: () => {}});
+	Object.assign(plugin, {setStatus: (status: typeof plugin.status) => { plugin.status = status; }});
 	const closed: string[] = [], sockets: string[] = [];
 	Object.assign(globalThis, { window: globalThis, activeDocument: {visibilityState: "hidden"}, indexedDB: {open(name: string) {
 		const req = {result: {close: () => closed.push(name)}, onsuccess: () => {}};
@@ -91,6 +93,45 @@ test("a failed startup releases its listeners and database before the next resta
 	assert.equal(sockets.length, 1);
 	await plugin.onunload();
 	assert.equal(closed.length, 2);
+});
+
+test("a scratch cleanup failure keeps the saved cursor and pending edit offline until retry", async t => {
+	const {plugin, listeners, closed, sockets, vault} = sessionHost(t);
+	const draft = new Doc();
+	draft.getText("t").insert(0, "unsent edit");
+	const { encodeStateAsUpdate } = load<typeof import("yjs")>("yjs");
+	const pending = {doc: "draft", kind: "update", data: encodeStateAsUpdate(draft)};
+	const data = new Map<string, unknown>([["table/migrated", true], ["meta", {cursor: 123, synced: true, nextOut: 2}], ["out:1", pending]]);
+	t.mock.method(IdbStore.prototype, "get", async (key: string) => data.get(key));
+	t.mock.method(IdbStore.prototype, "list", async (prefix: string) => [...data].filter(([key]) => key.startsWith(prefix)));
+	const writes = t.mock.method(IdbStore.prototype, "commit", async () => {});
+	const failed = new Error("scratch directory is locked");
+	const cleanup = t.mock.method(TableDisk.prototype, "discardTemp", async () => { throw failed; });
+	const problems: unknown[] = [];
+	Object.assign(plugin, {problem: (_: string, err: unknown) => problems.push(err)});
+	try {
+		await plugin.restart();
+		vault.trigger("modify", new TFile("draft.md"));
+		assert.deepEqual(sockets, []);
+		assert.equal(plugin.status, "offline");
+		assert.deepEqual(problems, [failed]);
+		assert.equal(plugin.session, null);
+		assert.equal(listeners(), 0);
+		assert.equal(closed.length, 1);
+		assert.equal(writes.mock.callCount(), 0);
+		cleanup.mock.mockImplementation(async () => {});
+		await plugin.retryStartup();
+		assert.deepEqual(sockets, ["connected"]);
+		const engine = plugin.session!.engine;
+		const outgoing: unknown[] = [];
+		await engine.connected({send: message => outgoing.push(message)});
+		assert.deepEqual(outgoing, [{t: "subscribe", after: 123}]);
+		assert.equal(engine.hasPendingText, true);
+		assert.equal(data.get("out:1"), pending);
+	} finally {
+		draft.destroy();
+		await plugin.onunload();
+	}
 });
 
 function dbRequest<T>(result: T) {

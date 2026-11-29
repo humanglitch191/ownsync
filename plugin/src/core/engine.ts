@@ -127,13 +127,7 @@ export class Engine {
 
 	start(): Promise<void> {
 		return this.run("start", async () => {
-			this.table = !!await this.store.get("table/migrated");
-			if (this.table) {
-				await this.opts.tableNotes.load();
-				this.attachNoteSession();
-				this.noteAuthority = !!this.opts.tableNotes.state?.noteAuthority;
-				await this.opts.noteDisk.discardTemp();
-			}
+			const table = !!await this.store.get("table/migrated");
 			this.meta = (await this.store.get<Meta>("meta")) ?? this.meta;
 			this.committedCursor = this.meta.cursor;
 			const index = await this.store.get<Uint8Array>("index");
@@ -141,7 +135,14 @@ export class Engine {
 			this.indexDirty = false;
 			this.readLegacyAttachmentIds();
 			this.outbox = (await this.store.list<Entry>("out:")).map(([key, entry]) => ({ id: Number(key.slice(4)), entry })).sort((a, b) => a.id - b.id);
-			if (this.table) await this.noteStep({ t: "crashRestart" });
+			if (table) {
+				await this.opts.tableNotes.load();
+				await this.opts.noteDisk.discardTemp();
+				this.attachNoteSession();
+				this.noteAuthority = !!this.opts.tableNotes.state?.noteAuthority;
+				this.table = true;
+				await this.noteStep({ t: "crashRestart" });
+			}
 			// Before the first catch-up, local files can't be told apart from the vault's notes yet.
 			if (this.table && this.noteAuthority && !this.opts.tableNotes.state?.firstSync) await this.inventoryNotes(false);
 		}, true);
@@ -484,12 +485,13 @@ export class Engine {
 
 	// --- one input at a time, committed, then sent ---
 
-	private run(what: string, fn: () => Promise<void>, readLegacyAtStart = false): Promise<void> {
+	private run(what: string, fn: () => Promise<void>, startup = false): Promise<void> {
 		const next = this.queue.then(async () => {
-			if (!this.table && !readLegacyAtStart) return;
+			if (!this.table && !startup) return;
 			try {
 				await fn();
 			} catch (err) {
+				if (startup) throw err;
 				this.opts.onProblem?.(what, err);
 			}
 			if (!this.table) return;
@@ -503,8 +505,14 @@ export class Engine {
 			}
 			this.pump();
 		});
-		this.queue = next.catch((err) => this.opts.onProblem?.(`commit after ${what}`, err));
-		return this.queue;
+		this.queue = next.catch((err) => {
+			if (startup) {
+				// Ignore events already queued behind the failed start. The session will be torn down.
+				this.table = this.noteAuthority = this.scanned = false;
+				this.finishStartup(false);
+			} else this.opts.onProblem?.(`commit after ${what}`, err);
+		});
+		return startup ? next : this.queue;
 	}
 
 	private put(key: string, value: unknown): void {

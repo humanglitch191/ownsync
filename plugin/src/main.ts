@@ -72,6 +72,7 @@ export default class OwnsyncPlugin extends Plugin {
 	session: Session | null = null;
 	private transitions = Promise.resolve();
 	private lifetime = new AbortController();
+	startupFailed = false;
 	status: State = "not set up";
 	problems: string[] = []; // the most recent, newest last
 	private statusEl!: HTMLElement;
@@ -160,6 +161,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const wake = () => {
 			const transport = this.session?.transport;
 			if (activeDocument.visibilityState !== "visible" || !navigator.onLine) transport?.suspended();
+			else if (this.startupFailed) void this.retryStartup();
 			else void transport?.wake().catch(err => this.problem("reconnecting to the Worker", err));
 		};
 		this.registerDomEvent(activeDocument, "visibilitychange", wake);
@@ -335,9 +337,16 @@ export default class OwnsyncPlugin extends Plugin {
 		return this.transition(() => this.restartSession());
 	}
 
+	retryStartup(): Promise<void> {
+		return this.transition(async () => {
+			if (this.startupFailed) await this.restartSession();
+		});
+	}
+
 	private async restartSession(): Promise<void> {
 		await this.stopSession();
 		if (this.lifetime.signal.aborted) return;
+		this.startupFailed = false;
 		this.problems = [];
 		this.vaultSettings = undefined;
 		const { host, vaultId } = this.settings;
@@ -348,7 +357,11 @@ export default class OwnsyncPlugin extends Plugin {
 			if (this.lifetime.signal.aborted) await session.stop();
 			else this.setSession(session);
 		} catch (err) {
-			if (!this.lifetime.signal.aborted) this.problem("starting sync", err);
+			if (!this.lifetime.signal.aborted) {
+				this.startupFailed = true;
+				this.setStatus("offline");
+				this.problem("starting sync", err);
+			}
 		}
 	}
 
@@ -737,6 +750,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		const showStatus = () => {
 			status.setDesc(`${plugin.describe()}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
+			if (plugin.startupFailed) status.addButton((b) => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
 			if (plugin.problems.length) status.addButton((b) => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
 			if (STUCK.includes(plugin.status)) status.addButton((b) => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));
 		};
