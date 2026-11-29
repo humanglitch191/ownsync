@@ -168,7 +168,7 @@ export async function runNoteSeed(seed: number, steps: number | "held conflict" 
 		const d = p.d;
 		if (!d.alive) await boot(p);
 		await d.engine!.useTable(await p.sync.nameKey());
-		const after = await p.sync.connect(packet => worker.request(p, packet), d.engine!);
+		const after = await p.sync.connect(packet => worker.request(p, packet), true, d.engine!);
 		d.connect();
 		const head = worker.entries.length;
 		const catchRows = async () => {

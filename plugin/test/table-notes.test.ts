@@ -30,7 +30,7 @@ test("table note editors use the placed ID and the durable Yjs stream regardless
 		const disk = new Files(); disk.edit(note.path, "draft");
 		d.overrides = { tableNotes: t.notes, noteDisk: disk };
 		d.boot(); await d.idle();
-		await t.connect(async () => assert.fail("typing sent a table request"));
+		await t.connect(async () => assert.fail("typing sent a table request"), true);
 		d.connect(); await d.engine!.initializeNoteFiles(false);
 	}
 	await ta.row(await ta.wireNote(note));
@@ -60,7 +60,7 @@ test("table note editors use the placed ID and the durable Yjs stream regardless
 	const returning = table(a);
 	a.overrides.tableNotes = returning.notes;
 	a.boot(); await a.idle();
-	await returning.connect(async () => assert.fail("unexpected table request"));
+	await returning.connect(async () => assert.fail("unexpected table request"), true);
 	const reopened = await a.engine!.open(note.id);
 	assert.equal(reopened?.getText("t").toString(), "first draft last");
 	const moved = { ...note, seq: 2, path: "elsewhere.md" };
@@ -77,7 +77,7 @@ test("table note editors use the placed ID and the durable Yjs stream regardless
 
 test("a changed document ID or invalid note record cannot move the catch-up cursor", async () => {
 	const d = new Device("x", new Server(), rng(4)), t = table(d);
-	const connect = () => t.connect(async () => assert.fail());
+	const connect = () => t.connect(async () => assert.fail(), true);
 	await connect(); await t.row(await t.wireNote(note));
 	for (const row of [{ ...note, id: "ab", seq: 2 }, { ...note, file: "dd".repeat(16), seq: 2 }, { ...note, seq: 2, deleted: 1 }]) {
 		await assert.rejects(t.row(await t.wireNote(row)));
@@ -420,7 +420,7 @@ test("a lost note-create answer replays its request and preserves a later offlin
 		void active.row({ file: f.file, seq: ++seq, pathkey: f.pathkey, record: f.record, deleted: null, version: null });
 		return { t: "ok", req: f.req, seq };
 	};
-	await t.connect(ask, d.engine!); await t.ready(1); await t.notesCaughtUp();
+	await t.connect(ask, true, d.engine!); await t.ready(1); await t.notesCaughtUp();
 	disk.edit("one.md", "draft"); d.engine!.diskChanged("one.md"); await d.idle(); await t.idle();
 	assert.equal(sent.length, 0, "a file row must wait for its first stored text ack");
 	// Lose the text ack as well. After reconnect its durable outbox must replay
@@ -436,7 +436,7 @@ test("a lost note-create answer replays its request and preserves a later offlin
 	t.disconnect(); disk.files.set("two.md", disk.files.get("one.md")!); disk.files.delete("one.md");
 	d.engine!.diskRenamed("one.md", "two.md"); await d.idle();
 	d.crash(); active = await boot();
-	await active.connect(ask, d.engine!); await active.row(stored); await active.ready(seq);
+	await active.connect(ask, true, d.engine!); await active.row(stored); await active.ready(seq);
 	await active.notesCaughtUp(); await active.idle();
 	assert.equal(active.notes.at("two.md")?.id, doc);
 	assert.equal(sent.length, 3); assert.equal(sent[0], sent[1]); assert.notEqual(sent[1], sent[2]);
@@ -689,7 +689,7 @@ test("a refused note stays pending while a second note publishes, then retries o
 		void t.row(row);
 		return {t:"ok", req:f.req, seq};
 	};
-	await t.connect(ask, d.engine!); await t.ready(seq); await t.notesCaughtUp();
+	await t.connect(ask, true, d.engine!); await t.ready(seq); await t.notesCaughtUp();
 	for (const path of ["first.md", "second.md"]) {
 		disk.edit(path, path); d.engine!.diskChanged(path);
 	}
@@ -701,7 +701,7 @@ test("a refused note stays pending while a second note publishes, then retries o
 	const settled = attempts.length;
 	await t.idle(); assert.equal(attempts.length, settled);
 	refuse = false;
-	t.disconnect(); await t.connect(ask, d.engine!); await t.ready(seq);
+	t.disconnect(); await t.connect(ask, true, d.engine!); await t.ready(seq);
 	await t.notesCaughtUp(); await t.idle();
 	assert.equal(t.notes.get(pending.id)?.deleted, null);
 	assert.equal(attempts[attempts.length - 1], attempts[0], "the retained request ID was replayed");
@@ -710,7 +710,7 @@ test("a refused note stays pending while a second note publishes, then retries o
 
 test("an invalid sealed table row reports its sequence and stops the page cursor", async () => {
 	const { d, t } = await planner();
-	await t.connect(async () => assert.fail("Unexpected request"));
+	await t.connect(async () => assert.fail("Unexpected request"), true);
 	const valid = await t.wireNote({...note, seq:2});
 	valid.record[valid.record.length - 1]! ^= 1;
 	const received = t.row(valid), end = t.ready(valid.seq);
@@ -739,7 +739,7 @@ test("note work and startup do not repeat attachment vault walks when attachment
 		if (f.t === "forget") return { t: "forgotten", req: f.req };
 		assert.equal(f.t, "set");
 		return { t: "ok", req: f.req, seq: ++seq };
-	}, d.engine!);
+	}, true, d.engine!);
 	await t.ready(seq); await t.notesCaughtUp(); await t.idle();
 	assert.equal(attachmentLists, 1);
 

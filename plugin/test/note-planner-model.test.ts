@@ -1587,7 +1587,7 @@ test("rotation between accepting a rename and delivering its answer re-seals the
 		assert.equal(JSON.parse(td.decode(opened.plaintext)).path,"authored.md");
 		repaired = true;
 		return {t:"ok",req:f.req,seq:accepted+1};
-	}, engine);
+	}, true, engine);
 	await sync.row(old);
 	assert.equal(sync.notes.get(idA)?.path,"a.md");
 	await sync.ready(accepted); await sync.notesCaughtUp(); await sync.idle();

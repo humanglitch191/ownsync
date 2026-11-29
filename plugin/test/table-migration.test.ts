@@ -120,7 +120,7 @@ test("a notes-only device catches up across its excluded config path without tou
 	const table = new TableSync(store, keys, new Proxy({} as import("../src/core/table/disk").DiskPort, {
 		get() { assert.fail("notes-only device accessed disk"); }
 	}), path => !path.startsWith("my-config/"), false, 20 * 2**20, () => {});
-	await table.connect(async () => assert.fail("notes-only device requested chunks"));
+	await table.connect(async () => assert.fail("notes-only device requested chunks"), true);
 	const row = { file: "01".repeat(16), bytes: ref(1), path: "my-config/example.bin", mtime: null, seq: 1, deleted: null };
 	await table.row(await table.wireRow(row)); await table.ready(1); await table.idle();
 	assert.equal((await store.get<{ cursor: number }>("table/meta"))?.cursor, 1);
@@ -133,12 +133,15 @@ test("the attachment record authenticates live and deleted state, including gene
 	const keys = { vmk: key, epoch: 0, vaultId: key.slice(0,16), me: { id: key.slice(0,16) }, keyFor: () => key, state: {} };
 	for (const state of ["live", "deleted", "date at commit"]) {
 		const deleted = state === "live" ? null : 123;
-		const table = new TableSync(new Memory(), keys as never, new Files(), () => true, false, 0, () => {});
-		await table.connect(async () => assert.fail());
+		const store = new Memory();
+		const table = new TableSync(store, keys as never, new Files(), () => true, false, 0, () => {});
+		await table.connect(async () => assert.fail(), true);
 		const row = await table.wireRow({ file: "01".repeat(16), path: "a.bin", bytes: ref(1), mtime: null, seq: 1,
 			deleted: state === "date at commit" ? null : deleted, dateAtCommit: state === "date at commit" || undefined });
 		await table.row({ ...row, deleted });
-		await assert.rejects(table.row({ ...row, seq: 2, deleted: deleted === null ? 123 : null }), /deletion flag/);
+		await table.row({ ...row, seq: 2, deleted: deleted === null ? 123 : null });
+		assert.equal((await store.list<{deleted: number | null}>("table/latest/"))[0]?.[1].deleted, deleted);
+		assert.equal((await store.list("table/waiting/")).length, 1);
 	}
 });
 
@@ -153,7 +156,7 @@ test("the sync driver reports a repeated settlement state and retries on new inp
 	const install = disk.installTemp.bind(disk);
 	disk.installTemp = async () => false;
 	const bytes = { ...ref(1), n: 0, h: await table.hash(new Uint8Array()) };
-	await table.connect(async () => assert.fail("empty version requested chunks"));
+	await table.connect(async () => assert.fail("empty version requested chunks"), true);
 	await table.row(await table.wireRow({ file: "01".repeat(16), path: "a.bin", bytes, mtime: null, seq: 1, deleted: null }));
 	await table.ready(1); await table.idle();
 	assert.equal(problems.length, 1); assert.match(problems[0]!, /settlement repeated a state/);
@@ -339,7 +342,7 @@ test("a holder re-proposes an omitted attachment tombstone from unscoped chunks 
 			case "forget": return {t:"forgotten",req:f.req};
 			default: assert.fail("unexpected "+f.t);
 		}
-	});
+	}, true);
 	await table.ready(0); await table.idle();
 	assert.deepEqual(problems,[]);
 	assert.deepEqual(sent,["get","vput","set","forget","del","forget"]);
@@ -380,3 +383,31 @@ test("renaming across a hidden folder boundary emits only the visible endpoint",
 	assert.deepEqual(renameEvent(".git/a.md", "a.md", visiblePath), {kind:"changed",path:"a.md"});
 	assert.equal(renameEvent(".git/a", ".trash/a", visiblePath), undefined);
 });
+
+for (const path of ["Agenda.md", "photo.png", "document.pdf"]) {
+	test("an open file keeps its identity across a remote edit and rename: " + path, async () => {
+		const { TableDisk } = await import("../src/tableDisk");
+		const { attachmentFs } = await import("./table-fs");
+		const { fs, store, bytes } = attachmentFs();
+		const encode = (s: string) => new TextEncoder().encode(s);
+		const decode = (b: Uint8Array) => new TextDecoder().decode(b);
+		const disk = new TableDisk(fs, store, ".private", p => !p.startsWith("."), async b => decode(b), async () => "abcdef");
+		let open = path;
+		const creates: string[] = [], rename = fs.rename, write = fs.writeBinary;
+		fs.rename = async (from, to) => { await rename(from, to); if (open === from) open = to; };
+		fs.writeBinary = async (to, data) => {
+			if (!await fs.exists(to) && !to.startsWith(".")) creates.push(to);
+			await write(to, data);
+		};
+		await fs.writeBinary(path, encode("old").buffer);
+		await disk.writeTemp(encode("remote"));
+		assert.equal(await disk.installTemp(path, "old"), true);
+		assert.equal(open, path, "the original leaf and bookmark still refer to the visible file");
+		assert.deepEqual(creates, [path], "an edit must not trigger create");
+		assert.equal(decode(bytes(path)), "remote");
+		const newPath = "folder/" + path;
+		assert.equal(await disk.moveIf(path, newPath, "remote"), true);
+		assert.equal(open, newPath, "the same leaf follows the single visible rename");
+		assert.equal(decode(bytes(newPath)), "remote");
+	});
+}

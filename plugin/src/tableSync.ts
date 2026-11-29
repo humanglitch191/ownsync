@@ -18,7 +18,7 @@ class ExcludedRow extends Error {}
 
 type TrustedRow = Row | NoteRow;
 type Reseal = { req: string; row: TrustedRow; epoch: number };
-type WaitingRow = { seq: number; pathkey: string; deleted: number | null };
+type WaitingRow = { seq: number; pathkey: string; deleted: number | null; conflictingSeal?: true };
 function proposedNote(doc: string, p: NoteRequest, seq: number, deleted: number | null): NoteRow {
 	const deletion = p.action === "del" && p.change.t === "del" ? p.change : undefined;
 	return { kind: "note", id: doc, file: p.file, path: p.path, seq, deleted,
@@ -34,6 +34,7 @@ export class TableSync {
 	private opening?: Promise<void>;
 	private ask?: Ask;
 	private synced = false;
+	private supportsSealedRows = false;
 	private initialized = false;
 	private waiting = new Map<string, WaitingRow>();
 	private waitingKeys = new Map<string, Set<string>>();
@@ -124,7 +125,7 @@ export class TableSync {
 		return { kind, path, id, epoch: opened.epoch, ...(vector === undefined ? {} : { vector }), ...(snapshot === undefined ? {} : { snapshot }), seq: f.seq, file: hex(f.file), deleted: f.deleted };
 	}
 
-	private async openRow(f: AttachmentRow): Promise<Row | undefined> {
+	private async openRow(f: AttachmentRow): Promise<Row | "conflictingSeal" | undefined> {
 		if (f.version === null) throw new Error("Expected an attachment row");
 		const opened = await openEnvelope(f.record, this.keys.vaultId, f.file, this.keys.keyFor);
 		if (opened.kind !== KIND.attachmentRecord) throw new Error("Invalid attachment envelope kind");
@@ -137,7 +138,8 @@ export class TableSync {
 			|| (mtime !== null && !Number.isFinite(mtime)) || hex(await this.pathkey(path)) !== hex(f.pathkey)
 			|| hex(await this.version(bytes)) !== hex(f.version)) throw new Error("Invalid attachment record");
 		if (deleted === undefined && !this.keys.recovering) return;
-		if (deleted !== undefined && deleted !== (f.deleted !== null)) throw new Error("Invalid attachment deletion flag");
+		if (deleted !== undefined && typeof deleted !== "boolean") throw new Error("Invalid attachment deletion flag");
+		if (deleted !== undefined && deleted !== (f.deleted !== null)) return "conflictingSeal";
 		return { path, bytes, mtime, epoch: deleted === undefined ? undefined : opened.epoch, file: hex(f.file), seq: f.seq, deleted: f.deleted };
 	}
 	private request(f: ClientFrame, matches: (f: ServerFrame) => boolean) {
@@ -191,7 +193,9 @@ export class TableSync {
 		await this.refreshReservations();
 		this.device = device;
 	}
-	async connect(ask: Ask, engine?: Engine) {
+	async connect(ask: Ask, supportsSealedRows: boolean, engine?: Engine) {
+		this.supportsSealedRows = supportsSealedRows;
+		if (!supportsSealedRows) this.problem("file sync", new Error("Update the Worker to sync attachment changes and re-seal file records. Changes stay on this device."));
 		this.engine = engine; this.textCaughtUp = false; this.noteActive = false;
 		this.scanEpoch = undefined; this.resealPaused = false; this.notes.textDrained = undefined;
 		this.ask = ask; this.synced = false; if (!this.startup) this.attachmentsDirty = true;
@@ -255,18 +259,21 @@ export class TableSync {
 	private async readFrame(frame: AttachmentRow) {
 		const epoch = parseHeader(frame.record).epoch;
 		if (epoch > this.keys.epoch) throw new Error("Unknown file record epoch");
+		let conflictingSeal = false;
 		if (epoch === this.keys.epoch || this.keys.recovering) {
 			const row = frame.version === null ? await this.openNote(frame) : await this.openRow(frame);
-			if (row && (epoch === this.keys.epoch || this.keys.recovering)) return row;
+			if (row === "conflictingSeal") conflictingSeal = true;
+			else if (row && (epoch === this.keys.epoch || this.keys.recovering)) return row;
 		}
 		const file = hex(frame.file), prior = this.waiting.get(file);
 		const applied = this.applied(file);
-		if (applied && applied.seq >= frame.seq) {
+		if (applied && (applied.seq > frame.seq || (applied.seq === frame.seq && !conflictingSeal))) {
 			if (applied.seq === frame.seq && applied.epoch !== this.keys.epoch) this.candidates.add(file);
 			return;
 		}
-		if (!prior || prior.seq < frame.seq) {
-			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted };
+		if (!prior || prior.seq < frame.seq || (prior.seq === frame.seq && conflictingSeal && !prior.conflictingSeal)) {
+			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted, ...(conflictingSeal ? { conflictingSeal: true as const } : {}) };
+			if (conflictingSeal) this.problem("file table", new Error(`Attachment at sequence ${frame.seq} has a conflicting deletion flag. Its last trusted copy stays in place.`));
 			await this.store.commit(new Map([["table/waiting/" + file, row]]), []);
 			this.indexWaiting(file, row);
 			if (applied || this.device!.proposal(file) || this.notes.state?.filesToDocs.has(file)) this.candidates.add(file);
@@ -425,6 +432,7 @@ export class TableSync {
 	}
 	private async send(file: string) {
 		const d = this.device!;
+		if (!this.supportsSealedRows || this.waiting.get(file)?.conflictingSeal) return { gone: false, missing: true };
 		// Preserve the request ID on replay. An unsent record must use the new epoch
 		// after removal, even if this proposal was prepared while offline.
 		await d.change(async s => {
@@ -567,6 +575,7 @@ export class TableSync {
 	// index only saves rescanning the vault after each answer.
 	private source(file: string): TrustedRow | undefined {
 		const wait = this.waiting.get(file);
+		if (wait?.conflictingSeal) return;
 		const doc = this.notes.state?.filesToDocs.get(file);
 		const p = doc ? this.notes.state?.notes.get(doc)?.inFlight : undefined;
 		if (doc && p && wait && p.accepted === wait.seq)
@@ -584,7 +593,7 @@ export class TableSync {
 		if (epoch !== this.keys.epoch || wait?.seq === row.seq) return row;
 	}
 	private async resealNext() {
-		if (this.scheduled || !this.synced || !this.textCaughtUp || !this.ask || this.resealPaused || this.keys.state.pending?.tokenHash) return;
+		if (!this.supportsSealedRows || this.scheduled || !this.synced || !this.textCaughtUp || !this.ask || this.resealPaused || this.keys.state.pending?.tokenHash) return;
 		const epoch = this.keys.epoch, session = this.ask;
 		if (this.scanEpoch !== epoch) {
 			this.candidates = await this.device!.change(s => {
@@ -599,6 +608,10 @@ export class TableSync {
 			this.scanEpoch = epoch;
 		}
 		let job = await this.store.get<Reseal>("table/reseal");
+		if (job && this.waiting.get(job.row.file)?.conflictingSeal) {
+			await this.store.commit(new Map(), ["table/reseal"]);
+			job = undefined;
+		}
 		if (!job && !this.candidates.size) return;
 		while (!job) {
 			const first = this.candidates.values().next();

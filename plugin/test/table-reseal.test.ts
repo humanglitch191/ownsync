@@ -29,11 +29,11 @@ test("caught-up, behind and new replicas keep their last applied rows against re
 	];
 	for (const mode of ["caught up", "behind", "new"]) {
 		const { sync, keys, store, notices } = replica();
-		await sync.connect(noRequest);
+		await sync.connect(noRequest, true);
 		if (mode !== "new") await sync.row(old);
 		if (mode === "caught up") { await sync.row(oldNote); await sync.ready(2); }
 		sync.disconnect(); keys.epoch = 1;
-		await sync.connect(noRequest);
+		await sync.connect(noRequest, true);
 		if (mode === "caught up") await sync.ready(2);
 		for (const row of forged) await sync.row(row);
 		await sync.ready(6); await sync.idle();
@@ -52,7 +52,7 @@ test("a hidden row reserves its path across restart without uploading or first-s
 	const old = await author.wireRow(attachment), oldNote = await author.wireNote(note);
 	for (const first of [true, false]) {
 		const { sync, keys } = replica(store, disk, true);
-		keys.epoch = 1; await sync.connect(noRequest);
+		keys.epoch = 1; await sync.connect(noRequest, true);
 		if (first) { await sync.row(old); await sync.row(oldNote); }
 		await sync.ready(2); await sync.idle();
 		assert.equal((await store.list("table/local/")).length, 0);
@@ -95,7 +95,7 @@ class TableWorker {
 		return { t:"ok", req:f.req, seq };
 	};
 	async connect(sync: TableSync, log = true) {
-		const cursor = await sync.connect(this.ask);
+		const cursor = await sync.connect(this.ask, true);
 		for (const row of [...this.rows.values()].filter(r => r.seq > cursor).sort((a,b) => a.seq-b.seq)) await sync.row(row);
 		await sync.ready(this.seq);
 		if (log) await sync.notesCaughtUp();
@@ -227,7 +227,7 @@ test("an old-epoch refusal reserves the occupant without adopting it or discardi
 		assert.ok(f.t === "set");
 		sent.push(hex(f.req));
 		return {t:"refused",req:f.req,missing:false,row:occupant};
-	});
+	}, true);
 	await local.sync.ready(0); await local.sync.idle();
 	await local.sync.event({kind:"settle"}); await local.sync.idle();
 	assert.equal(sent.length,1);
@@ -268,7 +268,7 @@ test("an old note refusal leaves the pending proposal and the last trusted path 
 	await local.sync.connect(async packet => {
 		const f = decodeClient(packet); assert.ok(f.t === "set"); attempts++;
 		return {t:"refused",req:f.req,missing:false,row:occupant};
-	},engine);
+	}, true,engine);
 	await local.sync.ready(note.seq); await local.sync.notesCaughtUp(); await local.sync.idle();
 	await local.sync.event({kind:"settle"}); await local.sync.idle();
 	assert.equal(attempts,1); assert.equal(local.sync.notes.get(note.id)?.path,note.path);
@@ -282,10 +282,49 @@ test("re-sealing waits for outstanding note text writes to drain", async () => {
 	worker.insert(await a.sync.wireNote(note)); await worker.connect(a.sync); a.sync.disconnect();
 	a.keys.epoch = 1;
 	const engine = {tableNotesReady:true,hasPendingText:true,initializeNoteFiles:async () => {}};
-	await a.sync.connect(worker.ask,engine as unknown as import("../src/core/engine").Engine);
+	await a.sync.connect(worker.ask, true,engine as unknown as import("../src/core/engine").Engine);
 	await a.sync.ready(worker.seq); await a.sync.notesCaughtUp(); await a.sync.idle();
 	assert.deepEqual(worker.requests,[]);
 	engine.hasPendingText = false; a.sync.notes.textDrained!(); await a.sync.idle();
 	assert.equal(worker.seq,note.seq+1);
 	assert.equal(a.sync.notes.get(note.id)?.epoch,1);
+});
+
+test("an older Worker leaves attachment changes local and receives no re-seal request", async () => {
+	const a = replica(new Memory(), new Files(), true), worker = new TableWorker();
+	worker.insert(await a.sync.wireNote(note));
+	await worker.connect(a.sync);
+	a.sync.disconnect();
+	a.keys.epoch = 1;
+	a.disk.edit("unsent.bin", "");
+	await a.sync.connect(worker.ask, false);
+	await a.sync.ready(worker.seq); await a.sync.notesCaughtUp(); await a.sync.idle();
+	assert.deepEqual(worker.requests, []);
+	assert.equal((await a.store.list("table/pending/")).length, 1);
+	assert.equal(a.disk.text("unsent.bin"), "");
+	assert.match(a.problems.join(" "), /update.*worker/i);
+	a.sync.disconnect();
+	await worker.connect(a.sync);
+	assert.ok(worker.requests.includes("set"));
+	assert.equal(a.sync.notes.get(note.id)?.epoch, 1);
+});
+
+test("a mismatched attachment tombstone reserves its path while later rows catch up", async () => {
+	const author = replica(), a = replica(new Memory(), new Files(), true), worker = new TableWorker();
+	const live = await author.sync.wireRow(attachment);
+	worker.insert({ ...live, deleted: 123 });
+	worker.insert(await author.sync.wireNote(note));
+	a.disk.edit(attachment.path, "private bytes");
+	await worker.connect(a.sync);
+	assert.equal(a.sync.notes.at(note.path)?.seq, note.seq);
+	assert.equal(a.disk.text(attachment.path), "private bytes");
+	assert.equal((await a.store.list("table/latest/")).length, 0);
+	assert.equal((await a.store.list("table/pending/")).length, 0);
+	assert.equal((await a.store.list("table/waiting/")).length, 1);
+	assert.deepEqual(worker.requests, []);
+	a.sync.disconnect();
+	const restarted = replica(a.store, a.disk, true);
+	await worker.connect(restarted.sync);
+	assert.deepEqual(worker.requests, []);
+	assert.equal(await restarted.sync.connect(worker.ask, true), note.seq);
 });

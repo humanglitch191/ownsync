@@ -300,11 +300,12 @@ export class Transport {
 					this.switched = true; this.stopGenesis?.();
 					this.set("catching up");
 					await this.engine.useTable(await sync.nameKey());
-					const after = await sync.connect((p,match) => this.ask(ws,p,match), this.engine);
+					const after = await sync.connect((p,match) => this.ask(ws,p,match), this.multipart !== undefined, this.engine);
 					if (ws !== this.ws) return;
 					ws.send(encodeClient({t:"since",after}));
 				} else if (!f.table && this.engine.tableActive) throw new Error("Worker no longer holds the migrated attachment table");
 				if (f.table) await this.connectNotes(ws);
+				else if (this.multipart === undefined) this.opts.onProblem?.("migrating the vault", new Error("Update the Worker to migrate the file table."));
 				else this.beginGenesis(ws, sync);
 			} catch (e) { ws.close(); throw e; }
 			return;
