@@ -472,3 +472,126 @@ test("switching to reading removes live cursor and typing handlers from the reta
 		assert.equal(dispatch.mock.callCount(), 2, "remove the old binding before reusing this CodeMirror view");
 	} finally { await plugin.onunload(); note.destroy(); }
 });
+
+test("a Worker refusal on 4005 offers the plugin update and stops reconnecting", async t => {
+	const {plugin} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	await plugin.restart();
+	const {transport} = plugin.session!;
+	const buttons = new Map<string, () => void>();
+	const fragment = {
+		createDiv: () => fragment,
+		createEl: (_tag: string, {text}: {text: string}) => ({addEventListener: (_name: string, action: () => void) => buttons.set(text, action)}),
+	};
+	const opened: string[] = [];
+	for (const key of ["createFragment", "open"]) {
+		const original = Object.getOwnPropertyDescriptor(globalThis, key);
+		t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else Reflect.deleteProperty(globalThis, key); });
+	}
+	Object.assign(globalThis, {createFragment: (build: (f: typeof fragment) => void) => { build(fragment); return fragment; },
+		open: (url: string) => opened.push(url)});
+	Reflect.deleteProperty(plugin, "setStatus");
+	Object.assign(plugin, {ribbonEl: {setAttribute() {}}, statusEl: {setText() {}}});
+	try {
+		const socket = {} as WebSocket;
+		transport["ws"] = socket;
+		transport["wanted"] = true;
+		transport["closed"](socket, 4005);
+		assert.match(plugin.describe(), /Update needed/);
+		assert.equal(transport["wanted"], false);
+		assert.ok(buttons.has("Update")); buttons.get("Update")!();
+		assert.deepEqual(opened, ["obsidian://show-plugin?id=ownsync"]);
+	} finally { await plugin.onunload(); }
+});
+
+test("the status names a refused peer from the Worker and clears it when it resumes", async t => {
+	const {plugin, vault} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	Object.assign(vault, {getName: () => "Vault"});
+	const request = t.mock.method(obsidian, "requestUrl", async () => ({
+		status: 200, json: {names: {ABCD0001: "iPad"}, updateNeeded: ["ABCD0001"]},
+	}));
+	try {
+		await plugin.restart();
+		await plugin.refreshNames();
+		assert.match(plugin.describe(), /iPad has stopped syncing until it.s updated/);
+		request.mock.mockImplementation(async () => ({status: 200, json: {names: {ABCD0001:"iPad"}, updateNeeded: []}}));
+		await plugin.refreshNames();
+		assert.doesNotMatch(plugin.describe(), /stopped syncing/);
+	} finally { await plugin.onunload(); }
+});
+
+test("live device updates and recoveries supersede an older names response", async t => {
+	const {plugin, vault} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	Object.assign(vault, {getName: () => "Vault"});
+	const requested = latch(), reply = latch();
+	t.mock.method(obsidian, "requestUrl", async () => {
+		requested.release(); await reply.done;
+		return {status: 200, json: {names: {ABCD0001: "iPad", ABCD0002: "Laptop"}, updateNeeded: ["ABCD0002"]}};
+	});
+	try {
+		await plugin.restart();
+		const refresh = plugin.refreshNames();
+		await requested.done;
+		const changed = plugin.session!.transport["opts"].onDeviceUpdateNeeded!;
+		changed("ABCD0001", true);
+		changed("ABCD0002", false);
+		reply.release();
+		await refresh;
+		assert.match(plugin.describe(), /iPad has stopped syncing/);
+		assert.doesNotMatch(plugin.describe(), /Laptop has stopped syncing/);
+		changed("ABCD0001", false);
+		assert.doesNotMatch(plugin.describe(), /stopped syncing/);
+	} finally { await plugin.onunload(); }
+});
+
+test("a daily security update pause appears in status while note sync continues", async t => {
+	const {plugin} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	try {
+		await plugin.restart();
+		plugin.status = "synced";
+		const pause = plugin.session!.transport["opts"].attachments["onBudgetPause"]!;
+		pause(true);
+		assert.match(plugin.describe(), /paused until the daily limit resets/);
+		assert.equal(plugin.status, "synced");
+		pause(false);
+		assert.doesNotMatch(plugin.describe(), /daily limit/);
+	} finally { await plugin.onunload(); }
+});
+
+test("an unidentified refusal is a quiet problem dismissed per vault and Worker through restart", async t => {
+	const {plugin, vault, app} = sessionHost(t);
+	const local = new Map<string, unknown>();
+	Object.assign(app, {loadLocalStorage: (key: string) => local.get(key), saveLocalStorage: (key: string, value: unknown) => local.set(key, value)});
+	Object.assign(vault, {getName: () => "Vault"});
+	t.mock.method(Engine.prototype, "start", async () => {});
+	const at = Date.UTC(2026, 5, 20);
+	let responseAt = at;
+	t.mock.method(obsidian, "requestUrl", async () => ({status: 200, json: {unidentifiedUpdateAt: responseAt}}));
+	const message = (time: number) => `An older Ownsync device tried to connect on ${new Date(time).toLocaleDateString()} and needs updating. Update Ownsync on all your devices.`;
+	const shown = obsidian.Notice.shown.length;
+	try {
+		await plugin.restart(); await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, [message(at)]);
+		plugin.clearProblems();
+		await plugin.restart(); await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, []);
+		const otherHost = "https://other.example";
+		const {host, vaultId} = plugin.settings;
+		await plugin["saveConnection"](otherHost, vaultId); await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, [message(at)]);
+		await plugin["saveConnection"](host, "other-vault"); await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, [message(at)]);
+		await plugin["saveConnection"](host, vaultId); await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, []);
+		plugin.session!.transport["opts"].onUnidentifiedUpdate!(at + 1);
+		assert.deepEqual(plugin.problems, [message(at + 1)]);
+		plugin.clearProblems();
+		responseAt = at;
+		await plugin.refreshNames();
+		assert.deepEqual(plugin.problems, []);
+		assert.equal(obsidian.Notice.shown.length, shown);
+	} finally { await plugin.onunload(); }
+});

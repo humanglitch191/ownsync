@@ -303,8 +303,29 @@ test("the device reports an over-budget estimate and sends no staged parts or co
 	const keys = { epoch:0, vmk:key, vmks:[key], vaultId:key.slice(0,16), state:{}, token:async () => key };
 	const result = await new Promise<unknown>(resolve => importGenesis("ws://localhost",keys as never,
 		{ nameKey:async () => key } as never, (_,err) => resolve(err)));
-	assert.match(String(result),/needs 2 row writes.*remaining Free plan budget today.*waiting for migration.*paid plan has no daily row-write limit/);
+	assert.match(String(result),/paused until the daily limit resets at midnight UTC.*needs 2 writes.*paid plan has no daily write limit/);
 	assert.deepEqual(sent,["hello","table","subscribe","subscribe","migrationEstimate"]);
+
+	const {Transport} = await import("../src/transport");
+	t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.UTC(2026,10,29,23,59,59,998)});
+	const sync = {nameKey: async () => key};
+	let paused!: () => void;
+	const budgetRefused = new Promise<void>(resolve => { paused = resolve; });
+	const link = new Transport("https://worker.example", keys as never, {} as never, {
+		attachments:sync as never, onStatus:status => { if (status === "daily limit") paused(); },
+	});
+	const primary = {} as WebSocket;
+	link["ws"] = primary;
+	link["beginGenesis"](primary, sync as never);
+	await budgetRefused;
+	const attempts = sent.filter(f => f === "migrationEstimate").length;
+	t.mock.timers.tick(1);
+	assert.equal(link.status,"daily limit");
+	t.mock.timers.tick(1);
+	assert.equal(link.status,"catching up");
+	await new Promise<void>(resolve => { paused = resolve; });
+	assert.equal(sent.filter(f => f === "migrationEstimate").length, attempts + 1);
+	link["stopGenesis"]?.();
 });
 
 test("a holder re-proposes an omitted attachment tombstone from unscoped chunks without a disk file", async () => {
@@ -535,7 +556,7 @@ test("on an old Worker an empty or note-only vault migrates, but attachment iden
 		const canMigrate = scenario === "empty" || scenario === "note only";
 		assert.equal(sent.includes("genesis"), canMigrate, scenario);
 		if (!canMigrate) {
-			assert.match(String(error), /update.*worker/i);
+			assert.match(String(error), /Worker updates itself within three days/i);
 			assert.ok(!sent.includes("migrationEstimate") && !sent.includes("stagePart"));
 		} else {
 			assert.equal(error, undefined);

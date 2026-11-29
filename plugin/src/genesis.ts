@@ -5,6 +5,8 @@ import { decodeServer, encodeClient, estimateGenesis, packGenesis, type ClientFr
 import { LegacyProjection } from "./core/table/migration";
 import type { VaultKeys } from "./keys";
 import type { TableSync } from "./tableSync";
+import { MigrationDailyLimit } from "./dailyLimit";
+import { WORKER_AUTO_UPDATE } from "./noticeText";
 
 export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, finished: (stale: boolean, error?: unknown) => void, reportGap?: (message: string) => void) {
 	const endpoint = new URL(url);
@@ -57,7 +59,7 @@ export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, fin
 			if (f.t === "multipart") { supportsSealedRows = true; return; }
 			if (f.t === "migrationBudget") {
 				if (pass !== "estimate") throw new Error("Unexpected migration budget reply");
-				if (!f.allowed) throw new Error(`Migration needs ${writes.toLocaleString()} row writes. This exceeds the Worker’s remaining Free plan budget today. This device is waiting for migration. Cloudflare’s paid plan has no daily row-write limit.`);
+				if (!f.allowed) throw new MigrationDailyLimit(`Vault setup is paused until the daily limit resets at midnight UTC. It needs ${writes.toLocaleString()} writes. Cloudflare’s paid plan has no daily write limit.`);
 				pass = "stage"; parts = packGenesis(stagedRows()); return next();
 			}
 			if (f.t === "migrationFailed") throw new Error("Migration failed: " + f.reason + ". This device is waiting for migration.");
@@ -110,7 +112,7 @@ export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, fin
 				// has a complete index and every legacy identity is a note.
 				if (!supportsSealedRows && (indexUnavailable || projection.index.store.pendingStructs ||
 					projection.index.store.pendingDs || [...projection.notes.values()].some(n => !n.p.endsWith(".md"))))
-					throw new Error("Update the Worker to migrate the vault's attachments. The existing vault is preserved.");
+					throw new Error("Your attachments are waiting for a Worker update. " + WORKER_AUTO_UPDATE);
 				const gaps = projection.gaps(indexUnavailable);
 				if (gaps.length) reportGap?.("Missing legacy updates for " + gaps.join(", ") + ". Devices holding these files will propose their changes after migration.");
 				pass = "estimate"; writes = await estimateGenesis(stagedRows()); staged = 0;

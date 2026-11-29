@@ -6,6 +6,7 @@
 
 import { WORKER_AUTO_UPDATE } from "./noticeText";
 import { importGenesis } from "./genesis";
+import { atDailyReset, MigrationDailyLimit } from "./dailyLimit";
 import type { TableSync } from "./tableSync";
 import type { Engine } from "./core/engine";
 import type { ClientMsg, Entry } from "./core/ports";
@@ -13,7 +14,7 @@ import type { Stored, VaultKeys } from "./keys";
 import { ENVELOPE_OVERHEAD, KIND, PART_SIZE, concat, parsePart, splitUpdate, docTag, hex, openEnvelope, packEntry, parseHeader, sealEnvelope, unhex, unpackEntry } from "../../protocol/ownsync";
 import { CLOSE, MAX_ENVELOPE, MAX_VERSION, SHORT_ID_BYTES, type ClientFrame, type ServerFrame, decodeServer, encodeClient } from "../../server/src/wire";
 
-export type Status = "connecting" | "catching up" | "synced" | "offline" | "unauthorized" | "needs owner code" | "removed" | "frozen" | "deleted";
+export type Status = "connecting" | "catching up" | "synced" | "offline" | "unauthorized" | "needs owner code" | "removed" | "frozen" | "deleted" | "update needed" | "daily limit";
 
 const MAX_BACKOFF_MS = 30_000;
 const PRESENCE_MS = 150;
@@ -219,6 +220,10 @@ export class Transport {
 		this.waiting?.reject(new Error("Attachment connection closed")); this.waiting = undefined;
 		this.stopGenesis?.(); this.stopGenesis = undefined;
 		void this.engine.disconnected();
+		if (code === CLOSE.updateNeeded) {
+			this.wanted = false;
+			return this.set("update needed");
+		}
 		if (code === CLOSE.unauthorized || code === CLOSE.notOwner || code === CLOSE.deleted) {
 			this.wanted = false;
 			return this.set(code === CLOSE.notOwner ? "needs owner code" : code === CLOSE.deleted ? "deleted" : "unauthorized");
@@ -381,20 +386,20 @@ export class Transport {
 		// Fails if the envelope was altered, or filed under another document's tag.
 		let { kind, plaintext, deviceId } = await openEnvelope(f.envelope, this.keys.vaultId, f.doc, this.keys.keyFor);
 		if (kind === KIND.updatePart) {
-			if (f.t !== "entry") throw new Error("Unexpected live note part");
+			if (f.t !== "entry") throw new Error("The Worker sent an incomplete live note");
 			const part = parsePart(plaintext), tag = hex(f.doc) + hex(deviceId);
 			if (!part.bytes.length || part.bytes.length > PART_SIZE || (part.index + 1 < part.count && part.bytes.length !== PART_SIZE))
-				throw new Error("Invalid note part size");
+				throw new Error("Part of a large note could not be read");
 			if (!this.incoming && !part.index) this.incoming = { group: part.groupId, tag, count: part.count, last: f.seq - 1, parts: [] };
 			const group = this.incoming;
 			if (!group || group.group !== part.groupId || group.tag !== tag || group.count !== part.count ||
-				group.parts.length !== part.index || group.last + 1 !== f.seq) throw new Error("Incomplete multipart note");
+				group.parts.length !== part.index || group.last + 1 !== f.seq) throw new Error("Part of a large note is missing");
 			group.parts.push(part.bytes); group.last = f.seq;
 			if (group.parts.length < part.count) return;
 			this.incoming = undefined;
 			const whole = concat(...group.parts);
 			kind = whole[0]!; plaintext = whole.subarray(1);
-		} else if (this.incoming && f.t === "entry") throw new Error("Multipart note compacted during catch-up");
+		} else if (this.incoming && f.t === "entry") throw new Error("The large note changed while it was downloading");
 		const { docId, update } = unpackEntry(plaintext);
 		if (kind === KIND.presence && f.t === "live") return this.opts.onPresence?.(docId, update);
 		// Anything else (presence replayed as a stored entry, say) must not reach the engine as a document update.
@@ -418,7 +423,16 @@ export class Transport {
 		if (this.stopGenesis || this.switched || this.ws !== ws) return;
 		this.stopGenesis = importGenesis(vaultUrl(this.host,this.keys.vaultId),this.keys,sync,(stale,err) => {
 			this.stopGenesis = undefined;
-			if (err) this.opts.onProblem?.("migrating the vault",err);
+			if (err instanceof MigrationDailyLimit) {
+				this.set("daily limit");
+				this.opts.onNotice?.(err.message);
+				const retry = atDailyReset(() => {
+					this.stopGenesis = undefined;
+					this.set("catching up");
+					this.beginGenesis(ws, sync);
+				});
+				this.stopGenesis = () => { clearTimeout(retry); this.stopGenesis = undefined; };
+			} else if (err) this.opts.onProblem?.("migrating the vault",err);
 			if (stale) this.beginGenesis(ws, sync);
 		}, message => this.opts.onProblem?.("migration gap", new Error(message)));
 	}
@@ -471,7 +485,7 @@ export class Transport {
 			ws.send(encodeClient(this.opts.owner ? { t: "hello", token, owner: unhex(this.opts.owner) } : { t: "hello", token }));
 			this.set("catching up");
 			if (capable) { ws.send(encodeClient({t:"table"})); this.report(true); }
-			else this.opts.onProblem?.("migration",new Error("Update your Worker to start vault migration"));
+			else this.opts.onProblem?.("migration",new Error("Vault sync is waiting for a Worker update. " + WORKER_AUTO_UPDATE));
 		}
 		this.offer();
 		if (this.keys.epoch !== priorEpoch) this.opts.attachments.noteWork();

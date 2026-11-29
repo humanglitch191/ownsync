@@ -10,9 +10,9 @@ function replica(store = new Memory(), disk = new Files(), attachments = false) 
 	const ring = [0,1,2].map(n => new Uint8Array(32).fill(n));
 	const keys = { epoch: 0, get vmk() { return ring[this.epoch]!; }, keyFor: (e: number) => ring[e],
 		vaultId: ring[0]!.slice(0,16), me: { id: ring[0]!.slice(0,16) }, recovering: false, state: {} as {pending?: { tokenHash: Uint8Array }} };
-	const problems: string[] = [], notices: number[] = [];
-	const sync = new TableSync(store, keys as unknown as VaultKeys, disk, () => true, attachments, 1024, (_,e) => problems.push(String(e)), n => notices.push(n));
-	return { sync, keys, disk, store, problems, notices };
+	const problems: string[] = [], notices: number[] = [], paused: boolean[] = [];
+	const sync = new TableSync(store, keys as unknown as VaultKeys, disk, () => true, attachments, 1024, (_,e) => problems.push(String(e)), n => notices.push(n), p => paused.push(p));
+	return { sync, keys, disk, store, problems, notices, paused };
 }
 const attachment = { file: "ab".repeat(16), path: "diagram.png", seq: 1, deleted: null, mtime: null,
 	bytes: { u: "01", n: 0, h: "00".repeat(32), c: [] } };
@@ -302,7 +302,7 @@ test("an older Worker leaves attachment changes local and receives no re-seal re
 	assert.equal(worker.requests.length, 0);
 	assert.equal((await a.store.list("table/pending/")).length, 1);
 	assert.equal(a.disk.text("unsent.bin"), "");
-	assert.match(a.problems.join(" "), /update.*worker/i);
+	assert.match(a.problems.join(" "), /Worker updates itself within three days/i);
 	a.sync.disconnect();
 	await worker.connect(a.sync);
 	assert.ok(worker.requests.includes("set"));
@@ -327,7 +327,7 @@ test("a mismatched attachment tombstone reserves its path while later rows catch
 	await worker.connect(restarted.sync);
 	assert.deepEqual(worker.requests, []);
 	assert.equal(await restarted.sync.connect(worker.ask, true), note.seq);
-	assert.match(restarted.problems.join(" "), /conflicting deletion flag/);
+	assert.match(restarted.problems.join(" "), /couldn.t confirm whether an attachment was deleted/i);
 });
 
 test("a hidden rename accepted by an older Worker clears its claim without sending a visible deletion", async () => {
@@ -373,6 +373,7 @@ test("a connected device resumes a refused re-seal at the next UTC budget reset"
 	a.keys.epoch = 1; worker.budget = false;
 	await worker.connect(a.sync);
 	assert.equal(worker.requests.filter(r => r === "reseal").length, 1);
+	assert.equal(a.paused[a.paused.length - 1], true);
 	worker.budget = true;
 	t.mock.timers.tick(1);
 	await a.sync.idle();
@@ -380,6 +381,7 @@ test("a connected device resumes a refused re-seal at the next UTC budget reset"
 	t.mock.timers.tick(1);
 	await a.sync.idle();
 	assert.equal(a.sync.notes.get(note.id)?.epoch, 1);
+	assert.equal(a.paused[a.paused.length - 1], false);
 });
 
 test("an attachment retries a failed install once per fresh drain", async () => {

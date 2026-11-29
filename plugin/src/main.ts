@@ -1,4 +1,5 @@
 import { type App, type EventRef, Events, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, TFolder, debounce, apiVersion, normalizePath, requestUrl, setIcon } from "obsidian";
+import { WORKER_AUTO_UPDATE } from "./noticeText";
 import { say } from "./notice";
 import { type VaultSettings, carryOver, cleanName, deviceNames, followedSettings, vaultSettings } from "./collab";
 import { docTag, hex, leaveProof, randomBytes, sha256, unhex } from "../../protocol/ownsync";
@@ -26,6 +27,7 @@ type State = Status | "not set up" | "starting";
 type VaultTarget = { host: string; vaultId: string };
 type PendingLeave = VaultTarget & { device: string; proof: string };
 const PENDING_LEAVES = "ownsync-pending-leaves";
+const openPluginUpdate = () => window.open("obsidian://show-plugin?id=ownsync");
 const STATUS_ICON: Record<State, string> = {
 	"not set up": "circle-dashed",
 	starting: "refresh-cw",
@@ -33,6 +35,8 @@ const STATUS_ICON: Record<State, string> = {
 	"catching up": "refresh-cw",
 	synced: "circle-check",
 	offline: "cloud-off",
+	"update needed": "download",
+	"daily limit": "pause",
 	unauthorized: "circle-alert",
 	"needs owner code": "circle-alert",
 	removed: "circle-alert",
@@ -48,6 +52,8 @@ const STATUS_TEXT: Record<State, string> = {
 	"catching up": "catching up",
 	synced: "synced",
 	offline: "offline",
+	"update needed": "Update needed",
+	"daily limit": "Vault setup paused until the daily limit resets at midnight UTC",
 	unauthorized: "the Worker rejected this vault's key",
 	"needs owner code": "the Worker refused this vault's code",
 	removed: "this device was removed from the vault",
@@ -78,7 +84,25 @@ export default class OwnsyncPlugin extends Plugin {
 	private lifetime = new AbortController();
 	startupFailed = false;
 	status: State = "not set up";
-	problems: string[] = []; // the most recent, newest last
+	private recentProblems: string[] = []; // the most recent, newest last
+	private unidentifiedUpdateAt?: number;
+
+	get problems(): string[] {
+		if (this.unidentifiedUpdateAt === undefined) return this.recentProblems;
+		const date = new Date(this.unidentifiedUpdateAt).toLocaleDateString();
+		return [...this.recentProblems, `An older Ownsync device tried to connect on ${date} and needs updating. Update Ownsync on all your devices.`];
+	}
+
+	private get updateDismissalKey() {
+		return "ownsync-dismissed-device-update:" + JSON.stringify(this.vaultTarget());
+	}
+
+	private unidentifiedUpdate(at: unknown) {
+		if (typeof at !== "number" || !Number.isSafeInteger(at) || !Number.isFinite(new Date(at).getTime())) return;
+		if (at <= Number(this.app.loadLocalStorage(this.updateDismissalKey) ?? 0) || at <= (this.unidentifiedUpdateAt ?? 0)) return;
+		this.unidentifiedUpdateAt = at;
+		this.setStatus(this.status);
+	}
 	private statusEl!: HTMLElement;
 	private ribbonEl!: HTMLElement;
 	private snapshotSyncEvents = new Events();
@@ -223,6 +247,7 @@ export default class OwnsyncPlugin extends Plugin {
 
 	private sentNames = "";
 	private namesAt = 0;
+	private pendingPeerUpdates?: Map<string, boolean>;
 	readonly namesChanged = debounce(() => void this.reportNames(), 1500, true);
 
 	/** The vault's settings, from the Worker's last names reply; undefined from an older Worker (or before it answers). */
@@ -244,25 +269,53 @@ export default class OwnsyncPlugin extends Plugin {
 		if (json === this.sentNames && Date.now() - this.namesAt < 60 * 60 * 1000) return; // and hourly, for `scoped`
 		const body = new Uint8Array([...(await keys.token()), ...new TextEncoder().encode(json)]);
 		if (session !== this.session) return;
+		const receivedWhileReading = new Map<string, boolean>();
+		this.pendingPeerUpdates = receivedWhileReading;
 		const res = await requestUrl({ url: `${this.settings.host}/vault/${hex(keys.vaultId)}/names`, method: "POST", body: body.buffer, throw: false }).catch(() => null);
-		if (res?.status !== 200 || session !== this.session) return;
+		if (this.pendingPeerUpdates !== receivedWhileReading) return;
+		if (res?.status !== 200 || session !== this.session) { this.pendingPeerUpdates = undefined; return; }
 		this.sentNames = json;
 		this.namesAt = Date.now();
-		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; removedDevice?: unknown };
+		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown };
 		if (removedDevice && reply.removedDevice === removedDevice) await keys.reportedDashboardRemoval(removedDevice);
-		if (session !== this.session) return;
+		if (this.pendingPeerUpdates !== receivedWhileReading || session !== this.session) return;
+		this.pendingPeerUpdates = undefined;
 		this.vaultSettings = vaultSettings(reply.settings);
 		if (!this.historyBackupOn()) this.session?.historyBackup.discardUploads();
 		this.snapshotSyncEvents.trigger("change"); // a snapshot may be due now
 		this.deviceNames = deviceNames(reply.names);
+		this.unidentifiedUpdate(reply.unidentifiedUpdateAt);
 		this.leftDevices = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
+		if (Array.isArray(reply.updateNeeded)) {
+			const refused = new Set(reply.updateNeeded.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id) && !this.leftDevices.has(id)));
+			for (const [id, needed] of receivedWhileReading) {
+				if (needed && !this.leftDevices.has(id)) refused.add(id);
+				else refused.delete(id);
+			}
+			for (const id of this.refusedDevices) if (!refused.has(id)) this.deviceUpdateNeeded(id, false);
+			for (const id of refused) this.deviceUpdateNeeded(id, true);
+		}
 		this.offerUpdate(reply);
 	}
 
 	/** Names the devices gave themselves, by short ID, as the Worker last reported them (unverified, like "paired by"). */
 	deviceNames = new Map<string, string>();
 	leftDevices = new Set<string>();
+	private refusedDevices = new Set<string>();
+	private budgetPaused = false;
 
+	private peerWarning(id: string) {
+		return (this.deviceNames.get(id) || id) + " has stopped syncing until it’s updated.";
+	}
+
+	private deviceUpdateNeeded(id: string, needed: boolean) {
+		if (this.refusedDevices.has(id) === needed) return;
+		if (needed) {
+			this.refusedDevices.add(id);
+			say(this.peerWarning(id));
+		} else this.refusedDevices.delete(id);
+		this.onStatusChange?.();
+	}
 
 	/** Asks the Worker again, for the Devices list. True if a name or leave status changed. */
 	async refreshNames(): Promise<boolean> {
@@ -281,10 +334,10 @@ export default class OwnsyncPlugin extends Plugin {
 		const plugin = behind(this.manifest.version);
 		if ((!plugin && !behind(worker)) || latest === this.settings.skipUpdate) return;
 		const notice = new Notice(createFragment((f) => {
-			f.createDiv({ text: plugin ? `Ownsync ${latest} is out.` : `Your Worker runs Ownsync ${worker as string}; ${latest as string} is out.` });
+			f.createDiv({ text: plugin ? `Ownsync ${latest} is out.` : `Ownsync ${latest as string} is out. ${WORKER_AUTO_UPDATE}` });
 			const row = f.createDiv({ cls: "ownsync-notice-actions" });
 			row.createEl("button", { text: plugin ? "Update" : "Open dashboard", cls: "mod-cta" }).addEventListener("click", () => {
-				if (plugin) window.open("obsidian://show-plugin?id=ownsync");
+				if (plugin) openPluginUpdate();
 				else openDashboard(this);
 				notice.hide();
 			});
@@ -359,7 +412,7 @@ export default class OwnsyncPlugin extends Plugin {
 		await this.stopSession();
 		if (this.lifetime.signal.aborted) return;
 		this.startupFailed = false;
-		this.problems = [];
+		this.recentProblems = [];
 		this.vaultSettings = undefined;
 		const { host, vaultId } = this.settings;
 		if (!host || !vaultId || !this.hasKey()) return this.setStatus("not set up");
@@ -387,7 +440,7 @@ export default class OwnsyncPlugin extends Plugin {
 		};
 	}
 
-	private fileTable(store: IdbStore, vaultId: string, keys: VaultKeys, waiting?: (count: number) => void) {
+	private fileTable(store: IdbStore, vaultId: string, keys: VaultKeys, waiting?: (count: number) => void, onBudgetPause?: (paused: boolean) => void) {
 		const { vault } = this.app;
 		const problem = (what: string, err: unknown) => this.problem(what, err);
 		const visible = (p: string) => visiblePath(p) && normalizePath(p) === p && p !== vault.configDir && !p.startsWith(vault.configDir+"/");
@@ -401,7 +454,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const tableDisk: TableDisk = new TableDisk(vault.adapter, store, scratch, allowed,
 			b => table.hash(b), (h,n) => table.suffix(h,n), "table/fs", problem, rename);
 		const maxBytes = Math.min(this.settings.maxFileMB, MAX_MARK) * 2 ** 20;
-		const table: TableSync = new TableSync(store, keys, tableDisk, allowed, this.settings.attachments, maxBytes, problem, waiting);
+		const table: TableSync = new TableSync(store, keys, tableDisk, allowed, this.settings.attachments, maxBytes, problem, waiting, onBudgetPause);
 		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
 			b => sha256(b).then(hex), (h,n) => table.suffix(h,n), "table/note-fs", problem, rename);
 		return {visible, allowed, table, noteDisk, tableDisk};
@@ -435,10 +488,10 @@ export default class OwnsyncPlugin extends Plugin {
 		let waitingNotice: Notice | undefined;
 		const {visible, allowed, noteDisk, table} = this.fileTable(store, vaultId, keys, count => {
 			if (!count) { waitingNotice?.hide(); waitingNotice = undefined; return; }
-			const message = `Ownsync: ${count === 1 ? "1 file is" : count + " files are"} waiting for another device to re-seal ${count === 1 ? "its record" : "their records"}.`;
+			const message = `Ownsync: ${count === 1 ? "1 file is" : count + " files are"} waiting for another device to confirm the latest change.`;
 			if (waitingNotice) waitingNotice.setMessage(message);
 			else waitingNotice = new Notice(message, 0);
-		});
+		}, paused => { this.budgetPaused = paused; this.setStatus(this.status); });
 		const synced = (f: unknown): f is TFile => f instanceof TFile && visible(f.path);
 		const engine = new Engine(store, {
 			noteDisk,
@@ -476,6 +529,11 @@ export default class OwnsyncPlugin extends Plugin {
 		const transport = new Transport(host, keys, engine, {
 			attachments: table,
 			onNotice: message => say(message),
+			onDeviceUpdateNeeded: (id, needed) => {
+				this.pendingPeerUpdates?.set(id, needed);
+				this.deviceUpdateNeeded(id, needed);
+			},
+			onUnidentifiedUpdate: at => this.unidentifiedUpdate(at),
 			tableCapable: async () => {
 				const r = await requestUrl({url:trimHost(host)+"/vault/"+vaultId,method:"GET",throw:false});
 				return Object.entries(r.headers).some(([k,v]) => k.toLowerCase() === "x-ownsync-table" && v === "1");
@@ -485,7 +543,7 @@ export default class OwnsyncPlugin extends Plugin {
 			onStatus: (s) => {
 				// The vault now exists on the Worker: the owner code that created it isn't needed again.
 				if (s === "synced" && this.ownerCode) this.app.saveLocalStorage("ownsync-owner-code", null);
-				if (s === "synced") void this.reportNames();
+				if (s === "synced") void this.refreshNames();
 				if (s === "synced") { editors.refresh(); editors.announce(); }
 				this.setStatus(s);
 				if (s === "frozen") void chooseFork(this);
@@ -612,7 +670,8 @@ export default class OwnsyncPlugin extends Plugin {
 
 	private async saveConnection(host: string, vaultId: string): Promise<void> {
 		if (this.settings.host !== host || this.settings.vaultId !== vaultId) {
-			this.deviceNames.clear(); this.leftDevices.clear(); this.sentNames = "";
+			this.deviceNames.clear(); this.leftDevices.clear(); this.refusedDevices.clear(); this.sentNames = "";
+			this.unidentifiedUpdateAt = undefined;
 		}
 		this.settings = { ...this.settings, host, vaultId, createdHere: this.settings.createdHere === vaultId ? vaultId : "" };
 		await this.saveData(this.settings);
@@ -663,7 +722,7 @@ export default class OwnsyncPlugin extends Plugin {
 			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
 		}
 		this.app.saveLocalStorage("ownsync-owner-code", null);
-		this.problems = [];
+		this.recentProblems = [];
 		await this.saveConnection(this.settings.host, "");
 		if (report) void this.retryLeaveReports();
 	}
@@ -778,8 +837,14 @@ export default class OwnsyncPlugin extends Plugin {
 		});
 	}
 
+	private get statusText() {
+		return this.budgetPaused && this.status === "synced"
+			? "File security update paused until the daily limit resets at midnight UTC. Your edits still sync."
+			: STATUS_TEXT[this.status];
+	}
+
 	describe(): string {
-		return [`Ownsync: ${STATUS_TEXT[this.status]}`, ...this.problems.slice(-5)].join("\n");
+		return [`Ownsync: ${this.statusText}`, ...Array.from(this.refusedDevices, id => this.peerWarning(id)), ...this.problems.slice(-5)].join("\n");
 	}
 
 	/** What a bug report may carry: no vault ID, server, device IDs, keys, or note names. */
@@ -791,7 +856,7 @@ export default class OwnsyncPlugin extends Plugin {
 			`Ownsync ${this.manifest.version}`,
 			`Obsidian API ${apiVersion}`,
 			`Platform: ${Platform.isMobile ? "mobile" : "desktop"}, ${os}`,
-			`Status: ${STATUS_TEXT[this.status]}`,
+			`Status: ${this.statusText}`,
 			`Attachments: ${this.settings.attachments ? "on" : "off"}`,
 			`Notes: ${notes}, attachments: ${vault.getFiles().length - notes}${devices ? `, devices: ${devices}` : ""}`,
 			`Recent problems (details removed): ${this.problems.length ? "" : "none"}`,
@@ -819,11 +884,18 @@ export default class OwnsyncPlugin extends Plugin {
 		const changed = status !== this.status;
 		this.status = status;
 		setIcon(this.ribbonEl, STATUS_ICON[status]);
-		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${STATUS_TEXT[status]}`);
+		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${this.statusText}`);
 		this.onStatusChange?.();
-		this.statusEl.setText(`Ownsync: ${STATUS_TEXT[status]}${this.problems.length ? ` (${this.problems.length} problem${this.problems.length > 1 ? "s" : ""})` : ""}`);
+		this.statusEl.setText(`Ownsync: ${this.statusText}${this.problems.length ? ` (${this.problems.length} problem${this.problems.length > 1 ? "s" : ""})` : ""}`);
 		if (!changed) return; // problems call this again in the same state: tell once per change
 		this.snapshotSyncEvents.trigger("change");
+		if (status === "update needed") {
+			const notice = new Notice(createFragment(f => {
+				f.createDiv({text: "Update needed. Update Ownsync on this device to resume syncing."});
+				f.createDiv({cls: "ownsync-notice-actions"}).createEl("button", {text: "Update", cls: "mod-cta"})
+					.addEventListener("click", () => { openPluginUpdate(); notice.hide(); });
+			}), 0);
+		}
 		if (status === "unauthorized") say("Ownsync: the Worker rejected this vault's key. Pair this device again from one that syncs.", 15000);
 		if (status === "needs owner code") say("Ownsync: the Worker refused this vault's code: it was already used or has expired. Use Settings → Ownsync → Leave this vault, then connect again with a new code from your Worker's dashboard.", 15000);
 		if (status === "deleted") say("Ownsync: This vault was deleted from the Worker. Your notes stay on this device. Use Leave this vault, then set up again.", 15000);
@@ -834,13 +906,17 @@ export default class OwnsyncPlugin extends Plugin {
 		const line = `${what}: ${err instanceof Error ? err.message : String(err)}`;
 		console.error("[ownsync]", what, err);
 		if (!this.problems.includes(line)) say(`Ownsync: ${line}`, 10000);
-		this.problems = [...this.problems.filter((p) => p !== line), line].slice(-20);
+		this.recentProblems = [...this.recentProblems.filter((p) => p !== line), line].slice(-20);
 		this.setStatus(this.status);
 	}
 
 	clearProblems(): void {
 		if (!this.problems.length) return;
-		this.problems = [];
+		if (this.unidentifiedUpdateAt !== undefined) {
+			this.app.saveLocalStorage(this.updateDismissalKey, this.unidentifiedUpdateAt);
+			this.unidentifiedUpdateAt = undefined;
+		}
+		this.recentProblems = [];
 		this.setStatus(this.status);
 	}
 
@@ -848,7 +924,7 @@ export default class OwnsyncPlugin extends Plugin {
 	private alert(message: string): void {
 		console.warn("[ownsync]", message);
 		new Notice(`Ownsync: ${message}`, 0);
-		this.problems = [...this.problems.filter((p) => p !== message), message].slice(-20);
+		this.recentProblems = [...this.recentProblems.filter((p) => p !== message), message].slice(-20);
 		this.setStatus(this.status);
 	}
 }
@@ -887,6 +963,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		const showStatus = () => {
 			status.setDesc(`${plugin.describe()}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
+			if (plugin.status === "update needed") status.addButton(b => b.setButtonText("Update").setCta().onClick(() => { openPluginUpdate(); }));
 			if (plugin.startupFailed) status.addButton((b) => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
 			if (plugin.problems.length) status.addButton((b) => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
 			if (STUCK.includes(plugin.status)) status.addButton((b) => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));

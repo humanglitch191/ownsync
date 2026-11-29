@@ -270,6 +270,7 @@ function deviceRow(d, extra = "", vault = null) {
 	const name = h("div", { class: `name${shown ? " named" : ""}`, title: vault ? "Click to rename" : null }, shown || d.id);
 	if (vault) name.addEventListener("click", () => rename(name, d.label, d.name || d.id, `/api/vaults/${vault}/devices/${d.id}/label`));
 	const state = d.left ? h("span", { class: "state" }, "Left this vault")
+		: d.updateNeeded ? h("span", { class: "state" }, `${shown || d.id} has stopped syncing until it's updated`)
 		: d.online
 		? h("span", { class: "state ok" }, h("span", { class: "dot ok" }), "Online now")
 		: h("span", { class: "state" }, h("span", { class: "dot" }), `Last seen ${ago(d.lastOnline)}`,
@@ -367,9 +368,8 @@ const NOTICE = "ownsync-notice-0.1.1";
 function notice(dismissable = true) {
 	const flow = flowOf();
 	if (o.update) return h("div", { class: "card notice" }, h("span", { class: "label" }, "Update"),
-		h("p", {}, flow ? `Ownsync ${o.update} is out. Press Update, then Run workflow on GitHub; Cloudflare redeploys your Worker.` : `Ownsync ${o.update} is out. On GitHub, open your Ownsync repository → Actions → Update Ownsync → Run workflow. Cloudflare redeploys your Worker.`,
-			o.autoUpdate ? h("span", { class: "quiet" }, " Updates install on their own after 3 days.") : null),
-		flow ? h("a", { class: "btn primary small", href: flow }, "Update") : null,
+		h("p", {}, o.autoUpdate ? `Ownsync ${o.update} is out. Your Worker updates itself within three days. You don’t need to do anything.` : `Ownsync ${o.update} is out. Open the Update Ownsync workflow on GitHub and choose Run workflow.`),
+		flow ? h("a", { class: "btn primary small", href: flow }, o.autoUpdate ? "Update sooner" : "Update") : null,
 		h("a", { href: "https://github.com/humanglitch191/ownsync/blob/main/docs/updating.md" }, "How"));
 	if (!dismissable || localStorage.getItem(NOTICE)) return null;
 	return h("div", { class: "card notice" }, h("span", { class: "label" }, "New"),
@@ -378,9 +378,20 @@ function notice(dismissable = true) {
 }
 
 const conflicts = (v) => (v.conflicts > 0 ? h("div", { class: "devrow flag" }, h("span", { class: "ic" }, "!"), h("div", {}, h("div", {}, `${plural(v.conflicts, "note")} ${v.conflicts === 1 ? "has" : "have"} a conflict copy`), h("div", { class: "meta" }, "Search for “(conflict” in Obsidian and keep what you want")), h("span")) : null);
+function unidentifiedUpdate(v) {
+	const at = v.unidentifiedUpdateAt, key = "ownsync-dismissed-device-update:" + v.id;
+	if (!at || at <= Number(localStorage.getItem(key) || 0)) return null;
+	const row = h("div", { class: "devrow" }, h("span", { class: "ic" }, svg(INFO)),
+		h("div", {}, `An older Ownsync device tried to connect on ${new Date(at).toLocaleDateString()} and needs updating. Update Ownsync on all your devices.`),
+		h("button", { class: "btn small", onclick: () => {
+			localStorage.setItem(key, String(Math.max(at, Number(localStorage.getItem(key) || 0))));
+			row.remove();
+		} }, "Dismiss"));
+	return row;
+}
 const deviceCard = (v) => h("section", { class: "card list" },
 	v.devices.length ? v.devices.map((d) => deviceRow(d, "", v.id)) : h("div", { class: "devrow" }, h("span", { class: "ic ghost" }), h("div", { class: "meta" }, "No device has reported in yet."), h("span")),
-	conflicts(v));
+	unidentifiedUpdate(v), conflicts(v));
 
 // What the vault's storage is made of. Old attachment history: what Clean up lists (every period, the current one too).
 function sizeBar(v, buckets) {
@@ -490,7 +501,7 @@ function when(t) {
 
 function migrationCard(v) {
 	return h("section", { class: "card" }, h("h3", {}, "Vault sync migration"),
-		h("p", {}, v.migrationNeedsWrites !== undefined ? `Migration needs ${count(v.migrationNeedsWrites)} row writes. At the last check this exceeded the remaining Free plan budget. Updated devices wait for migration. Cloudflare’s paid plan has no daily row-write limit.` : v.migration === "failedToday" ? "Migration could not complete today. Updated devices wait for migration." :
+		h("p", {}, v.migrationNeedsWrites !== undefined ? `Vault setup needs ${count(v.migrationNeedsWrites)} writes. It is paused until the daily limit resets at midnight UTC.` : v.migration === "failedToday" ? "Migration could not complete today. Updated devices wait for migration." :
 			"The first updated device will migrate this vault. Older devices will need to update before syncing again."));
 }
 

@@ -14,6 +14,9 @@ import { includedNote, noteRequestBlocked, type NoteRequest } from "./core/table
 import type { GenesisRow } from "./core/table/migration";
 import { visiblePath } from "./core/table/path";
 
+import { WORKER_AUTO_UPDATE } from "./noticeText";
+import { atDailyReset } from "./dailyLimit";
+
 class ExcludedRow extends Error {}
 
 type TrustedRow = Row | NoteRow;
@@ -52,7 +55,7 @@ export class TableSync {
 	private key?: Promise<Uint8Array>;
 	constructor(private store: Store, private keys: VaultKeys, private disk: DiskPort, allowed: (p: string) => boolean,
 		attachments: boolean, maxFileSize: number, private problem: (what: string, err: unknown) => void,
-		private waitingNotice?: (count: number) => void) {
+		private waitingNotice?: (count: number) => void, private onBudgetPause?: (paused: boolean) => void) {
 		this.notes = new NoteSession(store);
 		this.notes.beforeInventory = async () => {
 			if (this.attachmentsDirty || this.notes.env.attachmentTotalLive === undefined) await this.planAttachments({kind:"settle"});
@@ -142,7 +145,7 @@ export class TableSync {
 			|| (mtime !== null && !Number.isFinite(mtime)) || hex(await this.pathkey(path)) !== hex(f.pathkey)
 			|| hex(await this.version(bytes)) !== hex(f.version)) throw new Error("Invalid attachment record");
 		if (deleted === undefined && !this.keys.recovering) return;
-		if (deleted !== undefined && typeof deleted !== "boolean") throw new Error("Invalid attachment deletion flag");
+		if (deleted !== undefined && typeof deleted !== "boolean") throw new Error("Couldn’t confirm whether an attachment was deleted.");
 		if (deleted !== undefined && deleted !== (f.deleted !== null)) return "conflictingSeal";
 		return { path, bytes, mtime, epoch: deleted === undefined ? undefined : opened.epoch, file: hex(f.file), seq: f.seq, deleted: f.deleted };
 	}
@@ -201,7 +204,7 @@ export class TableSync {
 	}
 	async connect(ask: Ask, supportsSealedRows: boolean, engine?: Engine) {
 		this.supportsSealedRows = supportsSealedRows;
-		if (!supportsSealedRows) this.problem("file sync", new Error("Update the Worker to sync attachment changes and re-seal file records. Changes stay on this device."));
+		if (!supportsSealedRows) this.problem("file sync", new Error("Attachment changes are saved on this device while they wait. " + WORKER_AUTO_UPDATE));
 		this.engine = engine; this.textCaughtUp = false; this.noteActive = false;
 		this.scanEpoch = undefined; this.cancelResealRetry(); this.notes.textDrained = undefined;
 		this.ask = ask; this.synced = false; if (!this.startup) this.attachmentsDirty = true;
@@ -210,7 +213,9 @@ export class TableSync {
 		return this.device!.change(s => s.cursor);
 	}
 	private cancelResealRetry() {
+		if (this.resealRetry === undefined) return;
 		clearTimeout(this.resealRetry);
+		this.onBudgetPause?.(false);
 		this.resealRetry = undefined;
 	}
 	disconnect() {
@@ -263,7 +268,7 @@ export class TableSync {
 		this.reportWaiting();
 	}
 	private reportConflictingSeal(seq: number) {
-		this.problem("file table", new Error(`Attachment at sequence ${seq} has a conflicting deletion flag. Its last trusted copy stays in place.`));
+		this.problem("attachment sync", new Error(`Couldn’t confirm whether an attachment was deleted (change ${seq}). Its last verified copy stays in place. Other files keep syncing.`));
 	}
 	private reportWaiting() {
 		if (!this.synced || this.reportedWaiting === this.waiting.size) return;
@@ -659,12 +664,12 @@ export class TableSync {
 			}
 			if (answer.missing) {
 				if (this.ask === session) {
-					const now = new Date(), reset = new Date(now);
-					reset.setUTCHours(24, 0, 0, 0);
-					this.resealRetry = setTimeout(() => {
+					this.onBudgetPause?.(true);
+					this.resealRetry = atDailyReset(() => {
 						this.resealRetry = undefined;
+						this.onBudgetPause?.(false);
 						if (this.ask === session) this.schedule();
-					}, reset.getTime() - now.getTime());
+					});
 				}
 				return;
 			}
@@ -674,7 +679,7 @@ export class TableSync {
 			await this.applyTrusted({ ...row, seq: answer.seq, epoch: job.epoch });
 			if (job.epoch !== this.keys.epoch) this.candidates.add(row.file);
 			await this.device!.change(s => { s.forget.set(req, true); });
-		} else throw new Error("Wrong re-seal answer");
+		} else throw new Error("The Worker could not confirm the file security update.");
 		await this.store.commit(new Map(), ["table/reseal"]);
 		await this.device!.sendForgets(p => this.forget(p));
 		this.schedule(false);
