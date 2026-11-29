@@ -305,7 +305,6 @@ export class Transport {
 					ws.send(encodeClient({t:"since",after}));
 				} else if (!f.table && this.engine.tableActive) throw new Error("Worker no longer holds the migrated attachment table");
 				if (f.table) await this.connectNotes(ws);
-				else if (this.multipart === undefined) this.opts.onProblem?.("migrating the vault", new Error("Update the Worker to migrate the file table."));
 				else this.beginGenesis(ws, sync);
 			} catch (e) { ws.close(); throw e; }
 			return;

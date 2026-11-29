@@ -7,10 +7,12 @@ import type { VaultKeys } from "./keys";
 import type { TableSync } from "./tableSync";
 
 export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, finished: (stale: boolean, error?: unknown) => void, reportGap?: (message: string) => void) {
-	const ws = new WebSocket(url), projection = new LegacyProjection(), epoch = keys.epoch, vmk = keys.vmk;
+	const endpoint = new URL(url);
+	endpoint.searchParams.set("multipart", "");
+	const ws = new WebSocket(endpoint), projection = new LegacyProjection(), epoch = keys.epoch, vmk = keys.vmk;
 	ws.binaryType = "arraybuffer";
 	let pass: "format" | "index" | "docs" | "estimate" | "stage" | "compare" = "format", base = 0, staged = 0, part = 0, ended = false;
-	let indexUnavailable = false;
+	let indexUnavailable = false, supportsSealedRows = false;
 	let parts: AsyncGenerator<Uint8Array>, writes: number;
 	const tags = new Map<string, string>(), older = new Map<string, string>();
 	const seen = new Set<string>(), oldOnly = new Set<string>();
@@ -52,6 +54,7 @@ export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, fin
 		queue = queue.then(async () => {
 			if (ended) return;
 			const f = decodeServer(new Uint8Array(e.data as ArrayBuffer));
+			if (f.t === "multipart") { supportsSealedRows = true; return; }
 			if (f.t === "migrationBudget") {
 				if (pass !== "estimate") throw new Error("Unexpected migration budget reply");
 				if (!f.allowed) throw new Error(`Migration needs ${writes.toLocaleString()} row writes. This exceeds the Worker’s remaining Free plan budget today. This device is waiting for migration. Cloudflare’s paid plan has no daily row-write limit.`);
@@ -102,6 +105,12 @@ export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, fin
 				pass = "docs"; send({ t: "subscribe", after: 0 });
 			} else if (pass === "docs") {
 				if (base !== f.seq) return finish(true);
+				// Before 0.2.7, an attachment delete could leave a live seal in a
+				// tombstone. Commit on an older Worker only if this signed-in device
+				// has a complete index and every legacy identity is a note.
+				if (!supportsSealedRows && (indexUnavailable || projection.index.store.pendingStructs ||
+					projection.index.store.pendingDs || [...projection.notes.values()].some(n => !n.p.endsWith(".md"))))
+					throw new Error("Update the Worker to migrate the vault's attachments. The existing vault is preserved.");
 				const gaps = projection.gaps(indexUnavailable);
 				if (gaps.length) reportGap?.("Missing legacy updates for " + gaps.join(", ") + ". Devices holding these files will propose their changes after migration.");
 				pass = "estimate"; writes = await estimateGenesis(stagedRows()); staged = 0;
