@@ -14,7 +14,8 @@ const REMOTE = "ownsync-remote"; // transaction origin for changes that didn't s
 const SNAPSHOT_ID = /^[0-9a-f]{32}$/;
 const PART_HASH = /^[0-9a-f]{64}$/i;
 // Recently deleted lists at most this many notes, from at most this many days back (as local history keeps them).
-const MAX_DELETED = 200, DELETED_DAYS = 30, DAY_MS = 24 * 60 * 60 * 1000;
+export const MAX_DELETED = 200;
+const DELETED_DAYS = 30, DAY_MS = 24 * 60 * 60 * 1000;
 export interface EngineOptions {
 	tableNotes: NoteSession;
 	onBrake?(count: number, decide: (approved: boolean) => void, items?: { path: string; incoming: boolean }[]): void;
@@ -280,7 +281,7 @@ export class Engine {
 		});
 	}
 
-	async deletedNotes(): Promise<DeletedNote[]> {
+	async deletedNotes(options?: {all: boolean}): Promise<DeletedNote[]> {
 		const deleted: DeletedNote[] = [];
 		await this.run("list deleted notes", async () => {
 			const since = (this.opts.now?.() ?? Date.now()) - DELETED_DAYS * DAY_MS;
@@ -294,7 +295,7 @@ export class Engine {
 			if (this.opts.attachments !== false && this.opts.tableHistory) deleted.push(...await this.opts.tableHistory.deleted());
 			deleted.sort((a,b) => (b.deletedAt ?? -Infinity) - (a.deletedAt ?? -Infinity));
 		}
-		return deleted.slice(0,MAX_DELETED);
+		return options?.all ? deleted : deleted.slice(0,MAX_DELETED);
 	}
 
 	/** The text of a deleted note, if this device holds it. */

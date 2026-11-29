@@ -769,3 +769,14 @@ test("note work and startup do not repeat attachment vault walks when attachment
 	assert.equal(walks, 0, "draining uses the pending-note index");
 	d.crash();
 });
+
+test("folder restore can include deleted files beyond the Recently deleted preview limit", async () => {
+	const { d, t } = await planner();
+	const count = 201; // One more than the existing 200-row preview.
+	for (let n = 0; n < count; n++) {
+		const id = n.toString(16).padStart(32, "0");
+		await t.notes.receive({...note, id, file:id, path:`Project/${n}.md`, seq: n + 2, deleted: Date.now()});
+	}
+	assert.equal((await d.engine!.deletedNotes()).length, count - 1);
+	assert.equal((await d.engine!.deletedNotes({all: true})).length, count);
+});

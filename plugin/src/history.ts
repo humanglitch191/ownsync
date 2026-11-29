@@ -7,11 +7,12 @@ import { type EditorView, ViewPlugin } from "@codemirror/view";
 import { ySyncAnnotation, ySyncFacet } from "y-codemirror.next";
 import { type Doc, type Transaction as YTransaction, UndoManager } from "yjs";
 import type { createHistoryBackup } from "./historyBackup";
+import { MAX_DELETED } from "./core/engine";
 import { HistoryDb, type Entry, type Sample } from "./historyDb";
 import { MAX_BYTES, belongsToNote, deletedFolders, deletedWhenLabel, diffLines, keepCopies, mergeCopies, restoreDeletedPrompt, restoreFolder, restorePath, whenLabels } from "./historyRules";
 
 interface DeletedNotesEngine {
-	deletedNotes(): Promise<{ id: string; path: string; deletedAt?: number; deletionSeq?: number }[]>;
+	deletedNotes(options?: {all: boolean}): Promise<{ id: string; path: string; deletedAt?: number; deletionSeq?: number }[]>;
 	deletedText(id: string): Promise<string | undefined>;
 	restoreDeleted(id: string, path?: string, deletionSeq?: number): Promise<string | undefined>;
 	restoreAttachment(id: string): Promise<string | "gone" | "offline" | undefined>;
@@ -452,7 +453,7 @@ class HistoryModal extends Modal {
 		let rows: DeletedRow[] = [];
 		try {
 			if (engine) {
-				const entries = await engine.deletedNotes();
+				const entries = await engine.deletedNotes({all: true});
 				const now = Date.now();
 				rows = [...entries].sort((a, b) => (b.deletedAt ?? -Infinity) - (a.deletedAt ?? -Infinity)).map((entry): DeletedRow => entry.path.endsWith(".md") ? {
 					path: entry.path,
@@ -495,7 +496,7 @@ class HistoryModal extends Modal {
 		}
 		if (rows.length) {
 			this.folderActions(rows);
-			this.showEntries()(rows);
+			this.showEntries()(engine ? rows.slice(0, MAX_DELETED) : rows);
 		}
 	}
 
