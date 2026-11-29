@@ -1,3 +1,5 @@
+import { IDBFactory } from "fake-indexeddb";
+import { HistoryDb } from "../src/historyDb";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -206,12 +208,6 @@ for (const action of ["leave", "deleteFromServer"] as const) {
 	}
 }
 
-function dbRequest<T>(result: T) {
-	const request = { result, onsuccess() {} };
-	queueMicrotask(() => request.onsuccess());
-	return request;
-}
-
 for (const last of ["disk reconciliation", "editor reload"]) {
 	test("a visible editor binds after " + last + " resolves a save mismatch", async t => {
 		const {plugin, vault, workspace} = sessionHost(t);
@@ -266,19 +262,7 @@ for (const last of ["disk reconciliation", "editor reload"]) {
 // The save goes through the real history transaction and registered editor and vault listeners.
 for (const outcome of ["placed", "file replaced", "session replaced"] as const) {
 	test("first edited history copy while placement is pending: " + outcome, async () => {
-		const entries = new Map<string, { id: string; noteId?: string }>();
-		const texts = new Map<string, string>();
-		const db = { transaction() {
-			const tx = { oncomplete() {}, objectStore(name: string) {
-				return name === "meta" ? {
-					getAll: () => dbRequest([...entries.values()]),
-					put: (entry: {id: string}) => entries.set(entry.id, entry),
-				} : { put: (text: string, id: string) => texts.set(id, text) };
-			} };
-			setImmediate(() => tx.oncomplete());
-			return tx;
-		} };
-		Object.assign(globalThis, {indexedDB: {open: () => dbRequest(db)}});
+		Object.assign(globalThis, {indexedDB: new IDBFactory()});
 		const file = new TFile("new.md"), text = "first edit";
 		let current = file, id: string | undefined;
 		const vault = Object.assign(new Events(), {cachedRead: async () => text, getFileByPath: () => current});
@@ -302,8 +286,11 @@ for (const outcome of ["placed", "file replaced", "session replaced"] as const) 
 		if (outcome === "session replaced") client = {...client};
 		placed.release();
 		await bind(new Map());
-		assert.deepEqual([...texts.values()], [text]);
-		assert.deepEqual([...entries.values()].map(entry => entry.noteId), [outcome === "placed" ? id : undefined]);
+		const db = new HistoryDb("ownsync-history-history", err => { throw err; });
+		const entries = await db.entries();
+		assert.deepEqual(await Promise.all(entries.map(entry => db.text(entry.id))), [text]);
+		assert.deepEqual(entries.map(entry => entry.noteId), [outcome === "placed" ? id : undefined]);
+		await db.close();
 		assert.deepEqual(uploads, outcome === "placed" ? [[id, text]] : []);
 	});
 }
