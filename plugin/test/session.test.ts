@@ -333,6 +333,59 @@ for (const signal of ["caught up", "foreground"]) {
 	});
 }
 
+for (const transition of ["leave", "re-pair"]) for (const locked of [true, false]) {
+	test(transition + " preserves displaced drafts and parked attachments, locked=" + locked, async t => {
+		const {plugin, vault} = sessionHost(t);
+		const {fs, store, bytes, files} = await import("./table-fs").then(m => m.attachmentFs());
+		const {IdbStore} = load<typeof import("../src/idbStore")>("../src/idbStore.ts");
+		const {hex, chunkName} = load<typeof import("../../protocol/ownsync")>("../../protocol/ownsync.ts");
+		const key = new Uint8Array(32), vid = new Uint8Array(16);
+		t.mock.method(VaultKeys, "open", async () => ({vaultId: vid, keyFor: () => key}));
+		t.mock.method(VaultKeys, "prepare", async () => ({state: {}, ring: "replacement"}));
+		Object.assign(plugin, {restartSession: async () => {}, saveConnection: async () => {}});
+		Object.assign(plugin.app, {saveLocalStorage() {}});
+		const setSecret = t.mock.fn();
+		Object.assign(plugin.app.secretStorage, {setSecret});
+		Object.assign(vault, {adapter: fs});
+		t.mock.method(IdbStore.prototype, "get", store.get);
+		t.mock.method(IdbStore.prototype, "list", store.list);
+		t.mock.method(IdbStore.prototype, "commit", store.commit);
+		const erase = t.mock.method(IdbStore, "erase", async () => {});
+		const replace = t.mock.method(IdbStore.prototype, "replaceReplica", async () => {});
+		const scratch = ".settings/plugins/ownsync/attachments/vault/notes";
+		const saved = new TextEncoder().encode("parked bytes");
+		const h = hex(await chunkName(key, vid, saved));
+		const op = {kind: "install", from: "draft.md", expected: "earlier hash"};
+		await store.commit(new Map<string, unknown>([
+			["table/note-fs-stranded", op],
+			["table/parked/file", {h, n: saved.length, u: "version", c: []}],
+			["table/latest/file", {path: "photo.png"}],
+			["table/blob/version", saved],
+		]), []);
+		await fs.writeBinary(scratch + "/displaced-stranded", new TextEncoder().encode("my draft").buffer);
+		await fs.writeBinary("draft.md", new TextEncoder().encode("occupied").buffer);
+		const copy = fs.copy;
+		fs.copy = async (from, to) => {
+			if (locked && !to.startsWith(".")) throw new Error("locked destination");
+			await copy(from, to);
+		};
+		const reset = () => transition === "leave" ? plugin.leave() : plugin.setUp("https://example.com", "vault", new Map());
+		if (locked) {
+			await assert.rejects(reset, /locked/);
+			assert.equal(erase.mock.callCount() + replace.mock.callCount(), 0);
+			assert.equal(setSecret.mock.calls.some(c => c.arguments.includes("replacement") || c.arguments.includes("")), false);
+			assert.deepEqual(await store.get("table/note-fs-stranded"), op);
+		} else {
+			await reset();
+			assert.equal(erase.mock.callCount() + replace.mock.callCount(), 1);
+			const visible = [...files.keys()].filter(p => !p.startsWith("."));
+			assert.ok(visible.some(p => p.startsWith("draft (conflict ") && new TextDecoder().decode(bytes(p)) === "my draft"));
+			assert.equal(new TextDecoder().decode(bytes("draft.md")), "occupied");
+			assert.deepEqual(bytes("photo.png"), saved);
+		}
+	});
+}
+
 test("switching to reading removes live cursor and typing handlers from the retained editor", async t => {
 	const {plugin, workspace} = sessionHost(t);
 	t.mock.method(Engine.prototype, "start", async () => {});

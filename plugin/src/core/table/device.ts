@@ -56,7 +56,7 @@ export interface State {
 	local: Map<string, Local>;
 	pending: Map<string, Pending>;
 	forget: Map<string, true>;
-	parked: Map<string, Ref>;
+	parked: Map<string, Ref & {path?: string}>;
 	cursor: number;
 	intent?: Intent;
 }

@@ -396,6 +396,18 @@ export default class OwnsyncPlugin extends Plugin {
 		return {visible, allowed, table, noteDisk, tableDisk};
 	}
 
+	private async restoreBeforeReset(store: IdbStore, vaultId: string) {
+		// A new pairing has neither a replica nor a stored key yet.
+		const parked = await store.list("table/parked/");
+		const intent = (await store.get<{intent?: {kind: string}}>("table/meta"))?.intent;
+		if (!parked.length && intent?.kind !== "park" && !(await store.list("table/fs")).length && !(await store.list("table/note-fs")).length) return;
+		const keys = await VaultKeys.open(vaultId, this.ports(store, vaultId));
+		const {noteDisk, tableDisk} = this.fileTable(store, vaultId, keys);
+		await noteDisk.restoreDisplaced();
+		await tableDisk.restoreDisplaced();
+		await tableDisk.restoreParked();
+	}
+
 	private async start(host: string, vaultId: string): Promise<Session> {
 		const { vault, workspace } = this.app;
 		const store = new IdbStore(`ownsync:${vaultId}`);
@@ -619,6 +631,8 @@ export default class OwnsyncPlugin extends Plugin {
 		const { vaultId } = this.settings;
 		await this.stopSession();
 		if (vaultId) {
+			const store = new IdbStore("ownsync:" + vaultId);
+			try { await this.restoreBeforeReset(store, vaultId); } finally { await store.close(); }
 			await IdbStore.erase("ownsync:" + vaultId);
 			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
 		}
@@ -663,6 +677,7 @@ export default class OwnsyncPlugin extends Plugin {
 			if (this.lifetime.signal.aborted) return;
 			const store = new IdbStore("ownsync:" + vaultId), ports = this.ports(store, vaultId);
 			const prior = ports.loadRing();
+			try { await this.restoreBeforeReset(store, vaultId); } catch (err) { await store.close(); throw err; }
 			try {
 				ports.saveRing(prepared.ring);
 				await store.replaceReplica(prepared.state);

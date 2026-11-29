@@ -306,7 +306,7 @@ export async function executeIntent(device: TableDevice, disk: DiskPort, i: Disk
 		if (removal) {
 			s.observed.delete(op.path);
 			s.local.delete(op.file);
-			if (op.kind === "park") s.parked.set(op.file, op.saved);
+			if (op.kind === "park") s.parked.set(op.file, { ...op.saved, path: op.path });
 		} else {
 			s.parked.delete(op.file);
 			const prior = s.local.get(op.file);

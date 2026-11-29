@@ -1,8 +1,10 @@
 // Only this adapter moves bytes into the plugin folder. Its journal outlives the planner's
 // intent so a restart can distinguish an absent file from a destination we displaced.
 import type { DataAdapter } from "obsidian";
-import type { Store } from "./core/ports";
+import type { Ref, Store } from "./core/ports";
 import { FileMutationError, type DiskPort } from "./core/table/disk";
+
+import type { Intent, Row } from "./core/table/device";
 
 type AttachmentFs = Pick<DataAdapter, "stat" | "list" | "readBinary" | "process" | "writeBinary" | "exists" | "mkdir" | "remove" | "copy" | "rename">;
 type Mutation = { from: string; to?: string; expected: string | null; copied?: true; kind: "remove" | "install" | "move" };
@@ -164,6 +166,40 @@ export class TableDisk implements DiskPort {
 		this.held.set(slot, op);
 		if (slot === this.slot) this.slot = "-" + crypto.randomUUID();
 		this.problem?.(op.from, error);
+	}
+	// Leave and setup must make each private draft visible before forgetting the replica.
+	// Keep the source and journal through export so a locked destination can be retried.
+	async restoreDisplaced() {
+		for (const [key, op] of await this.store.list<Mutation>(this.journal)) {
+			this.check(op.from);
+			const slot = key.slice(this.journal.length);
+			const source = this.privateFile("displaced", slot);
+			if (await this.fs.exists(source)) await this.putBack(source, op.from, await this.digest(source));
+			await this.store.commit(new Map(), [key]);
+			await this.remove(source);
+			await this.remove(this.privateFile("incoming", slot));
+		}
+	}
+	async restoreParked() {
+		const restore = async (path: string | undefined, ref: Ref) => {
+			if (!path) throw new Error("Missing path for a parked attachment");
+			this.check(path);
+			const bytes = await this.store.get<Uint8Array>("table/blob/" + ref.u);
+			if (!bytes || bytes.length !== ref.n || await this.hash(bytes) !== ref.h)
+				throw new Error("Cannot recover the parked bytes for " + path);
+			const temp = this.privateFile("restore");
+			await this.folder(temp);
+			await this.fs.writeBinary(temp, bytes.slice().buffer);
+			await this.putBack(temp, path, ref.h);
+			await this.remove(temp);
+		};
+		const prefix = "table/parked/";
+		for (const [key, ref] of await this.store.list<Ref & {path?: string}>(prefix)) {
+			const path = ref.path ?? (await this.store.get<Row>("table/latest/" + key.slice(prefix.length)))?.path;
+			await restore(path, ref);
+		}
+		const intent = (await this.store.get<{intent?: Intent}>("table/meta"))?.intent;
+		if (intent?.kind === "park") await restore(intent.path, intent.saved);
 	}
 	async discardTemp() {
 		for (const [key, op] of await this.store.list<Mutation>(this.journal)) {
