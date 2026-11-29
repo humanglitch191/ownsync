@@ -503,16 +503,16 @@ class HistoryModal extends Modal {
 		const groups = deletedFolders(rows);
 		const controls = this.contentEl.createDiv({ cls: "ownsync-history-actions" });
 		const folder = controls.createEl("select", { attr: { "aria-label": "Folder to restore" } });
-		for (const path of [...groups.keys()].sort()) folder.createEl("option", { value: path, text: path || "Whole vault" });
+		for (const path of [...groups.keys()].sort()) folder.createEl("option", { value: path, text: path || "Vault root" });
 		const button = controls.createEl("button");
 		const label = () => { button.setText(`Restore all ${groups.get(folder.value)!.length}`); };
 		folder.onchange = label;
 		label();
 		button.onclick = () => {
 			const entries = groups.get(folder.value)!;
-			const name = folder.value || "the whole vault";
+			const name = folder.value || "the vault root";
 			this.confirm(button, `Restore files from ${name}?`, `Restore all ${entries.length}`,
-				"Files in subfolders are included. Existing files keep their names and contents.", async () => {
+				(folder.value ? "Files in subfolders are included. " : "") + "Existing files keep their names and contents.", async () => {
 					const result = await restoreFolder(entries, async row => {
 						const text = await row.read();
 						if (text === undefined) throw new Error("This copy is no longer available.");

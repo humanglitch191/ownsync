@@ -155,13 +155,15 @@ export function deletedWhenLabel(time: number | undefined, now: number): string 
 export function deletedFolders<T extends {path: string}>(entries: T[]): Map<string, T[]> {
 	const folders = new Map<string, T[]>();
 	for (const entry of entries) {
-		let folder = entry.path;
-		do {
-			folder = folder.slice(0, Math.max(0, folder.lastIndexOf("/")));
+		let folder = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/")));
+		for (;;) {
 			const group = folders.get(folder);
 			if (group) group.push(entry);
 			else folders.set(folder, [entry]);
-		} while (folder);
+			const parent = folder.lastIndexOf("/");
+			if (parent < 0) break;
+			folder = folder.slice(0, parent);
+		}
 	}
 	return folders;
 }
