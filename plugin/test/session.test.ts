@@ -453,8 +453,8 @@ test("sync renames keep the observed file without rewriting links or opening a l
 	const key = new Uint8Array(32), vaultId = new Uint8Array(16);
 	const keys = {keyFor: () => key, vaultId} as never;
 	const text = new TextEncoder().encode("contents");
-	for (const [from, to] of [["note.md", "folder/note.md"], ["image.png", "image (conflict abcdef).png"]]) {
-		const file = new TFile(from), leaf = {file}, bookmark = {path: from};
+	for (const [from, to] of [["note.md", "folder/note.md"], ["image.png", "image (conflict abcdef).png"]] as const) {
+		const file = new TFile(from), leaf = {file}, bookmark: {path: string} = {path: from};
 		await fs.writeBinary(from, text.buffer);
 		const link = `[[${from}]]`;
 		await fs.writeBinary("index.md", new TextEncoder().encode(link).buffer);
