@@ -78,5 +78,5 @@ Settings → Ownsync lists your vault's devices by their short ID.
 - If Obsidian closes before its last save can be matched, that save is kept as `Note (recovered …).md`.
 - Without a recovery kit, losing every device loses the vault: nothing on your Worker can be opened.
 - Obsidian's settings folder doesn't sync.
-- To stop syncing a device: Settings → Ownsync → **Leave this vault**. Your notes stay as ordinary files.
+- To stop syncing a device: Settings → Ownsync → **Leave this vault**. Your notes stay as ordinary files. Leave removes this installation from the active count once its report reaches your Worker. If you leave offline, Ownsync sends that report when you next open Obsidian online or regain a connection. Giving this device away? Remove it from another device instead.
 - **Linux: "Encryption not available"?** That's Obsidian saying it can't find your system keyring, so it keeps secrets (like Ownsync's vault key) unencrypted in its settings folder. Your notes sit unencrypted in the vault folder anyway, so it changes little. On desktops Obsidian doesn't recognise (Hyprland, Sway and others), add the line `--password-store=gnome-libsecret` to `~/.config/obsidian/user-flags.conf` and restart Obsidian. Best done before connecting a vault: after the switch, Obsidian can't read what it saved before, so a vault connected earlier would need adding again.
