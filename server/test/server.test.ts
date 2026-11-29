@@ -1546,8 +1546,10 @@ test("a device that disconnects or leaves releases the waiting upload without an
 	}
 });
 
-test("an unidentified 4005 records and announces only the latest authenticated refusal", async () => {
-	const v = vault(), tok = token(), home = "http://localhost:"+PORT;
+test("an unidentified 4005 records and announces the first authenticated refusal of each UTC day", async () => {
+	const {v, tok, a, db} = await snapshotVaultWithDb();
+	a.ws.close(); await a.closed;
+	const home = "http://localhost:"+PORT;
 	const monitor = await connect(v+"?multipart&deviceUpdates", tok);
 	try {
 		monitor.send({t:"table"});
@@ -1577,10 +1579,20 @@ test("an unidentified 4005 records and announces only the latest authenticated r
 			assert.equal(dashboard?.unidentifiedUpdateAt, at);
 			assert.deepEqual(overview.devices, []);
 			previous = at;
+			assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+			assert.equal((await names()).unidentifiedUpdateAt, at, "dismissal survives repeated refusals on the same UTC day");
+			monitor.send({t:"table"});
+			assert.deepEqual(await monitor.next(), {t:"multipart", enabled:true});
+			assert.deepEqual(await monitor.next(), {t:"format", table:true});
+			if (!i) {
+				const yesterday = new Date(at);
+				yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+				db.prepare("UPDATE settings SET value=? WHERE key='unidentifiedUpdateAt'").run(yesterday.getTime());
+			}
 		}
 		assert.equal(await (await connect(v, token())).closed, CLOSE.unauthorized);
 		assert.equal((await names()).unidentifiedUpdateAt, previous);
 		assert.equal((await fetch(home + "/vault/" + v + "/delete", { method: "POST", body: tok })).status, 200);
 		assert.equal((await stats(home, v)).unidentifiedUpdateAt, null);
-	} finally { monitor.ws.close(); }
+	} finally { monitor.ws.close(); db.close(); }
 });

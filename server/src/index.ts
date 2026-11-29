@@ -942,7 +942,8 @@ export class Vault extends DurableObject<Env> {
 		const s = ws.deserializeAttachment() as Session;
 		if (!s.device && s.token !== null && s.token === this.token) {
 			const at = Date.now();
-			if (at > (this.unidentifiedUpdateAt() ?? 0)) {
+			const previous = this.unidentifiedUpdateAt();
+			if (previous === null || Math.floor(at / DAY_MS) > Math.floor(previous / DAY_MS)) {
 				this.write("INSERT OR REPLACE INTO settings(key,value) VALUES('unidentifiedUpdateAt',?)", at);
 				this.announceDeviceStatus({ t: "unidentifiedUpdate", at });
 			}

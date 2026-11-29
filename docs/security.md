@@ -13,7 +13,7 @@ Note text, attachment content, file names, folders, or the vault key. Your vault
 - Encrypted copies from your note history, grouped by opaque note tags. Your Worker can see when each copy arrives and its padded size.
 - If you turn on vault snapshots, your Worker stores them as encrypted parts. It can see when you upload them, how many parts there are, and their padded sizes.
 - When a note is open in an editor and its cursor moves (not where, and not your device's name).
-- Whether an identified device was refused because its plugin needs an update. If the connection is refused before it identifies itself, the Worker stores only the time of the latest such refusal.
+- Whether an identified device was refused because its plugin needs an update. If the connection is refused before it identifies itself, the Worker stores only the time of the first such refusal on the latest UTC date.
 - When each device is online, its IP address, its random device ID, its Ownsync version, whether it's a phone or a computer, whether it syncs notes only, and how many conflict copies a vault has.
 
 Names are stored on your Worker as they are: the vault's name and your device names as Obsidian has them (so the dashboard can show them), and any names you type on the dashboard. The dashboard has no key to encrypt them with. Everything else about your notes stays encrypted.
