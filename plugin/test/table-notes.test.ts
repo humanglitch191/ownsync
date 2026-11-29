@@ -103,7 +103,7 @@ async function planner(defer = (f: () => void) => f()) {
 	const boot = async () => {
 		const t = table(d);
 		d.overrides = { tableNotes: t.notes, noteDisk: disk, defer, onNoteWork: () => t.noteWork() };
-		d.boot(); await d.idle();
+		await d.boot(); await d.idle();
 		return t;
 	};
 	const t = await boot();
@@ -339,8 +339,15 @@ test("two interrupted writes keep the Yjs agreement of the first write that reac
 	assert.equal(disk.text(note.path), "second");
 	disk.crash = "temp";
 	await d.engine!.receive({ t: "live", entry: { doc: note.id, kind: "update", data: replace("third") } });
+	assert.equal(d.storedText(note.id), "third", "remote edit is durable before shutdown");
+	assert.equal(disk.text(note.path), "second", "the first write reached disk");
 	d.crash(); disk.edit(note.path, "second local");
-	await boot(); await d.engine!.initializeNoteFiles(false);
+	// The outstanding first intent prevented a second write before shutdown. The
+	// second simulated kill occurs when the first restart tries to save the conflict.
+	await assert.rejects(boot(), /killed/);
+	assert.equal(d.engine!.tableActive, false);
+	assert.equal(disk.text(note.path), "second local");
+	d.crash(); await boot(); await d.engine!.initializeNoteFiles(false);
 	const merged = disk.text(note.path)!;
 	assert.equal(merged, "third");
 	assert.deepEqual([...disk.files.keys()].map(p => disk.text(p)).sort(), ["second local", "third"]);

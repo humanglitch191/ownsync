@@ -100,7 +100,7 @@ export class Device {
 		return text;
 	}
 	// --- the app's life ---
-	boot(): void {
+	boot(): Promise<void> {
 		this.life = { dead: false };
 		const life = this.life;
 		const step = () => {
@@ -128,7 +128,7 @@ export class Device {
 			...this.overrides,
 		}));
 
-		void engine.start();
+		return engine.start();
 	}
 
 	crash(): void {
