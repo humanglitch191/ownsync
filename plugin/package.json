@@ -21,6 +21,7 @@
 		"@codemirror/view": "6.38.6",
 		"@types/qrcode": "^1.5.5",
 		"esbuild": "0.25.5",
+		"fake-indexeddb": "6.2.8",
 		"jiti": "2.6.1",
 		"obsidian": "1.13.1",
 		"typescript": "5.8.3"

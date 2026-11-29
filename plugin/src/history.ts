@@ -7,7 +7,8 @@ import { type EditorView, ViewPlugin } from "@codemirror/view";
 import { ySyncAnnotation, ySyncFacet } from "y-codemirror.next";
 import { type Doc, type Transaction as YTransaction, UndoManager } from "yjs";
 import type { createHistoryBackup } from "./historyBackup";
-import { MAX_BYTES, type Copy, belongsToNote, deletedWhenLabel, diffLines, keepCopies, mergeCopies, restoreDeletedPrompt, restorePath, whenLabels } from "./historyRules";
+import { HistoryDb, type Entry, type Sample } from "./historyDb";
+import { MAX_BYTES, belongsToNote, deletedWhenLabel, diffLines, keepCopies, mergeCopies, restoreDeletedPrompt, restorePath, whenLabels } from "./historyRules";
 
 interface DeletedNotesEngine {
 	deletedNotes(): Promise<{ id: string; path: string; deletedAt?: number; deletionSeq?: number }[]>;
@@ -65,104 +66,8 @@ const localEdit = StateField.define<boolean>({
 });
 
 const EVERY = 10 * 60_000;
-const META = "meta", TEXT = "text";
-
-/** `gone`: a copy of a note since deleted, kept only for its deleted copy's sake; another note at its path doesn't list it. */
-interface Entry extends Copy { id: string; mtime: number; gone?: boolean }
-interface Sample { noteId?: string; path: string; text: string; mtime: number }
 interface LocalEdit { file: TFile; client?: BackupClient; text: Text; consumed?: boolean }
 interface Pending { sample: Sample; edit?: LocalEdit; timer?: number }
-
-function request<T>(req: IDBRequest<T>): Promise<T> {
-	return new Promise((resolve, reject) => {
-		req.onsuccess = () => resolve(req.result);
-		req.onerror = () => reject(req.error);
-	});
-}
-
-interface HistoryEdit {
-	entries: Map<string, Entry>;
-	read(id: string): Promise<string | undefined>;
-	add(sample: Sample, time: number, deleted?: boolean): boolean;
-}
-
-class HistoryDb {
-	private readonly db: Promise<IDBDatabase>;
-
-	constructor(name: string, onError: (err: unknown) => void) {
-		const open = indexedDB.open(name, 1);
-		open.onupgradeneeded = () => {
-			open.result.createObjectStore(META, { keyPath: "id" });
-			open.result.createObjectStore(TEXT);
-		};
-		this.db = request(open);
-		void this.db.catch(onError);
-	}
-
-	async entries(): Promise<Entry[]> {
-		return request((await this.db).transaction(META).objectStore(META).getAll());
-	}
-
-	async text(id: string): Promise<string | undefined> {
-		return request((await this.db).transaction(TEXT).objectStore(TEXT).get(id));
-	}
-
-	/** Read the metadata and commit edits, text, and eviction together, including across windows. */
-	async edit<T>(update: (edit: HistoryEdit) => T | Promise<T>): Promise<T> {
-		const tx = (await this.db).transaction([META, TEXT], "readwrite");
-		const meta = tx.objectStore(META), texts = tx.objectStore(TEXT);
-		const done = new Promise<void>((resolve, reject) => {
-			tx.oncomplete = () => resolve();
-			tx.onabort = () => reject(tx.error ?? new Error("History write stopped."));
-		});
-		try {
-			const original = new Map((await request<Entry[]>(meta.getAll())).map((e) => [e.id, e]));
-			const entries = new Map(original);
-			const additions = new Map<string, string>();
-			const originalSize = entries.size;
-			const result = await update({
-				entries,
-				read: (id) => request(texts.get(id)),
-				add: ({ path, text, mtime, noteId }, time, deleted) => {
-					// Budget UTF-16 text and path plus the metadata for each entry, including empty notes.
-					const size = 2 * (text.length + path.length) + 128;
-					if (size > MAX_BYTES) return false;
-					const id = crypto.randomUUID();
-					entries.set(id, { id, path, time, mtime, size, deleted, noteId });
-					additions.set(id, text);
-					return true;
-				},
-			});
-			if (additions.size || entries.size !== originalSize) {
-				const kept = keepCopies([...entries.values()], Date.now());
-				for (const e of kept) {
-					const previous = original.get(e.id);
-					original.delete(e.id);
-					if (e !== previous) meta.put(e);
-					if (!previous) texts.put(additions.get(e.id), e.id);
-				}
-				for (const id of original.keys()) {
-					meta.delete(id);
-					texts.delete(id);
-				}
-			} else {
-				for (const e of entries.values()) {
-					if (e !== original.get(e.id)) meta.put(e);
-				}
-			}
-			await done;
-			return result;
-		} catch (err) {
-			try { tx.abort(); } catch { /* Already finished. */ }
-			await done.catch(() => {});
-			throw err;
-		}
-	}
-
-	async close(): Promise<void> {
-		(await this.db).close();
-	}
-}
 
 function newestByPath(entries: Iterable<Entry>, deleted = false): Map<string, Entry> {
 	const newest = new Map<string, Entry>();
@@ -316,7 +221,7 @@ class History {
 				}
 			}
 			return { due, uploads };
-		});
+		}, paths);
 		for (const { sample: { path }, edit } of samples) {
 			const time = due.get(path);
 			if (time === undefined) {
