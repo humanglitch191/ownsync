@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { MAX_BACKOFF_MS } from "../src/dailyLimit";
 import * as Y from "yjs";
 import { hex, tableFileId, unhex } from "../../protocol/ownsync";
 import { LegacyProjection, legacyBases } from "../src/core/table/migration";
@@ -312,6 +313,9 @@ test("the device reports an over-budget estimate and sends no staged parts or co
 	const { decodeClient, encodeServer, genesisWrites } = await import("../../server/src/wire");
 	type Frame = import("../../server/src/wire").ServerFrame;
 	const sent: string[] = [];
+	let estimate: Frame = {t:"migrationBudget", allowed:false};
+	let failWrite = false;
+	let committed!: () => void;
 	class Socket {
 		onopen?: () => void;
 		onmessage?: (e: { data: ArrayBufferLike }) => void;
@@ -323,7 +327,11 @@ test("the device reports an over-budget estimate and sends no staged parts or co
 			if (f.t === "subscribe") this.reply({t:"synced",seq:0});
 			if (f.t === "migrationEstimate") {
 				assert.equal(f.writes, genesisWrites(0,0,0));
-				this.reply({t:"migrationBudget", allowed:false});
+				this.reply(estimate);
+			}
+			if (f.t === "genesis") {
+				if (failWrite) this.reply({t:"migrationWriteFailed"});
+				else { this.reply({t:"format",table:true}); committed(); }
 			}
 		}
 		close() {}
@@ -344,6 +352,7 @@ test("the device reports an over-budget estimate and sends no staged parts or co
 	const budgetRefused = new Promise<void>(resolve => { paused = resolve; });
 	const link = new Transport("https://worker.example", keys as never, {} as never, {
 		attachments:sync as never, onStatus:status => { if (status === "daily limit") paused(); },
+		onProblem:() => paused(),
 	});
 	const primary = {} as WebSocket;
 	link["ws"] = primary;
@@ -356,7 +365,41 @@ test("the device reports an over-budget estimate and sends no staged parts or co
 	assert.equal(link.status,"catching up");
 	await new Promise<void>(resolve => { paused = resolve; });
 	assert.equal(sent.filter(f => f === "migrationEstimate").length, attempts + 1);
-	link["stopGenesis"]?.();
+	estimate = {t:"migrationBudget", allowed:true};
+	failWrite = true;
+	const next = new Promise<void>(resolve => { paused = resolve; });
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	assert.equal(link.status,"catching up");
+	await next;
+	assert.equal(link.status, "daily limit", "an exhausted write in the granted migration pauses and retries");
+	assert.equal(sent.filter(f => f === "migrationEstimate").length, attempts + 2);
+	failWrite = false;
+	const complete = new Promise<void>(resolve => { committed = resolve; });
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	assert.equal(link.status, "catching up");
+	await complete;
+	await new Promise<void>(resolve => setImmediate(resolve));
+	const count = sent.length;
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	assert.equal(sent.length, count);
+
+	// A failed usage read is a temporary error before staging. The connection can recover on its own.
+	estimate = {t:"migrationFailed", reason:"could not read the Worker’s daily usage"};
+	let problem!: () => void;
+	const reported = new Promise<void>(resolve => { problem = resolve; });
+	const second = new Transport("https://worker.example", keys as never, {} as never, {
+		attachments:sync as never, onProblem:() => problem(),
+		onStatus:s => assert.notEqual(s,"daily limit"),
+	});
+	second["ws"] = primary;
+	second["beginGenesis"](primary, sync as never);
+	await reported;
+	estimate = {t:"migrationBudget", allowed:true};
+	const recovered = new Promise<void>(resolve => { committed = resolve; });
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	assert.equal(second.status, "catching up");
+	await recovered;
+	second["stopGenesis"]?.();
 });
 
 test("a holder re-proposes an omitted attachment tombstone from unscoped chunks without a disk file", async () => {

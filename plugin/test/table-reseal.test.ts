@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { MAX_BACKOFF_MS } from "../src/dailyLimit";
 import { hex, KIND, sealEnvelope } from "../../protocol/ownsync";
 import { decodeClient, type AttachmentRow, type ServerFrame } from "../../server/src/wire";
 import { TableSync } from "../src/tableSync";
@@ -377,14 +378,44 @@ test("a connected device resumes a refused re-seal at the next UTC budget reset"
 	await worker.connect(a.sync);
 	assert.equal(worker.requests.filter(r => r === "reseal").length, 1);
 	assert.equal(a.paused[a.paused.length - 1], true);
-	worker.budget = true;
 	t.mock.timers.tick(1);
 	await a.sync.idle();
 	assert.equal(a.sync.notes.get(note.id)?.epoch, 0);
 	t.mock.timers.tick(1);
 	await a.sync.idle();
+	assert.equal(worker.requests.filter(r => r === "reseal").length, 2);
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	await a.sync.idle();
+	assert.equal(worker.requests.filter(r => r === "reseal").length, 3);
+	assert.equal(a.sync.notes.get(note.id)?.epoch, 0);
+	worker.budget = true;
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	await a.sync.idle();
 	assert.equal(a.sync.notes.get(note.id)?.epoch, 1);
 	assert.equal(a.paused[a.paused.length - 1], false);
+});
+
+test("a transient reseal failure leaves user edits active and retries before the UTC reset", async t => {
+	t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.UTC(2026,10,29,12)});
+	const a = replica(new Memory(), new Files(), true), worker = new TableWorker();
+	t.after(() => a.sync.disconnect());
+	worker.insert(await a.sync.wireNote(note)); await worker.connect(a.sync); a.sync.disconnect();
+	a.keys.epoch = 1;
+	const ask = worker.ask;
+	let fail = true;
+	worker.ask = async packet => {
+		const f = decodeClient(packet);
+		if (f.t !== "reseal" || !fail) return ask(packet);
+		fail = false;
+		return {t:"refused", req:f.req, row:null, missing:true};
+	};
+	await worker.connect(a.sync);
+	assert.ok(!a.paused.includes(true));
+	a.disk.edit("second.bin", ""); await a.sync.event({kind:"changed",path:"second.bin"}); await a.sync.idle();
+	assert.ok(worker.requests.includes("set"));
+	t.mock.timers.tick(MAX_BACKOFF_MS);
+	await a.sync.idle();
+	assert.equal(a.sync.notes.get(note.id)?.epoch, 1);
 });
 
 test("an attachment retries a failed install once per fresh drain", async () => {

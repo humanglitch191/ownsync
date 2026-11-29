@@ -15,7 +15,7 @@ import type { GenesisRow } from "./core/table/migration";
 import { visiblePath } from "./core/table/path";
 
 import { WORKER_AUTO_UPDATE } from "./noticeText";
-import { atDailyReset } from "./dailyLimit";
+import { MAX_BACKOFF_MS, retryDailyLimit } from "./dailyLimit";
 
 class ExcludedRow extends Error {}
 
@@ -47,6 +47,7 @@ export class TableSync {
 	private waitingForReseal = 0;
 	private scanEpoch?: number;
 	private candidates = new Set<string>();
+	private resealAfterReset = false;
 	private resealRetry?: ReturnType<typeof setTimeout>;
 	private startup = true;
 	private attachmentsDirty = true;
@@ -215,6 +216,7 @@ export class TableSync {
 		return this.device!.change(s => s.cursor);
 	}
 	private cancelResealRetry() {
+		this.resealAfterReset = false;
 		if (this.resealRetry === undefined) return;
 		clearTimeout(this.resealRetry);
 		this.onBudgetPause?.(false);
@@ -230,16 +232,16 @@ export class TableSync {
 	private indexWaiting(file: string, row?: WaitingRow) {
 		const old = this.waiting.get(file);
 		if (old) {
+			if (!old.conflictingSeal) this.waitingForReseal--;
 			const holders = this.waitingKeys.get(old.pathkey)!;
 			holders.delete(file);
-			if (!old.conflictingSeal) this.waitingForReseal--;
 			if (!holders.size) this.waitingKeys.delete(old.pathkey);
 			this.waiting.delete(file);
 		}
 		if (row) {
+			if (!row.conflictingSeal) this.waitingForReseal++;
 			this.waiting.set(file, row);
 			const holders = this.waitingKeys.get(row.pathkey) ?? new Set<string>();
-			if (!row.conflictingSeal) this.waitingForReseal++;
 			holders.add(file); this.waitingKeys.set(row.pathkey, holders);
 		}
 	}
@@ -668,12 +670,19 @@ export class TableSync {
 			}
 			if (answer.missing) {
 				if (this.ask === session) {
-					this.onBudgetPause?.(true);
-					this.resealRetry = atDailyReset(() => {
+					const resume = (atReset: boolean) => {
 						this.resealRetry = undefined;
-						this.onBudgetPause?.(false);
+						this.resealAfterReset = atReset;
+						if (answer.row) this.onBudgetPause?.(false);
 						if (this.ask === session) this.schedule();
-					});
+					};
+					if (answer.row) {
+						this.onBudgetPause?.(true);
+						this.resealRetry = retryDailyLimit(this.resealAfterReset, () => resume(true));
+					} else {
+						this.problem("updating file security", new Error("The Worker could not complete the file security update. It will try again."));
+						this.resealRetry = setTimeout(() => resume(this.resealAfterReset), MAX_BACKOFF_MS);
+					}
 				}
 				return;
 			}
@@ -684,6 +693,7 @@ export class TableSync {
 			if (job.epoch !== this.keys.epoch) this.candidates.add(row.file);
 			await this.device!.change(s => { s.forget.set(req, true); });
 		} else throw new Error("The Worker could not confirm the file security update.");
+		this.resealAfterReset = false;
 		await this.store.commit(new Map(), ["table/reseal"]);
 		await this.device!.sendForgets(p => this.forget(p));
 		this.schedule(false);

@@ -6,7 +6,7 @@
 
 import { WORKER_AUTO_UPDATE } from "./noticeText";
 import { importGenesis } from "./genesis";
-import { atDailyReset, MigrationDailyLimit } from "./dailyLimit";
+import { MAX_BACKOFF_MS, MigrationDailyLimit, MigrationUsageUnavailable, retryDailyLimit } from "./dailyLimit";
 import type { TableSync } from "./tableSync";
 import type { Engine } from "./core/engine";
 import type { ClientMsg, Entry } from "./core/ports";
@@ -16,7 +16,6 @@ import { CLOSE, MAX_ENVELOPE, MAX_VERSION, SHORT_ID_BYTES, type ClientFrame, typ
 
 export type Status = "connecting" | "catching up" | "synced" | "offline" | "unauthorized" | "needs owner code" | "removed" | "frozen" | "deleted" | "update needed" | "daily limit";
 
-const MAX_BACKOFF_MS = 30_000;
 const PRESENCE_MS = 150;
 type Presence = { t: "presence"; note: string; data: Uint8Array };
 const vaultUrl = (host: string, vaultId: Uint8Array) => `${host.replace(/\/$/, "").replace(/^http/, "ws")}/vault/${hex(vaultId)}`;
@@ -66,8 +65,8 @@ export class Transport {
 	private attempts = 0;
 	private retry: number | null = null;
 	private tags = new Map<string, Promise<Uint8Array>>(); // "<epoch>:<document>" → tag
-	private sentTable = false;
 	private authed = false; // this socket has said hello
+	private sentTable = false;
 	private batch: Stored[] = []; // records arriving, until the end marker
 	private offered = -1; // number of the record last offered to the Worker on this socket
 	private sending: Promise<void> = Promise.resolve(); // seal and send strictly in order
@@ -420,18 +419,22 @@ export class Transport {
 		if (this.keys.state.resnapshot) await this.resnapshot();
 	}
 
-	private beginGenesis(ws: WebSocket, sync: TableSync) {
+	private beginGenesis(ws: WebSocket, sync: TableSync, afterReset = false) {
 		if (this.stopGenesis || this.switched || this.ws !== ws) return;
 		this.stopGenesis = importGenesis(vaultUrl(this.host,this.keys.vaultId),this.keys,sync,(stale,err) => {
 			this.stopGenesis = undefined;
-			if (err instanceof MigrationDailyLimit) {
-				this.set("daily limit");
-				this.opts.onNotice?.(err.message);
-				const retry = atDailyReset(() => {
+			if (err instanceof MigrationDailyLimit || err instanceof MigrationUsageUnavailable) {
+				const budget = err instanceof MigrationDailyLimit;
+				if (budget) {
+					this.set("daily limit");
+					if (!afterReset) this.opts.onNotice?.(err.message);
+				} else this.opts.onProblem?.("migrating the vault", err);
+				const resume = () => {
 					this.stopGenesis = undefined;
 					this.set("catching up");
-					this.beginGenesis(ws, sync);
-				});
+					this.beginGenesis(ws, sync, budget || afterReset);
+				};
+				const retry = budget ? retryDailyLimit(afterReset, resume) : setTimeout(resume, MAX_BACKOFF_MS);
 				this.stopGenesis = () => { clearTimeout(retry); this.stopGenesis = undefined; };
 			} else if (err) this.opts.onProblem?.("migrating the vault",err);
 			if (stale) this.beginGenesis(ws, sync);

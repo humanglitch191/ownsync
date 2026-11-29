@@ -7,7 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { leaveProof } from "./leaveProof";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
-import { CHUNK_OVERHEAD, CLOSE, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
+import { CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
 interface Env {
 	VAULT: DurableObjectNamespace<Vault>;
@@ -543,7 +543,7 @@ export class Vault extends DurableObject<Env> {
 				if (this.migrated) return ws.send(encodeServer({ t: "format", table: true }));
 				let otherWrites: number;
 				try { otherWrites = await owner(this.env).otherVaultWritesToday(this.name!); }
-				catch { return ws.send(encodeServer({ t: "migrationFailed", reason: "could not read the Worker’s daily usage" })); }
+				catch { return ws.send(encodeServer({ t: "migrationFailed", reason: USAGE_READ_FAILED })); }
 				// The free allowance is shared by the Worker's vaults. Use the same
 				// counters as the dashboard, exposing only this request's decision.
 				if (session.token !== this.token) return ws.close(CLOSE.unauthorized,"unauthorized");
@@ -579,7 +579,7 @@ export class Vault extends DurableObject<Env> {
 				}
 				if (f.t === "since") return this.since(ws, session, f.after);
 				if (f.t === "reseal") {
-					let available = 0;
+					let available: number | null = null;
 					try { available = LIMITS.rowsWrittenPerDay - await owner(this.env).otherVaultWritesToday(this.name!); }
 					catch { /* No usage reading: defer background writes. Replays still get their answer. */ }
 					if (this.deleted || session.token !== this.token) return ws.close(CLOSE.unauthorized, "unauthorized");
@@ -765,19 +765,20 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	// Keep a success until its device durably records it. A refused request can still apply on retry.
-	private changeAttachment(ws: WebSocket, f: AttachmentMutation, available = Infinity): void {
+	private changeAttachment(ws: WebSocket, f: AttachmentMutation, available: number | null = Infinity): void {
 		const current = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE file = ?", f.file).toArray()[0];
 		if (f.t === "del" && !f.record && current?.version.byteLength)
 			return this.refuseUpdate(ws, "update needed for attachment deletion");
 		const replay = this.sql.exec<{ answer: ArrayBuffer }>("SELECT answer FROM attachment_answers WHERE req = ?", f.req).toArray()[0];
 		if (replay) return ws.send(replay.answer);
 		let changed: AttachmentRow | undefined, resealWrites = 0;
-		const refused = (r = current, missing = false): AttachmentAnswer => ({ t: "refused", req: f.req, row: r ? attachmentRow(r) : null, missing });
+		const refused = (r: StoredAttachment | null | undefined = current, missing = false): AttachmentAnswer => ({ t: "refused", req: f.req, row: r ? attachmentRow(r) : null, missing });
 		const apply = (): AttachmentAnswer => {
 			if ((current?.seq ?? null) !== f.base) return refused();
 			const seq = this.sql.exec<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM attachments").one().seq;
 			if (f.t === "reseal") {
 				if (!current) return refused();
+				if (available === null) return refused(null, true);
 				if (this.rowsWrittenToday() >= available) return refused(current, true);
 				resealWrites = this.sql.exec("UPDATE attachments SET record = ?, seq = ? WHERE file = ?", f.record, seq, f.file).rowsWritten;
 				changed = { ...attachmentRow(current), record: f.record, seq };
@@ -820,12 +821,14 @@ export class Vault extends DurableObject<Env> {
 						const answerWrites = this.sql.exec(insert, f.req, bytes).rowsWritten;
 						resealWrites += answerWrites;
 						// Reserve room to forget the answer. A refusal rolls back both writes.
-						if (this.rowsWrittenToday() + resealWrites + answerWrites > available) throw new Error("daily row write limit");
+						if (available !== null && this.rowsWrittenToday() + resealWrites + answerWrites > available) throw new Error("daily row write limit");
 					} else this.write(insert, f.req, bytes);
 				}
 				return bytes;
 			});
-		} catch {
+		} catch (error) {
+			if (f.t === "reseal" && !dailyWriteLimit(error))
+				return ws.send(encodeServer(refused(null, true)));
 			return ws.send(encodeServer(refused(current, true)));
 		}
 		if (resealWrites) this.count(0, resealWrites);

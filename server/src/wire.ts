@@ -116,6 +116,8 @@ export type ServerFrame =
 	| { t: "missing"; name: Uint8Array }
 	| { t: "marked"; id: number; tags: Uint8Array[] };
 
+export const USAGE_READ_FAILED = "could not read the Worker’s daily usage";
+
 /** WebSocket close codes the Worker uses. `rekeyed`: a device rotated the vault key; fetch the records and come back.
  * `deleted`: the vault was deleted from the Worker; don't come back. */
 export const CLOSE = { badMessage: 4000, unauthorized: 4001, notOwner: 4002, rekeyed: 4003, deleted: 4004, updateNeeded: 4005 } as const;

@@ -1,11 +1,11 @@
 // shortcut: A stale compare restarts both passes from zero (index first, then attachment docs).
 // Neither the device's legacy replica nor an unstored live update can contribute to genesis. The Worker compares the whole-vault head at commit.
 import { KIND, docTag, hex, openEnvelope, unpackEntry } from "../../protocol/ownsync";
-import { decodeServer, encodeClient, estimateGenesis, packGenesis, type ClientFrame } from "../../server/src/wire";
+import { USAGE_READ_FAILED, decodeServer, encodeClient, estimateGenesis, packGenesis, type ClientFrame } from "../../server/src/wire";
 import { LegacyProjection } from "./core/table/migration";
 import type { VaultKeys } from "./keys";
 import type { TableSync } from "./tableSync";
-import { MigrationDailyLimit } from "./dailyLimit";
+import { MigrationDailyLimit, MigrationUsageUnavailable } from "./dailyLimit";
 import { WORKER_AUTO_UPDATE } from "./noticeText";
 
 export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, finished: (stale: boolean, error?: unknown) => void, reportGap?: (message: string) => void) {
@@ -62,8 +62,10 @@ export function importGenesis(url: string, keys: VaultKeys, sync: TableSync, fin
 				if (!f.allowed) throw new MigrationDailyLimit(`Vault setup is paused until the daily limit resets at midnight UTC. It needs ${writes.toLocaleString()} writes. Cloudflare’s paid plan has no daily write limit.`);
 				pass = "stage"; parts = packGenesis(stagedRows()); return next();
 			}
+			if (f.t === "migrationFailed" && f.reason === USAGE_READ_FAILED)
+				throw new MigrationUsageUnavailable("Vault setup is waiting for the Worker to read its usage. It will try again.");
 			if (f.t === "migrationFailed") throw new Error("Migration failed: " + f.reason + ". This device is waiting for migration.");
-			if (f.t === "migrationWriteFailed") throw new Error("Migration could not complete today. The Worker could not store the migration. This device is waiting for migration.");
+			if (f.t === "migrationWriteFailed") throw new MigrationDailyLimit("Vault setup is paused until the daily write limit resets at midnight UTC.");
 			if (f.t === "format") {
 				if (f.table) return finish();
 				if (pass === "stage") {

@@ -1347,6 +1347,15 @@ test("table CAS includes renames, replays exact answers and distinguishes restor
 		db.exec("CREATE TRIGGER no_reseal BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
 		assert.deepEqual(await change(reseal), { ...gone, req: reseal.req });
 		db.exec("DROP TRIGGER no_reseal");
+		db.exec("CREATE TRIGGER busy_reseal BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");
+		const transient = { t:"refused", req:reseal.req, row:null, missing:true };
+		assert.deepEqual(await change(reseal), transient);
+		db.exec("DROP TRIGGER busy_reseal");
+		const directory = join(dev.persistDir, "v3/do/ownsync-Owner");
+		const ownerDb = new DatabaseSync(join(directory,readdirSync(directory).find(file => /^[a-f0-9]{64}\.sqlite$/.test(file))!));
+		ownerDb.exec("ALTER TABLE vaults RENAME TO unavailable_vaults");
+		try { assert.deepEqual(await change(reseal), transient); }
+		finally { ownerDb.exec("ALTER TABLE unavailable_vaults RENAME TO vaults"); ownerDb.close(); }
 		assert.deepEqual(await change(reseal), ok(14, 9));
 		exhaust.run(limit);
 		assert.deepEqual(await change(reseal), ok(14, 9));

@@ -396,7 +396,7 @@ test("the device reports a failed migration and waits without running legacy syn
 		const fault = await fetch(`${host}/test-fail-genesis/${hex(a.keys.vaultId)}`, {method:"POST"});
 		assert.equal(fault.status,204,await fault.text());
 		await a.link.connect();
-		await until([a.d], () => a.problems.some(p => p.includes("Migration could not complete today")));
+		await until([a.d], () => a.link.status === "daily limit");
 		assert.equal(a.d.engine!.tableActive,false);
 		await old.publish(fixture.entries[1]!);
 		assert.equal(a.d.files.has("still-legacy.md"),false);
