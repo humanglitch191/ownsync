@@ -4,9 +4,10 @@
 // chunks are kept apart, once per name.
 
 import { DurableObject } from "cloudflare:workers";
+import { leaveProof, unhex } from "../../protocol/ownsync";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
-import { CHUNK_OVERHEAD, CLOSE, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
+import { CHUNK_OVERHEAD, CLOSE, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
 interface Env {
 	VAULT: DurableObjectNamespace<Vault>;
@@ -88,7 +89,7 @@ export default {
 		}
 		// The owner dashboard's API; its pages are static assets.
 		if (path.startsWith("/api/")) return owner(env).fetch(req);
-		const vault = path.match(/^\/vault\/([0-9a-f]{32})(?:\/delete|\/names|\/history(?:\/list|\/clear)?|\/snapshot(?:\/list|\/get|\/delete)?)?$/);
+		const vault = path.match(/^\/vault\/([0-9a-f]{32})(?:\/delete|\/leave|\/names|\/history(?:\/list|\/clear)?|\/snapshot(?:\/list|\/get|\/delete)?)?$/);
 		if (vault) return env.VAULT.get(env.VAULT.idFromName(vault[1]!)).fetch(req);
 		// The room is a hash of the pairing code, so the server can't open what it holds.
 		const pair = path.match(/^\/pair\/([0-9a-f]{32})$/);
@@ -183,12 +184,14 @@ export class Vault extends DurableObject<Env> {
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(versions)").toArray().some(c => c.name === "expected_chunks")) this.sql.exec("ALTER TABLE versions ADD COLUMN expected_chunks INTEGER");
 		// Added in 0.1.2: a device's name, as Obsidian has it. Vaults made earlier get the column now.
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().some((c) => c.name === "name")) this.sql.exec("ALTER TABLE devices ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().some((c) => c.name === "left_vault")) this.sql.exec("ALTER TABLE devices ADD COLUMN left_vault INTEGER NOT NULL DEFAULT 0");
 		// Added in 0.2.0: when the usage counters were last written, so a wake from hibernation doesn't write them again.
 		if (!this.sql.exec<{ name: string }>("PRAGMA table_info(usage)").toArray().some((c) => c.name === "flushed_at")) this.sql.exec("ALTER TABLE usage ADD COLUMN flushed_at INTEGER NOT NULL DEFAULT 0");
 	}
 
 	async fetch(req: Request): Promise<Response> {
-		const [, , id, action, operation] = new URL(req.url).pathname.split("/");
+		const url = new URL(req.url);
+		const [, , id, action, operation] = url.pathname.split("/");
 		this.name ??= id ?? null;
 		this.count(1);
 		if (action) {
@@ -197,8 +200,10 @@ export class Vault extends DurableObject<Env> {
 			const limit = action === "history" ? DOC_TAG_BYTES + (operation ? 0 : MAX_HISTORY_ENVELOPE)
 				: action === "snapshot" ? (operation === "list" ? 0 : operation ? SNAPSHOT_ID_BYTES : SNAPSHOT_PART_HEADER + MAX_SNAPSHOT_ENVELOPE)
 				: action === "names" ? 1024
+				: action === "leave" ? SHORT_ID_BYTES
 				: 0; // delete: the token alone
 			const body = await this.readBoundedBody(req, 32 + limit);
+			if (action === "leave") return this.reportLeave(url.origin, id!, body);
 			const token = action === "delete" ? body : body.subarray(0, 32);
 			const hash = await digest(token);
 			if (this.deleted) return Response.json({ error: "deleted" }, { status: 410 });
@@ -208,12 +213,19 @@ export class Vault extends DurableObject<Env> {
 			if (action === "snapshot") return this.snapshot(operation, body.subarray(32));
 			if (action === "names") {
 				if (body.length > 32 + 1024) return Response.json({ error: "too large" }, { status: 413 });
-				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown };
+				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown; removedDevice?: unknown };
 				try { n = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
 				// No control characters: kept to printable text.
 				const clean = (x: unknown) => (typeof x === "string" ? Array.from(x).filter((c) => c >= " " && c !== "\u007f").join("").trim().slice(0, 40) : "");
 				const device = typeof n.device === "string" && /^[0-9A-F]{8}$/.test(n.device) ? n.device : null;
 				if (device) this.write("INSERT INTO devices (id, last_online, version, conflicts, name) VALUES (?, ?, '', 0, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name", device, Date.now(), clean(n.name));
+				const removedDevice = typeof n.removedDevice === "string" && /^[0-9A-F]{8}$/.test(n.removedDevice) && n.removedDevice !== device ? n.removedDevice : undefined;
+				if (removedDevice) {
+					this.ctx.storage.transactionSync(() => {
+						this.write("DELETE FROM devices WHERE id = ?", removedDevice);
+						this.write("DELETE FROM lists WHERE device = ?", removedDevice);
+					});
+				}
 				if (typeof n.vault === "string") this.write("INSERT OR REPLACE INTO vault_name (id, name) VALUES (0, ?)", clean(n.vault));
 				// A 0.2.x device's own choice carries over while the vault has none: snapshots on, or history backup off. So
 				// any device's snapshots on turns them on, and any device's backup off turns it off; the owner's choice stays.
@@ -222,10 +234,12 @@ export class Vault extends DurableObject<Env> {
 				const latest = await (owner(this.env) as unknown as { latest(): Promise<string | null> }).latest().catch(() => null);
 				// And the names the vault's devices gave themselves, for each device's list (they were sent readable anyway).
 				const names = Object.fromEntries(this.sql.exec<{ id: string; name: string }>("SELECT id, name FROM devices WHERE name != ''").toArray().map((r) => [r.id, r.name]));
+				const left = this.sql.exec<{ id: string }>("SELECT id FROM devices WHERE left_vault = 1 ORDER BY id").toArray().map((r) => r.id);
 				// And whether every recent device can read version-scoped chunks. A Worker that sends no `scoped` has neither vput nor mark.
 				// And the vault's settings, which every device follows.
-				return Response.json({ ok: true, worker: VERSION, latest, names, scoped: this.scoped(device), settings: this.settings() });
+				return Response.json({ ok: true, worker: VERSION, latest, names, left, removedDevice, scoped: this.scoped(device), settings: this.settings() });
 			}
+			if (action !== "delete") return new Response("not found", { status: 404 });
 			await this.erase();
 			return Response.json({ deleted: true });
 		}
@@ -234,6 +248,22 @@ export class Vault extends DurableObject<Env> {
 		this.ctx.acceptWebSocket(server);
 		server.serializeAttachment({ token: null, live: false, multipart: new URL(req.url).searchParams.has("multipart") } satisfies Session);
 		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	private async reportLeave(origin: string, vault: string, body: Uint8Array): Promise<Response> {
+		if (body.length !== 32 + SHORT_ID_BYTES) return Response.json({ error: "bad device ID" }, { status: 400 });
+		const tokenHash = this.token, device = body.subarray(32);
+		const expected = tokenHash && await leaveProof(unhex(tokenHash), origin, unhex(vault), device);
+		if (this.deleted) return Response.json({ error: "deleted" }, { status: 410 });
+		if (!expected || tokenHash !== this.token || !crypto.subtle.timingSafeEqual(body.subarray(0, 32), expected)) {
+			return Response.json({ error: "unauthorized" }, { status: 401 });
+		}
+		const id = hex(device).toUpperCase();
+		this.ctx.storage.transactionSync(() => {
+			this.write("UPDATE devices SET left_vault = 1 WHERE id = ? AND left_vault = 0", id);
+			this.write("DELETE FROM lists WHERE device = ?", id);
+		});
+		return Response.json({ left: true });
 	}
 
 	private async readBoundedBody(req: Request, limit: number): Promise<Uint8Array> {
@@ -824,7 +854,7 @@ export class Vault extends DurableObject<Env> {
 		const { device, table, stagingUpdate } = ws.deserializeAttachment() as Session;
 		if (table && stagingUpdate && !this.deleted) this.discardParts(table, "update_parts");
 		if (table && !this.deleted && !this.migrated) this.discardParts(table, "genesis_parts");
-		if (device && !this.deleted) this.write("UPDATE devices SET last_online = ? WHERE id = ?", Date.now(), device);
+		if (device && !this.deleted) this.write("UPDATE devices SET last_online = ? WHERE id = ? AND left_vault = 0", Date.now(), device);
 		// The last device going: write the counts now, as the object may sleep before the next minute is up.
 		if (!this.deleted && this.ctx.getWebSockets().length <= 1) this.flush();
 		try { ws.close(code === 1000 || code >= 3000 ? code : 1000, "closing"); } catch { /* already closed */ }
@@ -883,8 +913,8 @@ export class Vault extends DurableObject<Env> {
 		if (session.device && session.device !== id) return;
 		if (!session.device) ws.serializeAttachment({ ...session, device: id });
 		// An upsert, not a replace: the device's name (sent separately) stays.
-		this.write("INSERT INTO devices (id, last_online, version, conflicts) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_online = excluded.last_online, version = excluded.version, conflicts = excluded.conflicts", id, Date.now(), f.version, f.conflicts);
-		this.write("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY last_online DESC LIMIT ?)", MAX_DEVICES);
+		this.write("INSERT INTO devices (id, last_online, version, conflicts) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET last_online = excluded.last_online, version = excluded.version, conflicts = excluded.conflicts, left_vault = 0 WHERE devices.left_vault = 0 OR ?", id, Date.now(), f.version, f.conflicts, Number(!session.device));
+		this.write("DELETE FROM devices WHERE id NOT IN (SELECT id FROM devices ORDER BY left_vault, last_online DESC LIMIT ?)", MAX_DEVICES);
 	}
 
 	// A chunk of one attachment version (DESIGN.md section 10). Stored as `put` stores it, and its name recorded under
@@ -941,7 +971,7 @@ export class Vault extends DurableObject<Env> {
 				this.write("INSERT INTO lists (device, at) VALUES (?, ?) ON CONFLICT(device) DO UPDATE SET at = max(at, excluded.at)", session.device, session.listFrom ?? now);
 				// The lists of devices not seen in 30 days count no more: a few go with each list.
 				this.touchOpen();
-				this.write("DELETE FROM lists WHERE device IN (SELECT l.device FROM lists l LEFT JOIN devices d ON d.id = l.device WHERE d.id IS NULL OR d.last_online < ? LIMIT 64)", now - SCOPED_SINCE_MS);
+				this.write("DELETE FROM lists WHERE device IN (SELECT l.device FROM lists l LEFT JOIN devices d ON d.id = l.device WHERE d.id IS NULL OR d.left_vault = 1 OR d.last_online < ? LIMIT 64)", now - SCOPED_SINCE_MS);
 			}
 		});
 		if (f.flags & MARK.last) session = { ...session, listFrom: undefined };
@@ -957,9 +987,9 @@ export class Vault extends DurableObject<Env> {
 	private scoped(asking: string | null): boolean {
 		this.touchOpen();
 		const since = Date.now() - SCOPED_SINCE_MS;
-		const all = this.sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) AS n, MIN(last_online) AS oldest FROM devices").one();
+		const all = this.sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) AS n, MIN(last_online) AS oldest FROM devices WHERE left_vault = 0").one();
 		if (all.n >= MAX_DEVICES && (all.oldest ?? 0) >= since) return false;
-		const recent = this.sql.exec<{ version: string }>("SELECT version FROM devices WHERE last_online >= ? AND id != ?", since, asking ?? "").toArray();
+		const recent = this.sql.exec<{ version: string }>("SELECT version FROM devices WHERE left_vault = 0 AND last_online >= ? AND id != ?", since, asking ?? "").toArray();
 		return recent.every((d) => newer(d.version.split(" ")[0] ?? "", "0.2.0"));
 	}
 
@@ -972,10 +1002,10 @@ export class Vault extends DurableObject<Env> {
 		this.touchOpen();
 		const since = Date.now() - SCOPED_SINCE_MS;
 		// As in scoped: a full device list may have lost a device seen lately, which then hasn't listed.
-		const all = this.sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) AS n, MIN(last_online) AS oldest FROM devices").one();
+		const all = this.sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) AS n, MIN(last_online) AS oldest FROM devices WHERE left_vault = 0").one();
 		if (all.n >= MAX_DEVICES && (all.oldest ?? 0) >= since) return 0;
 		const recent = this.sql.exec<{ at: number | null; n: number }>(
-			"SELECT MIN(COALESCE(l.at, 0)) AS at, COUNT(*) AS n FROM devices d LEFT JOIN lists l ON l.device = d.id WHERE d.last_online >= ?", since,
+			"SELECT MIN(COALESCE(l.at, 0)) AS at, COUNT(*) AS n FROM devices d LEFT JOIN lists l ON l.device = d.id WHERE d.left_vault = 0 AND d.last_online >= ?", since,
 		).one();
 		return recent.n ? recent.at ?? 0 : this.sql.exec<{ at: number | null }>("SELECT MAX(at) AS at FROM lists").one().at ?? 0;
 	}
@@ -985,7 +1015,7 @@ export class Vault extends DurableObject<Env> {
 		const now = Date.now();
 		for (const ws of this.ctx.getWebSockets()) {
 			const device = (ws.deserializeAttachment() as Session).device;
-			if (device) this.write("UPDATE devices SET last_online = ? WHERE id = ?", now, device);
+			if (device) this.write("UPDATE devices SET last_online = ? WHERE id = ? AND left_vault = 0", now, device);
 		}
 	}
 
@@ -1082,7 +1112,7 @@ export class Vault extends DurableObject<Env> {
 		if (this.token === null && !this.deleted) return { bytes: 0, requestsToday: 0, rowsWrittenToday: 0, history: [], lastActivity: null, name: "", deleted: false, devices: [], settings: { snapshots: null, historyBackup: null }, snapshots: [], historyCopies: { copies: 0, bytes: 0 } };
 		const online = new Set(this.ctx.getWebSockets().map((ws) => (ws.deserializeAttachment() as Session).device));
 		const fresh = this.usage.day === today();
-		const devices = this.sql.exec<{ id: string; last_online: number; version: string; conflicts: number; name: string }>("SELECT id, last_online, version, conflicts, name FROM devices ORDER BY last_online DESC").toArray();
+		const devices = this.sql.exec<{ id: string; last_online: number; version: string; conflicts: number; name: string; left_vault: number }>("SELECT id, last_online, version, conflicts, name, left_vault FROM devices ORDER BY left_vault, last_online DESC").toArray();
 		// Earlier days as written; today as it stands in memory.
 		const days = new Map(this.sql.exec<{ day: number; requests: number; rows: number }>("SELECT day, requests, rows FROM usage_days WHERE day > ?", today() - HISTORY_DAYS).toArray().map((d) => [d.day, d]));
 		if (fresh && !this.deleted) days.set(this.usage.day, { day: this.usage.day, requests: this.usage.requests, rows: this.usage.rows });
@@ -1104,7 +1134,7 @@ export class Vault extends DurableObject<Env> {
 			devices: devices.map((d) => {
 				// A device reports "<version> mobile notes-only": its plugin version, then what kind of device it is.
 				const [version = "", ...flags] = d.version.split(" ");
-				return { id: d.id, name: d.name, lastOnline: d.last_online, online: online.has(d.id), version, conflicts: d.conflicts, mobile: flags.includes("mobile"), notesOnly: flags.includes("notes-only") };
+				return { id: d.id, name: d.name, lastOnline: d.last_online, online: !d.left_vault && online.has(d.id), left: !!d.left_vault, version, conflicts: d.conflicts, mobile: flags.includes("mobile"), notesOnly: flags.includes("notes-only") };
 			}),
 		};
 	}

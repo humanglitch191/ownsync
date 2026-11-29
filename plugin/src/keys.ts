@@ -44,6 +44,7 @@ export interface KeyState {
 	 */
 	nextRecovery?: { pub: Uint8Array; sealed: Uint8Array };
 	removed?: string; // why this device is no longer in the vault
+	dashboardRemovals?: string[]; // explicitly removed IDs still to clear from the Worker's reporting list
 	fork?: Candidate[];
 	resnapshot?: boolean; // a new epoch was accepted, and this device hasn't sent its documents under it yet
 }
@@ -60,6 +61,7 @@ export interface KeyOptions {
 	/** Something the user must see: a removal, a record naming this device falsely, a competing record. */
 	onAlert?(message: string): void;
 	onProblem?(what: string, err: unknown): void;
+	onDashboardRemoval?(): void;
 }
 
 export async function newIdentity(): Promise<Identity> {
@@ -170,6 +172,7 @@ export class VaultKeys {
 	/** Takes in records from the Worker and accepts every one that follows the head by the rules. */
 	async receive(records: Stored[]): Promise<void> {
 		const got = await parse(records);
+		const pendingReports = this.s.dashboardRemovals?.length ?? 0;
 		try {
 			if (!this.s.head) await this.anchor(got);
 			await this.advance(got, records);
@@ -178,6 +181,14 @@ export class VaultKeys {
 		} catch (err) {
 			this.opts.onProblem?.("reading the vault's device list", err);
 		}
+		await this.save();
+		if ((this.s.dashboardRemovals?.length ?? 0) > pendingReports) this.opts.onDashboardRemoval?.();
+	}
+
+	async reportedDashboardRemoval(id: string): Promise<void> {
+		const reports = this.s.dashboardRemovals;
+		if (!reports?.includes(id)) return;
+		this.s.dashboardRemovals = reports.filter(device => device !== id);
 		await this.save();
 	}
 
@@ -362,6 +373,11 @@ export class VaultKeys {
 			if (h.members.some((x) => same(x.id, m.id)) || !same(m.pairedBy, me) || same(rec.senderId, me)) continue;
 			this.codes = this.codes.filter((t) => t > Date.now() - PAIRING_WINDOW_MS);
 			if (this.codes.shift() === undefined) this.alert(`Device ${shortId(m.id)} joined the vault saying this device paired it, but this device hasn't shown a pairing code recently. If you didn't pair it, remove it.`);
+		}
+		if (same(s.pending?.hash, g.hash) && same(rec.senderId, me) && rec.removed.length === 1) {
+			const id = shortId(rec.removed[0]!);
+			// Short IDs are for reporting. Leave another member's dashboard entry intact on a collision.
+			if (!rec.members.some(member => shortId(member.id) === id)) (s.dashboardRemovals ??= []).push(id);
 		}
 		this.setHead(rec, g.hash);
 		// This device's own removal has landed: now the recovery key it asked for, under the new epoch.

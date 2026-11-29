@@ -2,6 +2,7 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -340,6 +341,59 @@ test("devices report a status: one short ID per connection, last online from the
 	s = await statsUntil(v, (s) => s.devices.every((d) => !d.online));
 	assert.equal(s.devices.length, 64);
 	assert.ok(!s.devices.some((d) => d.id === "ABCD0001"), "the device seen longest ago went");
+});
+
+test("leaving reports just this installation on the dashboard and keeps the vault token and log", async () => {
+	const v = vault(), tok = token(), home = `http://localhost:${PORT}`;
+	const leaving = await connect(v, tok), remaining = await connect(v, tok);
+	try {
+		await leaving.catchUp(0);
+		await remaining.catchUp(0);
+		leaving.send(status(1));
+		remaining.send(status(2, 0, "0.2.7"));
+		remaining.send({t:"append", number:0, recovery:new Uint8Array(), blob:bytes("record")});
+		assert.deepEqual((await remaining.records()).got, ["0:record"]);
+		await statsUntil(v, s => s.devices.length === 2 && s.devices.every(d => d.online));
+		const leave = (proof: Uint8Array, id: Uint8Array) => fetch(`${home}/vault/${v}/leave`, {method:"POST", body:new Uint8Array([...proof, ...id])});
+		const id = Uint8Array.of(0xab, 0xcd, 0, 1);
+		const proof = createHmac("sha256", createHash("sha256").update(tok).digest())
+			.update(`ownsync/v1/leave\0${home}\0`).update(Buffer.from(v, "hex")).update(id).digest();
+		assert.equal((await leave(proof, id)).status, 200);
+		assert.equal((await leave(tok, id)).status, 401);
+		assert.equal((await leave(proof, Uint8Array.of(0xab, 0xcd, 0, 2))).status, 401);
+		assert.equal((await leave(proof, new Uint8Array())).status, 400);
+		assert.equal((await leave(proof, id)).status, 200, "a retried report succeeds");
+		assert.equal((await fetch(`${home}/vault/${v}/delete`, {method:"POST", body:proof})).status, 401);
+		leaving.send(status(1)); // a report in flight must not wake up a left installation
+		leaving.ws.close();
+		await leaving.closed;
+		const dashboard = (await ownerOverview(home)).vaults.find(vault => vault.id === v) as {devices: {id:string; left:boolean; online:boolean; lost:boolean}[]};
+		assert.deepEqual(dashboard.devices.map(d => [d.id, d.left, d.online, d.lost]).sort(), [["ABCD0001", true, false, false], ["ABCD0002", false, true, false]]);
+		const names = await fetch(`${home}/vault/${v}/names`, {method:"POST", body:new Uint8Array([...tok, ...bytes(JSON.stringify({device:"ABCD0002"}))])});
+		const reply = await names.json() as {left: string[]; scoped: boolean};
+		assert.deepEqual(reply.left, ["ABCD0001"]);
+		assert.equal(reply.scoped, true, "left installations no longer block new attachment versions");
+		assert.equal(await remaining.publish(doc(1), "still connected"), 1);
+		remaining.send({t:"fetch", from:0});
+		assert.deepEqual((await remaining.records()).got, ["0:record"]);
+		const rejoined = await connect(v, tok);
+		try {
+			rejoined.send(status(3, 0, "0.2.7"));
+			const s = await statsUntil(v, s => s.devices.length === 3);
+			assert.deepEqual(s.devices.filter(d => !(d as {left?: boolean}).left).map(d => d.id).sort(), ["ABCD0002", "ABCD0003"]);
+		} finally { rejoined.ws.close(); }
+		await rejoined.closed;
+		const newToken = token();
+		remaining.send({t:"rotate", number:1, tokenHash:new Uint8Array(createHash("sha256").update(newToken).digest()), recovery:new Uint8Array(), blob:bytes("rotation")});
+		assert.deepEqual((await remaining.records()).got, ["1:rotation"]);
+		const reportRemoval = (t: Uint8Array) => fetch(`${home}/vault/${v}/names`, {
+			method:"POST", body:new Uint8Array([...t, ...bytes(JSON.stringify({device:"ABCD0002", removedDevice:"ABCD0001"}))]),
+		});
+		assert.equal((await reportRemoval(tok)).status, 401);
+		assert.equal((await (await reportRemoval(newToken)).json() as {removedDevice:string}).removedDevice, "ABCD0001");
+		const after = await stats(home, v);
+		assert.deepEqual(after.devices.map(d => d.id).sort(), ["ABCD0002", "ABCD0003"], "the explicitly removed ID is gone and an unrelated offline ID remains");
+	} finally { leaving.ws.close(); remaining.ws.close(); }
 });
 
 test("the dashboard's stats count today's requests and rows written, the storage used and the last publish", async () => {

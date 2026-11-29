@@ -1,7 +1,7 @@
 import { type App, type EventRef, Events, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, TFolder, debounce, apiVersion, normalizePath, requestUrl, setIcon } from "obsidian";
 import { say } from "./notice";
 import { type VaultSettings, carryOver, cleanName, deviceNames, followedSettings, vaultSettings } from "./collab";
-import { docTag, hex, randomBytes, sha256 } from "../../protocol/ownsync";
+import { docTag, hex, leaveProof, randomBytes, sha256, unhex } from "../../protocol/ownsync";
 import { Engine } from "./core/engine";
 import { RecoverModal, chooseFork, createVault, removeDevice, replaceRecovery } from "./devices";
 import { installConflictNotice } from "./conflicts";
@@ -20,10 +20,12 @@ import { renameEvent, visiblePath } from "./core/table/path";
 import { TableDisk } from "./tableDisk";
 import { TableSync } from "./tableSync";
 import { type Status, Transport, fetchRecords } from "./transport";
-import { MAX_MARK } from "../../server/src/wire";
+import { MAX_MARK, SHORT_ID_BYTES } from "../../server/src/wire";
 
 type State = Status | "not set up" | "starting";
 type VaultTarget = { host: string; vaultId: string };
+type PendingLeave = VaultTarget & { device: string; proof: string };
+const PENDING_LEAVES = "ownsync-pending-leaves";
 const STATUS_ICON: Record<State, string> = {
 	"not set up": "circle-dashed",
 	starting: "refresh-cw",
@@ -72,6 +74,7 @@ export default class OwnsyncPlugin extends Plugin {
 	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false, skipUpdate: "" };
 	session: Session | null = null;
 	private transitions = Promise.resolve();
+	private leaveReports = Promise.resolve();
 	private lifetime = new AbortController();
 	startupFailed = false;
 	status: State = "not set up";
@@ -168,6 +171,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.registerDomEvent(activeDocument, "visibilitychange", wake);
 		this.registerDomEvent(window, "online", wake);
 		this.registerDomEvent(window, "offline", wake);
+		this.registerDomEvent(window, "online", () => { void this.retryLeaveReports(); });
 		// Presence (cursors, avatars) goes out only while Obsidian is in view: each frame wakes the vault's Durable Object.
 		const viewChanged = () => this.session?.editors.viewChanged();
 		this.registerDomEvent(activeDocument, "visibilitychange", viewChanged);
@@ -183,6 +187,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.registerInterval(window.setInterval(() => void this.refreshNames(), 60 * 60 * 1000));
 		this.app.workspace.onLayoutReady(async () => {
 			await this.restart();
+			void this.retryLeaveReports();
 			if (!this.lifetime.signal.aborted && !this.hasKey() && !this.settings.welcomed) {
 				this.settings.welcomed = true;
 				await this.saveData(this.settings);
@@ -234,7 +239,8 @@ export default class OwnsyncPlugin extends Plugin {
 		const { keys } = session;
 		// Only while caught up, this device's earlier choice, which the Worker keeps if the vault has none yet.
 		const settings = this.snapshotsSynced() ? carryOver(this.settings) : undefined;
-		const json = JSON.stringify({ device: shortId(keys.me.id), name: cleanName(this.settings.deviceName), vault: this.app.vault.getName(), settings });
+		const removedDevice = keys.state.dashboardRemovals?.[0];
+		const json = JSON.stringify({ device: shortId(keys.me.id), name: cleanName(this.settings.deviceName), vault: this.app.vault.getName(), settings, removedDevice });
 		if (json === this.sentNames && Date.now() - this.namesAt < 60 * 60 * 1000) return; // and hourly, for `scoped`
 		const body = new Uint8Array([...(await keys.token()), ...new TextEncoder().encode(json)]);
 		if (session !== this.session) return;
@@ -242,23 +248,28 @@ export default class OwnsyncPlugin extends Plugin {
 		if (res?.status !== 200 || session !== this.session) return;
 		this.sentNames = json;
 		this.namesAt = Date.now();
-		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown };
+		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; removedDevice?: unknown };
+		if (removedDevice && reply.removedDevice === removedDevice) await keys.reportedDashboardRemoval(removedDevice);
+		if (session !== this.session) return;
 		this.vaultSettings = vaultSettings(reply.settings);
 		if (!this.historyBackupOn()) this.session?.historyBackup.discardUploads();
 		this.snapshotSyncEvents.trigger("change"); // a snapshot may be due now
 		this.deviceNames = deviceNames(reply.names);
+		this.leftDevices = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
 		this.offerUpdate(reply);
 	}
 
 	/** Names the devices gave themselves, by short ID, as the Worker last reported them (unverified, like "paired by"). */
 	deviceNames = new Map<string, string>();
+	leftDevices = new Set<string>();
 
-	/** Asks the Worker again, for the Devices list. True if a name changed. */
+
+	/** Asks the Worker again, for the Devices list. True if a name or leave status changed. */
 	async refreshNames(): Promise<boolean> {
-		const before = JSON.stringify([...this.deviceNames]);
+		const before = JSON.stringify([[...this.deviceNames], [...this.leftDevices]]);
 		this.sentNames = "";
 		await this.reportNames().catch(() => {});
-		return JSON.stringify([...this.deviceNames]) !== before;
+		return JSON.stringify([[...this.deviceNames], [...this.leftDevices]]) !== before;
 	}
 
 	/**
@@ -412,7 +423,10 @@ export default class OwnsyncPlugin extends Plugin {
 		const { vault, workspace } = this.app;
 		const store = new IdbStore(`ownsync:${vaultId}`);
 		const problem = (what: string, err: unknown) => this.problem(what, err);
-		const keys = await VaultKeys.open(vaultId, this.ports(store, vaultId), { onAlert: (m) => this.alert(m), onProblem: problem }).catch(async (err) => {
+		const keys = await VaultKeys.open(vaultId, this.ports(store, vaultId), {
+			onAlert: m => this.alert(m), onProblem: problem,
+			onDashboardRemoval: () => { void this.reportNames().catch(() => {}); },
+		}).catch(async (err) => {
 			await store.close();
 			throw err;
 		});
@@ -597,6 +611,9 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private async saveConnection(host: string, vaultId: string): Promise<void> {
+		if (this.settings.host !== host || this.settings.vaultId !== vaultId) {
+			this.deviceNames.clear(); this.leftDevices.clear(); this.sentNames = "";
+		}
 		this.settings = { ...this.settings, host, vaultId, createdHere: this.settings.createdHere === vaultId ? vaultId : "" };
 		await this.saveData(this.settings);
 		await this.restartSession();
@@ -611,7 +628,7 @@ export default class OwnsyncPlugin extends Plugin {
 	leave(target: VaultTarget = this.vaultTarget()): Promise<void> {
 		return this.transition(() => {
 			this.requireVaultTarget(target);
-			return this.leaveSession();
+			return this.leaveSession(target);
 		});
 	}
 
@@ -627,18 +644,83 @@ export default class OwnsyncPlugin extends Plugin {
 		}
 	}
 
-	private async leaveSession(): Promise<void> {
+	private async leaveSession(report?: VaultTarget): Promise<void> {
 		const { vaultId } = this.settings;
+		const sessionKeys = this.session?.keys;
 		await this.stopSession();
 		if (vaultId) {
 			const store = new IdbStore("ownsync:" + vaultId);
-			try { await this.restoreBeforeReset(store, vaultId); } finally { await store.close(); }
+			let pending: PendingLeave | undefined;
+			try {
+				await this.restoreBeforeReset(store, vaultId);
+				if (report) pending = await this.prepareLeaveReport(report, store, sessionKeys);
+			} finally { await store.close(); }
+			if (pending) {
+				try { this.savePendingLeaves([...this.pendingLeaves().filter(p => p.proof !== pending.proof), pending]); }
+				catch { /* Reporting storage must not block a local leave. */ }
+			}
 			await IdbStore.erase("ownsync:" + vaultId);
 			this.app.secretStorage.setSecret(this.ringId(vaultId), "");
 		}
 		this.app.saveLocalStorage("ownsync-owner-code", null);
 		this.problems = [];
 		await this.saveConnection(this.settings.host, "");
+		if (report) void this.retryLeaveReports();
+	}
+
+	private async prepareLeaveReport(target: VaultTarget, store: IdbStore, sessionKeys?: VaultKeys): Promise<PendingLeave | undefined> {
+		try {
+			const keys = sessionKeys ?? (this.hasKey() && await store.get<KeyState>("keys")
+				? await VaultKeys.open(target.vaultId, this.ports(store, target.vaultId)) : undefined);
+			if (!keys) return;
+			const host = new URL(target.host).origin, device = keys.me.id.subarray(0, SHORT_ID_BYTES);
+			if (keys.state.head?.members.some(m => shortId(m.id) === shortId(keys.me.id) && hex(m.id) !== hex(keys.me.id))) return;
+			const proof = await leaveProof(await sha256(await keys.token()), host, keys.vaultId, device);
+			return { host, vaultId: hex(keys.vaultId), device: hex(device), proof: hex(proof) };
+		} catch { /* Device reporting cannot prevent a local leave. */ }
+	}
+
+	private pendingLeaves(): PendingLeave[] {
+		try {
+			const raw: unknown = JSON.parse(this.app.secretStorage.getSecret(PENDING_LEAVES) || "[]");
+			return Array.isArray(raw) ? raw : [];
+		} catch { return []; }
+	}
+
+	private savePendingLeaves(reports: PendingLeave[]): void {
+		this.app.secretStorage.setSecret(PENDING_LEAVES, reports.length ? JSON.stringify(reports) : "");
+	}
+
+	private async isCurrentInstallation(report: PendingLeave): Promise<boolean> {
+		const {host, vaultId} = this.vaultTarget();
+		if (!vaultId || host !== report.host || hex(await vaultIdOf(vaultId)) !== report.vaultId) return false;
+		const matches = (id: Uint8Array) => hex(id.subarray(0, SHORT_ID_BYTES)) === report.device;
+		if (this.session) return matches(this.session.keys.me.id);
+		const store = new IdbStore("ownsync:" + vaultId);
+		try {
+			const state = await store.get<KeyState>("keys");
+			return state ? matches(state.me.id) : this.hasKey();
+		} catch { return true; }
+		finally { await store.close().catch(() => {}); }
+	}
+
+	private retryLeaveReports(): Promise<void> {
+		if (!navigator.onLine || this.lifetime.signal.aborted) return Promise.resolve();
+		this.leaveReports = this.leaveReports.then(async () => {
+			await this.transitions; // A report may already be saved while Leave is still cleaning up locally.
+			if (!navigator.onLine || this.lifetime.signal.aborted) return;
+			for (const report of this.pendingLeaves()) {
+				if (this.lifetime.signal.aborted) return;
+				if (await this.isCurrentInstallation(report)) continue;
+				const body = new Uint8Array([...unhex(report.proof), ...unhex(report.device)]);
+				const response = await requestUrl({ url: `${report.host}/vault/${report.vaultId}/leave`, method: "POST", body: body.buffer, throw: false }).catch(() => null);
+				// The report is finished if accepted, the current vault token has changed, or the vault itself is gone.
+				if (response?.status === 200 || response?.status === 401 || response?.status === 410) {
+					this.savePendingLeaves(this.pendingLeaves().filter(p => p.proof !== report.proof));
+				}
+			}
+		}).catch(() => {});
+		return this.leaveReports;
 	}
 
 	/** Deletes the vault from the server, which stops sync on every device, then leaves it here. Notes stay on every device. */
@@ -704,7 +786,7 @@ export default class OwnsyncPlugin extends Plugin {
 	diagnostics(): string {
 		const { vault } = this.app, notes = vault.getMarkdownFiles().length;
 		const os = Platform.isIosApp ? "iOS" : Platform.isAndroidApp ? "Android" : Platform.isMacOS ? "macOS" : Platform.isWin ? "Windows" : Platform.isLinux ? "Linux" : "other";
-		const devices = this.session?.keys.state.head?.members.length;
+		const devices = this.session?.keys.state.head?.members.filter(member => !this.leftDevices.has(shortId(member.id))).length;
 		return [
 			`Ownsync ${this.manifest.version}`,
 			`Obsidian API ${apiVersion}`,
@@ -861,6 +943,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		const modal = new Modal(this.app);
 		modal.titleEl.setText("Leave this vault?");
 		modal.contentEl.createEl("p", { text: "This device stops syncing and forgets the vault's key. To sync it again, add it from another device. If this is your only device, the copy on your Worker can no longer be opened." });
+		modal.contentEl.createEl("p", { text: "Giving this device away? Remove it from another device instead." });
 		const buttons = modal.contentEl.createDiv({ cls: "modal-button-container" });
 		buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => modal.close());
 		buttons.createEl("button", { text: "Leave", cls: "mod-warning" }).addEventListener("click", () => {
@@ -955,7 +1038,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 			for (const m of head.members) {
 				const row = new Setting(containerEl)
 					.setName(`${label(m.id)}${hex(m.id) === me ? " (this device)" : ""}`)
-					.setDesc(`Paired ${new Date(m.pairedAt).toLocaleString()} by ${hex(m.pairedBy) === hex(m.id) ? "itself" : name(m.pairedBy)}.`);
+					.setDesc(plugin.leftDevices.has(shortId(m.id)) ? "Left this vault." : `Paired ${new Date(m.pairedAt).toLocaleString()} by ${hex(m.pairedBy) === hex(m.id) ? "itself" : name(m.pairedBy)}.`);
 				if (hex(m.id) !== me) row.addButton((b) => b.setButtonText("Remove").onClick(async () => { await removeDevice(plugin, m.id); this.display(); }));
 			}
 		}

@@ -171,7 +171,7 @@ async function setup(token) {
 	};
 	const leave = () => { stop = true; void dashboard(); };
 	// The vault this setup is about: the first one connected since it began.
-	const target = () => (overview?.vaults ?? []).find((v) => !before.has(v.id) && v.devices.length);
+	const target = () => (overview?.vaults ?? []).find((v) => !before.has(v.id) && activeDevices(v).length);
 	// The right side: what the dashboard shows right now.
 	const preview = () => {
 		const vault = target();
@@ -181,15 +181,15 @@ async function setup(token) {
 			return;
 		}
 		live.replaceChildren(h("h3", {}, vaultName(vault)), h("div", { class: "card" },
-			vault.devices.map((d) => deviceRow(d, "appear")),
-			vault.devices.length < 2 ? h("div", { class: "devrow" }, h("span", { class: "ic ghost" }), h("div", { class: "meta" }, "Your phone goes here"), h("span", { class: "label" }, "Next")) : null));
+			activeDevices(vault).map((d) => deviceRow(d, "appear")),
+			activeDevices(vault).length < 2 ? h("div", { class: "devrow" }, h("span", { class: "ic ghost" }), h("div", { class: "meta" }, "Your phone goes here"), h("span", { class: "label" }, "Next")) : null));
 	};
 	// Watches for the vault and devices to arrive, as Obsidian connects.
 	const poll = async () => {
 		while (!stop) {
 			try { overview = await api("/api/overview"); } catch { /* signed out: the next step says so */ }
 			if (!app.contains(pane)) return;
-			const devices = target()?.devices.length ?? 0;
+			const vault = target(), devices = vault ? activeDevices(vault).length : 0;
 			if (devices !== known) { known = devices; go(at); }
 			await sleep(2000);
 		}
@@ -211,7 +211,7 @@ async function setup(token) {
 		},
 		Connect: () => {
 			const connected = target();
-			first ??= connected?.devices[0]?.id ?? null;
+			first ??= connected ? activeDevices(connected)[0]?.id ?? null : null;
 			const box = h("div");
 			const open = action("Open in Obsidian", async () => {
 				const { code, link } = await api("/api/vault-code", {});
@@ -233,8 +233,8 @@ async function setup(token) {
 					another && !connected ? h("button", { class: "btn ghost", onclick: leave }, "Back to dashboard") : null), open.error];
 		},
 		Phone: () => {
-			const vault = target(), two = vault && vault.devices.length > 1;
-			const joined = vault?.devices.find((d) => d.id !== first);
+			const vault = target(), devices = vault ? activeDevices(vault) : [], two = devices.length > 1;
+			const joined = devices.find((d) => d.id !== first);
 			return [h("h2", {}, another ? "Add your phone to it" : "Add your phone"),
 				h("p", { class: "sub" }, "In Obsidian on your computer, in this vault: Settings → Ownsync → Add a device. Scan the code with your phone's camera."),
 				h("ol", { class: "checks" },
@@ -243,7 +243,7 @@ async function setup(token) {
 					stepItem(two ? "done" : "later", "Check both show the same ID", "So you know it's yours")),
 				two ? h("div", { class: "waiting done" }, svg(CHECK, 13, 2.5), h("span", {}, `${joined?.name || joined?.id} joined`)) : h("div", { class: "waiting" }, h("span", { class: "pulse" }), "Waiting for your phone…"),
 				h("div", { class: "grow" }),
-				h("div", { class: "row actions" }, h("button", { class: two ? "btn primary" : "btn", onclick: () => go(step("Done")) }, two ? `Continue with ${plural(vault.devices.length, "device")}` : "Skip for now"))];
+				h("div", { class: "row actions" }, h("button", { class: two ? "btn primary" : "btn", onclick: () => go(step("Done")) }, two ? `Continue with ${plural(devices.length, "device")}` : "Skip for now"))];
 		},
 		Done: () => [
 			h("div", { class: "badge" }, svg(CHECK, 20, 2.5)),
@@ -269,11 +269,12 @@ function deviceRow(d, extra = "", vault = null) {
 	const kind = [shown ? d.id : null, d.mobile ? "Phone" : "Computer", d.notesOnly ? "notes only" : null, d.version ? `Ownsync ${d.version}` : null].filter(Boolean).join(" · ");
 	const name = h("div", { class: `name${shown ? " named" : ""}`, title: vault ? "Click to rename" : null }, shown || d.id);
 	if (vault) name.addEventListener("click", () => rename(name, d.label, d.name || d.id, `/api/vaults/${vault}/devices/${d.id}/label`));
-	const state = d.online
+	const state = d.left ? h("span", { class: "state" }, "Left this vault")
+		: d.online
 		? h("span", { class: "state ok" }, h("span", { class: "dot ok" }), "Online now")
 		: h("span", { class: "state" }, h("span", { class: "dot" }), `Last seen ${ago(d.lastOnline)}`,
 			d.lost ? h("span", { title: "Not seen for 30 days. If it's lost, remove it in Obsidian: Settings → Ownsync → Devices." }, "· lost?") : null);
-	if (d.behind) state.append(" · ", h("a", { href: "obsidian://show-plugin?id=ownsync", title: "Another device runs a newer Ownsync" }, "update"));
+	if (!d.left && d.behind) state.append(" · ", h("a", { href: "obsidian://show-plugin?id=ownsync", title: "Another device runs a newer Ownsync" }, "update"));
 	return h("div", { class: `devrow ${extra}` }, h("span", { class: "ic" }, svg(d.mobile ? PHONE : LAPTOP, 16, 1.75)), h("div", {}, name, h("div", { class: "meta" }, kind)), state);
 }
 
@@ -291,6 +292,7 @@ function rename(el, current, placeholder, path) {
 
 // Named here first, then as Obsidian calls it; else its short ID.
 const vaultName = (v) => v.label || v.name || `Vault ${shortId(v.id)}`;
+const activeDevices = (v) => v.devices.filter((d) => !d.left);
 const lastSync = (devices) => (devices.some((d) => d.online) ? Date.now() : Math.max(0, ...devices.map((d) => d.lastOnline)) || null);
 const sum = (list, f) => list.reduce((n, x) => n + f(x), 0);
 const listed = (items) => new Intl.ListFormat(undefined, { type: "conjunction" }).format(items);
@@ -328,13 +330,13 @@ async function dashboard(page = here.page, vault = here.vault) {
 
 // The vault switcher: this vault and how it syncs; its menu switches vaults or connects another.
 function switcher(v, compact = false) {
-	const sync = v && lastSync(v.devices);
+	const devices = v ? activeDevices(v) : [], sync = lastSync(devices);
 	const menu = h("div", { class: "vmenu", hidden: true },
 		o.vaults.map((x) => h("button", { class: x.id === v?.id ? "on" : "", onclick: () => void dashboard(VAULT_PAGES.includes(here.page) ? here.page : "overview", x.id) }, vaultName(x))),
 		h("button", { onclick: () => void setup(null) }, svg(PLUS, 14), "Connect a vault"));
 	const button = h("button", { class: compact ? "vpm" : "vp", "aria-haspopup": "menu", onclick: (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; } },
 		compact ? [v ? vaultName(v) : "No vaults yet", svg(UPDOWN, 13)]
-			: [h("div", {}, h("b", {}, v ? vaultName(v) : "No vaults yet"), v ? h("small", {}, [plural(v.devices.length, "device"), sync ? `synced ${ago(sync)}` : null].filter(Boolean).join(" · ")) : null), svg(UPDOWN, 14)]);
+			: [h("div", {}, h("b", {}, v ? vaultName(v) : "No vaults yet"), v ? h("small", {}, [plural(devices.length, "device"), sync ? `synced ${ago(sync)}` : null].filter(Boolean).join(" · ")) : null), svg(UPDOWN, 14)]);
 	return h("div", { class: "vswitch" }, button, menu);
 }
 
@@ -344,7 +346,7 @@ function shell(content) {
 	const side = h("aside", { class: "sidebar" },
 		h("div", { class: "brand" }, mark(), "Ownsync"),
 		switcher(v),
-		v ? [nav("overview", GRID, "Overview"), nav("devices", LAPTOP, "Devices", v.devices.length), nav("storage", DISK, "Storage", size(v.bytes))] : null,
+		v ? [nav("overview", GRID, "Overview"), nav("devices", LAPTOP, "Devices", activeDevices(v).length), nav("storage", DISK, "Storage", size(v.bytes))] : null,
 		h("div", { class: "nl" }, "Your Worker"),
 		nav("vaults", LAYERS, "All vaults", o.vaults.length), nav("usage", GAUGE, "Usage"), nav("updates", UPDATE, "Updates", o.version),
 		h("div", { class: "grow" }),
@@ -587,15 +589,15 @@ function review(v, rows, selected) {
 
 const PAGES = {
 	overview: (v, buckets) => {
-		const sync = lastSync(v.devices);
+		const devices = activeDevices(v), sync = lastSync(devices);
 		return [head(vaultName(v), "Overview"), notice(),
-			h("p", { class: "lede" }, h("b", {}, plural(v.devices.length, "device")), ". ", sync ? ["Last sync ", h("b", {}, ago(sync)), "."] : "No device has synced yet.", " ", h("b", {}, size(v.bytes)), " on your Worker."),
+			h("p", { class: "lede" }, h("b", {}, plural(devices.length, "device")), ". ", sync ? ["Last sync ", h("b", {}, ago(sync)), "."] : "No device has synced yet.", " ", h("b", {}, size(v.bytes)), " on your Worker."),
 			sizeBar(v, buckets), deviceCard(v)];
 	},
 	devices: (v) => [head(vaultName(v), "Devices"), h("div", { class: "cols" }, deviceCard(v), connectPanel())],
 	storage: storagePage,
 	vaults: () => {
-		const devices = sum(o.vaults, (v) => v.devices.length);
+		const devices = sum(o.vaults, (v) => activeDevices(v).length);
 		return [head("Your Worker", "All vaults"),
 			h("p", { class: "lede" }, o.vaults.length
 				? [h("b", {}, plural(o.vaults.length, "vault")), " across ", h("b", {}, plural(devices, "device")), ". ", o.lastSync ? ["Last sync ", h("b", {}, ago(o.lastSync)), "."] : "No device has synced yet."]
@@ -605,7 +607,7 @@ const PAGES = {
 					const title = h("div", { class: "name named", title: "Click to rename" }, vaultName(v));
 					title.addEventListener("click", () => rename(title, v.label, v.name || "e.g. Personal", `/api/vaults/${v.id}/label`));
 					return h("div", { class: "devrow" }, h("span", { class: "ic" }, svg(DISK, 16, 1.75)),
-						h("div", {}, title, h("div", { class: "meta" }, [plural(v.devices.length, "device"), size(v.bytes), v.lastActivity ? `changed ${ago(v.lastActivity)}` : null].filter(Boolean).join(" · "))),
+						h("div", {}, title, h("div", { class: "meta" }, [plural(activeDevices(v).length, "device"), size(v.bytes), v.lastActivity ? `changed ${ago(v.lastActivity)}` : null].filter(Boolean).join(" · "))),
 						h("button", { class: "btn small", onclick: () => void dashboard("overview", v.id) }, "Open"));
 				}) : h("div", { class: "empty" }, h("p", { class: "quiet" }, "No vaults yet. Press Connect another vault to connect your first."))),
 				connectPanel())];

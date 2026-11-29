@@ -26,7 +26,7 @@ export interface VaultStats {
 	/** What the vault is called in Obsidian, as a device reported it; empty if none has. */
 	name: string;
 	deleted: boolean;
-	devices: { id: string; name: string; lastOnline: number; online: boolean; version: string; conflicts: number; mobile: boolean; notesOnly: boolean }[];
+	devices: { id: string; name: string; lastOnline: number; online: boolean; version: string; conflicts: number; mobile: boolean; notesOnly: boolean; left: boolean }[];
 	settings: VaultSettings;
 	migrationNeedsWrites?: number;
 	migration?: "legacy" | "complete" | "failedToday";
@@ -426,7 +426,8 @@ export class Dashboard {
 		const live = vaults.filter((v) => v.stats && !v.stats.deleted);
 		const sum = (f: (s: VaultStats) => number) => live.reduce((n, v) => n + f(v.stats!), 0);
 		// Behind the newest version any device of this Worker runs: the closest thing to "an update is out".
-		const versions = live.flatMap((v) => v.stats!.devices.map((d) => d.version)).filter(Boolean);
+		const devices = live.flatMap((v) => v.stats!.devices).filter(d => !d.left);
+		const versions = devices.map((d) => d.version).filter(Boolean);
 		const newest = versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop() ?? "";
 		// The whole Worker's usage, day by day: what Cloudflare's daily limits count.
 		const days = new Map<number, { day: number; requests: number; rows: number }>();
@@ -434,7 +435,6 @@ export class Dashboard {
 			const t = days.get(d.day) ?? { day: d.day, requests: 0, rows: 0 };
 			days.set(d.day, { day: d.day, requests: t.requests + d.requests, rows: t.rows + d.rows });
 		}
-		const devices = live.flatMap((v) => v.stats!.devices);
 		const latest = await this.latest();
 		const labels = new Map(this.sql.exec<{ vault: string; device: string; label: string }>("SELECT vault, device, label FROM device_labels").toArray().map((l) => [`${l.vault}/${l.device}`, l.label]));
 		return {
@@ -456,11 +456,11 @@ export class Dashboard {
 				created: v.created,
 				bytes: v.stats!.bytes,
 				lastActivity: v.stats!.lastActivity,
-				conflicts: Math.max(0, ...v.stats!.devices.map((d) => d.conflicts)),
+				conflicts: Math.max(0, ...v.stats!.devices.filter(d => !d.left).map((d) => d.conflicts)),
 				settings: v.stats!.settings, migration: v.stats!.migration, migrationNeedsWrites: v.stats!.migrationNeedsWrites,
 				snapshots: v.stats!.snapshots ?? [],
 				historyCopies: v.stats!.historyCopies ?? { copies: 0, bytes: 0 },
-				devices: v.stats!.devices.map((d) => ({ ...d, label: labels.get(`${v.id}/${d.id}`) ?? "", behind: !!newest && d.version !== newest && d.version.localeCompare(newest, undefined, { numeric: true }) < 0, lost: !d.online && now - d.lastOnline > LOST_AFTER_MS })),
+				devices: v.stats!.devices.map((d) => ({ ...d, label: labels.get(`${v.id}/${d.id}`) ?? "", behind: !d.left && !!newest && d.version !== newest && d.version.localeCompare(newest, undefined, { numeric: true }) < 0, lost: !d.left && !d.online && now - d.lastOnline > LOST_AFTER_MS })),
 			})),
 			passkeys: this.sql.exec<{ id: string; created: number }>("SELECT id, created FROM passkeys ORDER BY created").toArray().map((p) => ({ ...p, current: p.id === session.passkey })),
 		};

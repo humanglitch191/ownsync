@@ -1,6 +1,7 @@
 import { IDBFactory } from "fake-indexeddb";
 import { HistoryDb } from "../src/historyDb";
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
@@ -209,6 +210,64 @@ for (const action of ["leave", "deleteFromServer"] as const) {
 		});
 	}
 }
+
+test("offline leave clears the replica immediately and retries only the scoped report after rejoining", async t => {
+	const {plugin, app} = sessionHost(t);
+	const id = new Uint8Array(16).fill(7), token = new Uint8Array(32).fill(8);
+	const vaultId = plugin.settings.vaultId, workerId = await vaultIdOf(vaultId), host = plugin.settings.host;
+	const proof = createHmac("sha256", createHash("sha256").update(token).digest())
+		.update(`ownsync/v1/leave\0${host}\0`).update(workerId).update(id.subarray(0, 4)).digest("hex");
+	t.mock.method(VaultKeys, "open", async () => ({vaultId: await vaultIdOf(vaultId), me: {id}, state: {}, token: async () => token}));
+	t.mock.method(Engine.prototype, "start", async () => {});
+	t.mock.method(IdbStore.prototype, "get", async (key: string) => key === "keys" ? {me: {id}} : undefined);
+	t.mock.method(IdbStore.prototype, "list", async () => []);
+	const pendingKey = "ownsync-pending-leaves";
+	const secrets = new Map([["ownsync-ring-" + vaultId, "ring"]]);
+	let eraseBlocked = true;
+	const erase = t.mock.method(IdbStore, "erase", async () => {
+		assert.ok(secrets.get(pendingKey), "persist the retryable report before erasing the account");
+		if (eraseBlocked) throw new Error("replica busy");
+	});
+	Object.assign(app.secretStorage, {getSecret: (key: string) => secrets.get(key) ?? "", setSecret: (key: string, value: string) => { secrets.set(key, value); }});
+	let online = false, requestStatus = 503;
+	const request = t.mock.method(obsidian, "requestUrl", async () => ({status: requestStatus}));
+	const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator")!;
+	Object.defineProperty(globalThis, "navigator", {configurable:true, value: { get onLine() { return online; } }});
+	t.after(() => Object.defineProperty(globalThis, "navigator", navigatorDescriptor));
+	try {
+		await plugin.restart();
+		await assert.rejects(plugin.leave(), /replica busy/);
+		online = true;
+		await plugin["retryLeaveReports"]();
+		assert.equal(request.mock.callCount(), 0, "a failed local Leave must not report a still-configured installation");
+		assert.equal(secrets.get("ownsync-ring-" + vaultId), "ring");
+		eraseBlocked = false;
+		online = false;
+		await plugin.leave();
+		assert.equal(request.mock.callCount(), 0);
+		assert.deepEqual(erase.mock.calls[0]?.arguments, ["ownsync:" + vaultId]);
+		assert.equal(secrets.get("ownsync-ring-" + vaultId), "");
+		assert.equal(plugin.settings.vaultId, "");
+		const saved = [{host, vaultId:hex(workerId), device:hex(id.subarray(0, 4)), proof}];
+		assert.deepEqual(JSON.parse(secrets.get(pendingKey) ?? "null"), saved);
+		plugin.settings.host = "https://other.example";
+		plugin.settings.vaultId = "another-vault";
+		online = true;
+		await plugin["retryLeaveReports"]();
+		assert.deepEqual(JSON.parse(secrets.get(pendingKey) ?? "null"), saved);
+		requestStatus = 200;
+		await plugin["retryLeaveReports"]();
+		assert.equal(request.mock.callCount(), 2);
+		for (const call of request.mock.calls) {
+			const [raw] = call.arguments;
+			const req = raw as {url:string; method:string; body:ArrayBuffer};
+			assert.equal(req.url, `${host}/vault/${hex(workerId)}/leave`);
+			assert.equal(req.method, "POST");
+			assert.equal(hex(new Uint8Array(req.body)), proof + hex(id.subarray(0, 4)));
+		}
+		assert.equal(secrets.get(pendingKey), "");
+	} finally { await plugin.onunload(); }
+});
 
 for (const last of ["disk reconciliation", "editor reload"]) {
 	test("a visible editor binds after " + last + " resolves a save mismatch", async t => {

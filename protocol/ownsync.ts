@@ -1,7 +1,7 @@
 // Ownsync protocol v1, reference implementation of docs/PROTOCOL.md.
 // Web platform APIs, so the same file runs in Node, Obsidian desktop and iOS.
 
-const subtle = globalThis.crypto.subtle;
+const subtle = crypto.subtle;
 const te = new TextEncoder();
 
 export const VERSION = 1;
@@ -52,7 +52,7 @@ export const sha256 = async (b: Uint8Array) => new Uint8Array(await subtle.diges
 
 /** What the dashboard sends for the setup key (POST /api/setup): the key bound to the Worker's origin, never the key. */
 export const setupProof = async (origin: string, setupKey: string) => hex(await sha256(new TextEncoder().encode(`ownsync-setup\n${origin}\n${setupKey}`)));
-export const randomBytes = (n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+export const randomBytes = (n: number) => crypto.getRandomValues(new Uint8Array(n));
 
 async function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array): Promise<Uint8Array> {
 	const k = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
@@ -95,6 +95,9 @@ export async function generateKeyPair(): Promise<{ d: Uint8Array; pub: Uint8Arra
 export const sealKey = (vmk: Uint8Array, vaultId: Uint8Array, deviceId: Uint8Array) => hkdf(vmk, vaultId, label("seal", deviceId));
 export const nameKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("name"));
 export const authToken = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("auth"));
+/** A proof for one installation's leave report, derived from the Worker's existing token verifier. */
+export const leaveProof = (tokenHash: Uint8Array, origin: string, vaultId: Uint8Array, device: Uint8Array) =>
+	hmac(tokenHash, label("leave\0", te.encode(origin + "\0"), vaultId, device));
 export const memberKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("member"));
 const keyringKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("keyring"));
 

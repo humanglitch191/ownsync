@@ -68,6 +68,17 @@ async function forge(vmk: Uint8Array, r: Omit<P.MemberRecord, "vaultId">, wraps:
 const seal = (k: VaultKeys, text: string) => P.sealEnvelope({ vmk: k.vmk, vaultId, docId: DOC, kind: P.KIND.update, epoch: k.epoch, deviceId: k.me.id, plaintext: te(text) });
 const opens = async (env: Uint8Array, k: VaultKeys) => new TextDecoder().decode((await P.openEnvelope(env, vaultId, DOC, k.keyFor)).plaintext);
 
+test("the dashboard removal is queued only after the selected rotation is accepted", async () => {
+	const {log, devs: [a, b, c]} = await vault(3);
+	const id = b!.keys.me.id, reported = P.hex(id.subarray(0, 4)).toUpperCase();
+	await a!.keys.remove(id);
+	assert.equal(a!.keys.state.dashboardRemovals?.length ?? 0, 0);
+	await settle(log, [a!, b!, c!]);
+	assert.deepEqual(a!.keys.state.dashboardRemovals, [reported]);
+	assert.equal(c!.keys.state.dashboardRemovals?.length ?? 0, 0);
+	assert.ok(a!.keys.state.head!.members.some(m => P.hex(m.id) === P.hex(c!.keys.me.id)));
+});
+
 test("a new vault's first record, then each paired device adds itself, and the pairing device expects it", async () => {
 	const { log, devs: [a, b] } = await vault(2);
 	assert.deepEqual(ids(a!.keys), [P.hex(a!.keys.me.id), P.hex(b!.keys.me.id)]);
