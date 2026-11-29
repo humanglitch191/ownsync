@@ -19,6 +19,34 @@ test("suffix uses the name key, labelled raw hash, and a big endian retry counte
 	}
 });
 
+test("oversized attachments stay local and report their path on startup and after a change", async () => {
+	const w = new WorkerModel(), a = await client(w);
+	a.i.maxFileSize = 3;
+	const problems: [string, string][] = [];
+	a.i.problem = (path, error) => problems.push([path, String(error)]);
+	a.disk.edit("startup.bin", "large");
+	a.disk.edit(".excluded.bin", "large");
+	a.disk.edit("changed.bin", "fit");
+	await a.plan({kind: "startup"});
+	await a.settle();
+	assert.deepEqual(problems.map(([path]) => path), ["startup.bin"]);
+	assert.match(problems[0]![1], /size limit.*stays on this device/i);
+	assert.deepEqual(w.live().map(row => row.path), ["changed.bin"]);
+	assert.equal(a.disk.text("startup.bin"), "large");
+	assert.equal(a.disk.reads, 2); // only the file at the size limit was read and staged
+	a.disk.edit("changed.bin", "now large");
+	await a.plan({kind: "changed", path: "changed.bin"});
+	await a.settle();
+	assert.deepEqual(problems.map(([path]) => path), ["startup.bin", "changed.bin"]);
+	assert.equal(a.disk.text("changed.bin"), "now large");
+	assert.equal(dec.decode(w.content(w.live()[0]!.bytes)), "fit");
+	assert.equal((await a.pending()).length, 0);
+	a.disk.edit("changed.bin", "new");
+	await a.plan({kind: "changed", path: "changed.bin"});
+	await a.settle();
+	assert.equal(dec.decode(w.content(w.live()[0]!.bytes)), "new");
+});
+
 test("pending edits survive restart, ack before catch-up, and a second save", async () => {
 	const {a,w,file} = await pair();
 	a.disk.edit("x.bin","B"); await a.plan();

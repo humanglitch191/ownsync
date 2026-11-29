@@ -34,6 +34,8 @@ export interface DiskPort {
 const included = (i: DiskInputs, p: string) => i.attachments && !p.endsWith(".md") && i.allowed(p);
 
 const under = (path: string, root: string) => path === root || path.startsWith(root + "/");
+// Each attachment session reports a path once while it remains over the limit.
+const reportedOversized = new WeakMap<DiskInputs, Set<string>>();
 
 async function observe(disk: DiskPort, i: DiskInputs, stat: DiskFile, cached?: Observation): Promise<Observation> {
 	if (stat.size > i.maxFileSize) return stat;
@@ -51,8 +53,16 @@ async function inventory(s: State, disk: DiskPort, i: DiskInputs, event: Event) 
 	if ("path" in event) cache.delete(event.path);
 	if (event.kind === "renamed") for (const path of cache.keys()) if (under(path, event.from) || under(path, event.to)) cache.delete(path);
 	const view = new Map<string, Observation>();
-	for (const stat of await disk.list()) if (included(i, stat.path))
+	const oversized = new Set<string>(), reported = reportedOversized.get(i);
+	for (const stat of await disk.list()) if (included(i, stat.path)) {
+		if (i.problem && stat.size > i.maxFileSize) {
+			oversized.add(stat.path);
+			if (!reported?.has(stat.path)) i.problem(stat.path, new Error("Attachment exceeds the size limit and stays on this device."));
+		}
 		view.set(stat.path, await observe(disk, i, stat, cache.get(stat.path)));
+	}
+	if (oversized.size) reportedOversized.set(i, oversized);
+	else reportedOversized.delete(i);
 	// The stat belongs to these observed bytes, even when no row or agreement exists yet.
 	for (const path of cache.keys()) if (!view.get(path)?.hash) cache.delete(path);
 	for (const [path, obs] of view) if (obs.hash !== undefined) cache.set(path, obs);
