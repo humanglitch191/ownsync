@@ -66,6 +66,7 @@ export class Transport {
 	private attempts = 0;
 	private retry: number | null = null;
 	private tags = new Map<string, Promise<Uint8Array>>(); // "<epoch>:<document>" → tag
+	private sentTable = false;
 	private authed = false; // this socket has said hello
 	private batch: Stored[] = []; // records arriving, until the end marker
 	private offered = -1; // number of the record last offered to the Worker on this socket
@@ -95,7 +96,7 @@ export class Transport {
 		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?multipart&deviceUpdates");
 		ws.binaryType = "arraybuffer";
 		this.ws = ws;
-		this.authed = false; this.engineConnected = false; this.switched = false;
+		this.authed = false; this.sentTable = false; this.engineConnected = false; this.switched = false;
 		this.blockedBy = undefined; this.deferredLarge.clear(); this.announcedWait.clear();
 		this.batch = []; this.textCaughtUp = false; this.multipart = undefined; this.incoming = undefined;
 		this.held = []; // the engine sends what it still needs again on the new connection
@@ -220,7 +221,7 @@ export class Transport {
 		this.waiting?.reject(new Error("Attachment connection closed")); this.waiting = undefined;
 		this.stopGenesis?.(); this.stopGenesis = undefined;
 		void this.engine.disconnected();
-		if (code === CLOSE.updateNeeded) {
+		if (code === CLOSE.updateNeeded && this.sentTable) {
 			this.wanted = false;
 			return this.set("update needed");
 		}
@@ -484,8 +485,11 @@ export class Transport {
 			// The owner code goes along only when this device is creating the vault (see main.ts).
 			ws.send(encodeClient(this.opts.owner ? { t: "hello", token, owner: unhex(this.opts.owner) } : { t: "hello", token }));
 			this.set("catching up");
-			if (capable) { ws.send(encodeClient({t:"table"})); this.report(true); }
-			else this.opts.onProblem?.("migration",new Error("Vault sync is waiting for a Worker update. " + WORKER_AUTO_UPDATE));
+			if (capable) {
+				ws.send(encodeClient({t:"table"}));
+				this.sentTable = true;
+				this.report(true);
+			} else this.opts.onProblem?.("migration",new Error("Vault sync is waiting for a Worker update. " + WORKER_AUTO_UPDATE));
 		}
 		this.offer();
 		if (this.keys.epoch !== priorEpoch) this.opts.attachments.noteWork();

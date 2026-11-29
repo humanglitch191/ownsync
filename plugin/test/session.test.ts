@@ -503,6 +503,28 @@ test("switching to reading removes live cursor and typing handlers from the reta
 	} finally { await plugin.onunload(); note.destroy(); }
 });
 
+test("a failed capability probe followed by 4005 leaves the connection retryable", async t => {
+	const {plugin} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	await plugin.restart();
+	const {transport} = plugin.session!;
+	Object.assign(transport["keys"], {receive: async () => {}});
+	Object.assign(transport["opts"], {tableCapable: async () => false, onProblem() {}});
+	const frames: string[] = [];
+	const {decodeClient} = load<typeof import("../../server/src/wire")>("../../server/src/wire.ts");
+	const socket = {send: (data: Uint8Array) => frames.push(decodeClient(data).t)} as unknown as WebSocket;
+	try {
+		transport["ws"] = socket;
+		transport["wanted"] = true;
+		await transport["records"](socket);
+		assert.deepEqual(frames, ["hello"]);
+		transport["closed"](socket, 4005);
+		assert.equal(transport.status, "offline");
+		assert.equal(transport["wanted"], true);
+		assert.ok(transport["retry"], "the existing reconnect backoff retries the probe");
+	} finally { await plugin.onunload(); }
+});
+
 test("a Worker refusal on 4005 offers the plugin update and stops reconnecting", async t => {
 	const {plugin} = sessionHost(t);
 	t.mock.method(Engine.prototype, "start", async () => {});
@@ -523,8 +545,11 @@ test("a Worker refusal on 4005 offers the plugin update and stops reconnecting",
 	Reflect.deleteProperty(plugin, "setStatus");
 	Object.assign(plugin, {ribbonEl: {setAttribute() {}}, statusEl: {setText() {}}});
 	try {
-		const socket = {} as WebSocket;
+		const socket = {send() {}} as unknown as WebSocket;
+		Object.assign(transport["keys"], {receive: async () => {}});
+		Object.assign(transport["opts"], {tableCapable: async () => true, conflicts: () => 0});
 		transport["ws"] = socket;
+		await transport["records"](socket);
 		transport["wanted"] = true;
 		transport["closed"](socket, 4005);
 		assert.match(plugin.describe(), /Update needed/);
