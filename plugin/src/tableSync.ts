@@ -21,7 +21,7 @@ class ExcludedRow extends Error {}
 
 type TrustedRow = Row | NoteRow;
 type Reseal = { req: string; row: TrustedRow; epoch: number };
-type WaitingRow = { seq: number; pathkey: string; deleted: number | null; conflictingSeal?: true };
+type WaitingRow = { seq: number; pathkey: string; deleted: number | null; conflictingSeal?: string | true };
 function proposedNote(doc: string, p: NoteRequest, seq: number, deleted: number | null): NoteRow {
 	const deletion = p.action === "del" && p.change.t === "del" ? p.change : undefined;
 	return { kind: "note", id: doc, file: p.file, path: p.path, seq, deleted,
@@ -44,6 +44,7 @@ export class TableSync {
 	private observedNotePaths = new Map<string, string>(); // path key to a local name, only while rows are withheld
 	private reservedNotes = new Set<string>();
 	private reportedWaiting = 0;
+	private waitingForReseal = 0;
 	private scanEpoch?: number;
 	private candidates = new Set<string>();
 	private resealRetry?: ReturnType<typeof setTimeout>;
@@ -132,7 +133,7 @@ export class TableSync {
 		return { kind, path, id, epoch: opened.epoch, ...(vector === undefined ? {} : { vector }), ...(snapshot === undefined ? {} : { snapshot }), seq: f.seq, file: hex(f.file), deleted: f.deleted };
 	}
 
-	private async openRow(f: AttachmentRow): Promise<Row | "conflictingSeal" | undefined> {
+	private async openRow(f: AttachmentRow): Promise<Row | { conflictingPath: string } | undefined> {
 		if (f.version === null) throw new Error("Expected an attachment row");
 		const opened = await openEnvelope(f.record, this.keys.vaultId, f.file, this.keys.keyFor);
 		if (opened.kind !== KIND.attachmentRecord) throw new Error("Invalid attachment envelope kind");
@@ -146,7 +147,7 @@ export class TableSync {
 			|| hex(await this.version(bytes)) !== hex(f.version)) throw new Error("Invalid attachment record");
 		if (deleted === undefined && !this.keys.recovering) return;
 		if (deleted !== undefined && typeof deleted !== "boolean") throw new Error("Couldn’t confirm whether an attachment was deleted.");
-		if (deleted !== undefined && deleted !== (f.deleted !== null)) return "conflictingSeal";
+		if (deleted !== undefined && deleted !== (f.deleted !== null)) return { conflictingPath: path };
 		return { path, bytes, mtime, epoch: deleted === undefined ? undefined : opened.epoch, file: hex(f.file), seq: f.seq, deleted: f.deleted };
 	}
 	private request(f: ClientFrame, matches: (f: ServerFrame) => boolean) {
@@ -196,8 +197,9 @@ export class TableSync {
 		const device = await TableDevice.open(this.store);
 		this.initialized = !!await this.store.get("table/initialized");
 		for (const [key, row] of await this.store.list<WaitingRow>("table/waiting/")) {
-			this.indexWaiting(key.slice("table/waiting/".length), row);
-			if (row.conflictingSeal) this.reportConflictingSeal(row.seq);
+			const file = key.slice("table/waiting/".length);
+			this.indexWaiting(file, row);
+			if (row.conflictingSeal) this.reportConflictingSeal(typeof row.conflictingSeal === "string" ? row.conflictingSeal : device.latest(file)?.path ?? file);
 		}
 		await this.refreshReservations();
 		this.device = device;
@@ -230,12 +232,14 @@ export class TableSync {
 		if (old) {
 			const holders = this.waitingKeys.get(old.pathkey)!;
 			holders.delete(file);
+			if (!old.conflictingSeal) this.waitingForReseal--;
 			if (!holders.size) this.waitingKeys.delete(old.pathkey);
 			this.waiting.delete(file);
 		}
 		if (row) {
 			this.waiting.set(file, row);
 			const holders = this.waitingKeys.get(row.pathkey) ?? new Set<string>();
+			if (!row.conflictingSeal) this.waitingForReseal++;
 			holders.add(file); this.waitingKeys.set(row.pathkey, holders);
 		}
 	}
@@ -267,32 +271,32 @@ export class TableSync {
 		}
 		this.reportWaiting();
 	}
-	private reportConflictingSeal(seq: number) {
-		this.problem("attachment sync", new Error(`Couldn’t confirm whether an attachment was deleted (change ${seq}). Its last verified copy stays in place. Other files keep syncing.`));
+	private reportConflictingSeal(path: string) {
+		this.problem("attachment sync", new Error(`Couldn’t confirm whether “${path}” was deleted. Local changes to this attachment stay on this device. Other files keep syncing.`));
 	}
 	private reportWaiting() {
-		if (!this.synced || this.reportedWaiting === this.waiting.size) return;
-		this.reportedWaiting = this.waiting.size;
+		if (!this.synced || this.reportedWaiting === this.waitingForReseal) return;
+		this.reportedWaiting = this.waitingForReseal;
 		this.waitingNotice?.(this.reportedWaiting);
 	}
 	private async readFrame(frame: AttachmentRow) {
 		const epoch = parseHeader(frame.record).epoch;
 		if (epoch > this.keys.epoch) throw new Error("Unknown file record epoch");
-		let conflictingSeal = false;
+		let conflictingPath: string | undefined;
 		if (epoch === this.keys.epoch || this.keys.recovering) {
 			const row = frame.version === null ? await this.openNote(frame) : await this.openRow(frame);
-			if (row === "conflictingSeal") conflictingSeal = true;
+			if (row && "conflictingPath" in row) conflictingPath = row.conflictingPath;
 			else if (row && (epoch === this.keys.epoch || this.keys.recovering)) return row;
 		}
 		const file = hex(frame.file), prior = this.waiting.get(file);
 		const applied = this.applied(file);
-		if (applied && (applied.seq > frame.seq || (applied.seq === frame.seq && !conflictingSeal))) {
+		if (applied && (applied.seq > frame.seq || (applied.seq === frame.seq && !conflictingPath))) {
 			if (applied.seq === frame.seq && applied.epoch !== this.keys.epoch) this.candidates.add(file);
 			return;
 		}
-		if (!prior || prior.seq < frame.seq || (prior.seq === frame.seq && conflictingSeal && !prior.conflictingSeal)) {
-			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted, ...(conflictingSeal ? { conflictingSeal: true as const } : {}) };
-			if (conflictingSeal) this.reportConflictingSeal(frame.seq);
+		if (!prior || prior.seq < frame.seq || (prior.seq === frame.seq && conflictingPath && (prior.conflictingSeal === true || !prior.conflictingSeal))) {
+			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted, ...(conflictingPath ? { conflictingSeal: conflictingPath } : {}) };
+			if (conflictingPath) this.reportConflictingSeal(conflictingPath);
 			await this.store.commit(new Map([["table/waiting/" + file, row]]), []);
 			this.indexWaiting(file, row);
 			if (applied || this.device!.proposal(file) || this.notes.state?.filesToDocs.has(file)) this.candidates.add(file);

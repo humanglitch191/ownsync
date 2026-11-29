@@ -321,13 +321,16 @@ test("a mismatched attachment tombstone reserves its path while later rows catch
 	assert.equal((await a.store.list("table/latest/")).length, 0);
 	assert.equal((await a.store.list("table/pending/")).length, 0);
 	assert.equal((await a.store.list("table/waiting/")).length, 1);
+	assert.ok(a.problems.some(message => message.includes(attachment.path)), "identify the attachment with the conflicting deletion");
+	assert.deepEqual(a.notices, [], "quarantine cannot be repaired by a waiting device");
 	assert.deepEqual(worker.requests, []);
 	a.sync.disconnect();
 	const restarted = replica(a.store, a.disk, true);
 	await worker.connect(restarted.sync);
 	assert.deepEqual(worker.requests, []);
 	assert.equal(await restarted.sync.connect(worker.ask, true), note.seq);
-	assert.match(restarted.problems.join(" "), /couldn.t confirm whether an attachment was deleted/i);
+	assert.ok(restarted.problems.some(message => message.includes(attachment.path)));
+	assert.deepEqual(restarted.notices, []);
 });
 
 test("a hidden rename accepted by an older Worker clears its claim without sending a visible deletion", async () => {
