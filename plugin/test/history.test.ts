@@ -120,3 +120,16 @@ test("the restore diff caps line count, table size and text size while allowing 
 		added: 1, removed: 1, changes: [{ type: "removed", text: "old" }, { type: "added", text: "new" }],
 	});
 });
+
+test("folder restore includes descendants, preserves neighbouring folders, and reports each failed file", async () => {
+	const { deletedFolders, restoreFolder } = await import("../src/historyRules");
+	const paths = ["Work/A.md", "Work/Plans/B.md", "Work/chart.png", "Working/C.md", "Root.md"];
+	const selected = deletedFolders(paths.map(path => ({path}))).get("Work")!;
+	const called: string[] = [];
+	const result = await restoreFolder(selected, async ({path}) => {
+		called.push(path);
+		if (path.endsWith("B.md")) throw new Error("File unavailable.");
+	});
+	assert.deepEqual(called, paths.slice(0, 3));
+	assert.deepEqual(result, {completed: 2, failed: [{path: "Work/Plans/B.md", reason: "File unavailable."}]});
+});

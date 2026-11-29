@@ -8,7 +8,7 @@ import { ySyncAnnotation, ySyncFacet } from "y-codemirror.next";
 import { type Doc, type Transaction as YTransaction, UndoManager } from "yjs";
 import type { createHistoryBackup } from "./historyBackup";
 import { HistoryDb, type Entry, type Sample } from "./historyDb";
-import { MAX_BYTES, belongsToNote, deletedWhenLabel, diffLines, keepCopies, mergeCopies, restoreDeletedPrompt, restorePath, whenLabels } from "./historyRules";
+import { MAX_BYTES, belongsToNote, deletedFolders, deletedWhenLabel, diffLines, keepCopies, mergeCopies, restoreDeletedPrompt, restoreFolder, restorePath, whenLabels } from "./historyRules";
 
 interface DeletedNotesEngine {
 	deletedNotes(): Promise<{ id: string; path: string; deletedAt?: number; deletionSeq?: number }[]>;
@@ -401,7 +401,7 @@ interface RestoreAction {
 	prompt(): string | Promise<string>;
 	/** The text the restore replaces, for a line comparison. Restoring a deleted note replaces nothing. */
 	compare?(): Promise<string | undefined>;
-	apply(copy: string, current: string | undefined): Promise<void>;
+	apply(copy: string, current: string | undefined): Promise<string | void>;
 }
 
 interface HistoryRow {
@@ -410,6 +410,8 @@ interface HistoryRow {
 	read(): Promise<string | undefined>;
 	restore?: RestoreAction;
 }
+
+type DeletedRow = HistoryRow & {path: string; restore: RestoreAction};
 
 function showComparison(preview: HTMLElement, current: string, copy: string): string {
 	const diff = diffLines(current, copy);
@@ -447,22 +449,24 @@ class HistoryModal extends Modal {
 		if (file) return this.showNote(file);
 		const lead = engine && this.contentEl.createEl("p", { text: "This list is the same on every device.", cls: "ownsync-lead" });
 		const status = this.contentEl.createEl("p", { text: "Loading…", cls: "ownsync-quiet", attr: { role: "status" } });
-		let rows: HistoryRow[] = [];
+		let rows: DeletedRow[] = [];
 		try {
 			if (engine) {
 				const entries = await engine.deletedNotes();
 				const now = Date.now();
-				rows = [...entries].sort((a, b) => (b.deletedAt ?? -Infinity) - (a.deletedAt ?? -Infinity)).map((entry): HistoryRow => entry.path.endsWith(".md") ? {
+				rows = [...entries].sort((a, b) => (b.deletedAt ?? -Infinity) - (a.deletedAt ?? -Infinity)).map((entry): DeletedRow => entry.path.endsWith(".md") ? {
+					path: entry.path,
 					label: `${entry.path} (${deletedWhenLabel(entry.deletedAt, now)})`,
 					read: () => engine.deletedText(entry.id),
 					restore: this.deletedRestore(entry.path, async () => {
 						if (this.plugin.engine?.() !== engine) throw new Error("Reopen Recently deleted notes and try again.");
 						const path = await engine.restoreDeleted(entry.id, undefined, entry.deletionSeq);
 						if (!path) throw new Error("This deletion is no longer available. Reopen Recently deleted notes.");
-						say(entry.deletionSeq === undefined ? `Restored ${path}.` : `Restore requested for ${path}.`);
+						return entry.deletionSeq === undefined ? `Restored ${path}.` : `Restore requested for ${path}.`;
 					}),
 				} : {
 					// An attachment: Clean up may have removed its content, which only the Worker can say.
+					path: entry.path,
 					label: `${entry.path} (${deletedWhenLabel(entry.deletedAt, now)})`,
 					read: async () => "An attachment. Restoring brings its file back.",
 					restore: Object.assign(this.deletedRestore(entry.path, async () => {
@@ -471,7 +475,7 @@ class HistoryModal extends Modal {
 						if (result === "gone") throw new Error("Its file is no longer stored.");
 						if (result === "offline") throw new Error("Ownsync needs to be connected to your Worker for that. Try again once it has synced.");
 						if (!result) throw new Error("This deletion is no longer available. Reopen Recently deleted notes.");
-						say(`Restored ${result}.`);
+						return `Restored ${result}.`;
 					}), { what: "the attachment" }),
 				});
 			} else {
@@ -489,7 +493,45 @@ class HistoryModal extends Modal {
 			if (!this.showing) return;
 			status.setText("Couldn't load recently deleted notes.");
 		}
-		if (rows.length) this.showEntries()(rows);
+		if (rows.length) {
+			this.folderActions(rows);
+			this.showEntries()(rows);
+		}
+	}
+
+	private folderActions(rows: DeletedRow[]): void {
+		const groups = deletedFolders(rows);
+		const controls = this.contentEl.createDiv({ cls: "ownsync-history-actions" });
+		const folder = controls.createEl("select", { attr: { "aria-label": "Folder to restore" } });
+		for (const path of [...groups.keys()].sort()) folder.createEl("option", { value: path, text: path || "Whole vault" });
+		const button = controls.createEl("button");
+		const label = () => { button.setText(`Restore all ${groups.get(folder.value)!.length}`); };
+		folder.onchange = label;
+		label();
+		button.onclick = () => {
+			const entries = groups.get(folder.value)!;
+			const name = folder.value || "the whole vault";
+			this.confirm(button, `Restore files from ${name}?`, `Restore all ${entries.length}`,
+				"Files in subfolders are included. Existing files keep their names and contents.", async () => {
+					const result = await restoreFolder(entries, async row => {
+						const text = await row.read();
+						if (text === undefined) throw new Error("This copy is no longer available.");
+						await row.restore.prompt();
+						await row.restore.apply(text, undefined);
+					});
+					const summary = `Restore requested for ${result.completed} of ${entries.length} files.`;
+					if (!this.showing) { say(summary); return; }
+					this.contentEl.empty();
+					await this.onOpen();
+					if (!this.showing) { say(summary); return; }
+					const report = this.contentEl.createDiv({ attr: { role: "status" } });
+					report.createEl("p", { text: summary });
+					if (result.failed.length) {
+						const list = report.createEl("ul");
+						for (const {path, reason} of result.failed) list.createEl("li", { text: `${path} — ${reason}` });
+					}
+				}, false);
+		};
 	}
 
 	private async showNote(file: TFile): Promise<void> {
@@ -566,9 +608,10 @@ class HistoryModal extends Modal {
 		};
 	}
 
-	private localDeletedRow(entry: Entry, now: number): HistoryRow {
+	private localDeletedRow(entry: Entry, now: number): DeletedRow {
 		const read = () => this.history.text(entry);
 		return {
+			path: entry.path,
 			label: `${entry.path} (${deletedWhenLabel(entry.time, now)})`,
 			read,
 			restore: this.deletedRestore(entry.path, (text) => this.restoreLocalDeleted(entry, text)),
@@ -576,7 +619,7 @@ class HistoryModal extends Modal {
 	}
 
 	// A deleted note never replaces the note now at its path, so there is nothing to compare: say where it goes instead.
-	private deletedRestore(path: string, apply: (text: string) => Promise<void>): RestoreAction {
+	private deletedRestore(path: string, apply: (text: string) => Promise<string>): RestoreAction {
 		const target = () => restorePath(path, (to) => this.app.vault.adapter.exists(to));
 		let shown: string | undefined;
 		return {
@@ -584,7 +627,7 @@ class HistoryModal extends Modal {
 			prompt: async () => restoreDeletedPrompt(path, shown = await target()),
 			apply: async (text) => {
 				if (await target() !== shown) throw new Error("Another note took this name. Select the note again to review it.");
-				await apply(text);
+				return apply(text);
 			},
 		};
 	}
@@ -626,7 +669,8 @@ class HistoryModal extends Modal {
 					restore.disabled = false;
 					restore.onclick = () => this.confirm(restore, action.title ?? "Restore this copy?", "Restore", prompt, () => this.restore(async () => {
 						if (await entry.read() !== text) throw new Error("This copy is no longer available.");
-						await action.apply(text, current);
+						const message = await action.apply(text, current);
+						if (message) say(message);
 					}, action.what), !!this.file);
 				}
 			} catch {
@@ -683,7 +727,7 @@ class HistoryModal extends Modal {
 		}
 	}
 
-	private async restoreLocalDeleted(entry: Entry, text: string): Promise<void> {
+	private async restoreLocalDeleted(entry: Entry, text: string): Promise<string> {
 		const { vault } = this.app;
 		const folder = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/")));
 		if (folder && !vault.getFolderByPath(folder)) {
@@ -692,7 +736,7 @@ class HistoryModal extends Modal {
 		const path = await restorePath(entry.path, (to) => vault.adapter.exists(to));
 		await vault.create(path, text);
 		await this.history.forget(entry);
-		say(`Restored ${path}.`);
+		return `Restored ${path}.`;
 	}
 
 	onClose(): void {

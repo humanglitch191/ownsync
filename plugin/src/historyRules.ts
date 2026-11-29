@@ -150,3 +150,32 @@ export function deletedWhenLabel(time: number | undefined, now: number): string 
 	if (hours < 24) return relativeTime.format(-hours, "hour");
 	return relativeTime.format(-Math.floor(hours / 24), "day");
 }
+
+/** An ancestor folder includes the deleted files under its subfolders. */
+export function deletedFolders<T extends {path: string}>(entries: T[]): Map<string, T[]> {
+	const folders = new Map<string, T[]>();
+	for (const entry of entries) {
+		let folder = entry.path;
+		do {
+			folder = folder.slice(0, Math.max(0, folder.lastIndexOf("/")));
+			const group = folders.get(folder);
+			if (group) group.push(entry);
+			else folders.set(folder, [entry]);
+		} while (folder);
+	}
+	return folders;
+}
+
+export async function restoreFolder<T extends {path: string}>(entries: T[], restore: (entry: T) => Promise<void>) {
+	let completed = 0;
+	const failed: {path: string; reason: string}[] = [];
+	for (const entry of entries) {
+		try {
+			await restore(entry);
+			completed++;
+		} catch (err) {
+			failed.push({path: entry.path, reason: err instanceof Error ? err.message : "Couldn't restore this file."});
+		}
+	}
+	return {completed, failed};
+}
