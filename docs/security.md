@@ -21,7 +21,7 @@ Names are stored on your Worker as they are: the vault's name and your device na
 
 It can hold back or replay old edits, but it can't forge or change one: every edit is authenticated with the vault key.
 
-Once your devices learn of a removal, they accept file names, versions and deletions sealed with the current key. Remaining devices re-seal the files they already knew. A newly paired device may have to wait for one of them to connect. On upgrade from 0.2.6 an existing device also confirms whether each attachment it knew was deleted.
+Once devices running 0.2.7 or later learn of a removal, they accept file names, versions and deletions sealed with the current key. Remaining upgraded devices re-seal the files they already knew when connected to an upgraded Worker. A device still running 0.2.6 does not perform this check or re-seal. Upgrading later cannot establish when it accepted a cached file record. A newly paired device may have to wait for one of them to connect. On upgrade from 0.2.6 an existing device also confirms whether each attachment it knew was deleted.
 
 **Recovery limit.** Recovering with the recovery code accepts file records sealed with older keys. For 0.2.6 attachments, recovery also trusts the Worker's deletion flag. A removed device working with a hostile Worker could forge file changes during recovery. A Worker that hides a rotation from a device can also give it forged old-key changes before it learns of the removal.
 
