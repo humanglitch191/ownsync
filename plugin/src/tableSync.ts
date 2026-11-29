@@ -192,8 +192,10 @@ export class TableSync {
 		await this.notes.load();
 		const device = await TableDevice.open(this.store);
 		this.initialized = !!await this.store.get("table/initialized");
-		for (const [key, row] of await this.store.list<WaitingRow>("table/waiting/"))
+		for (const [key, row] of await this.store.list<WaitingRow>("table/waiting/")) {
 			this.indexWaiting(key.slice("table/waiting/".length), row);
+			if (row.conflictingSeal) this.reportConflictingSeal(row.seq);
+		}
 		await this.refreshReservations();
 		this.device = device;
 	}
@@ -260,6 +262,9 @@ export class TableSync {
 		}
 		this.reportWaiting();
 	}
+	private reportConflictingSeal(seq: number) {
+		this.problem("file table", new Error(`Attachment at sequence ${seq} has a conflicting deletion flag. Its last trusted copy stays in place.`));
+	}
 	private reportWaiting() {
 		if (!this.synced || this.reportedWaiting === this.waiting.size) return;
 		this.reportedWaiting = this.waiting.size;
@@ -282,7 +287,7 @@ export class TableSync {
 		}
 		if (!prior || prior.seq < frame.seq || (prior.seq === frame.seq && conflictingSeal && !prior.conflictingSeal)) {
 			const row = { seq: frame.seq, pathkey: hex(frame.pathkey), deleted: frame.deleted, ...(conflictingSeal ? { conflictingSeal: true as const } : {}) };
-			if (conflictingSeal) this.problem("file table", new Error(`Attachment at sequence ${frame.seq} has a conflicting deletion flag. Its last trusted copy stays in place.`));
+			if (conflictingSeal) this.reportConflictingSeal(frame.seq);
 			await this.store.commit(new Map([["table/waiting/" + file, row]]), []);
 			this.indexWaiting(file, row);
 			if (applied || this.device!.proposal(file) || this.notes.state?.filesToDocs.has(file)) this.candidates.add(file);

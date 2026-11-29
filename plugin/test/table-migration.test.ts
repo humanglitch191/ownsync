@@ -485,7 +485,7 @@ test("on an old Worker an empty vault can start, while a legacy attachment keeps
 				sent.push(f.t);
 				if (f.t === "table") this.reply({t:"format", table:false});
 				if (f.t === "subscribe") {
-					if (withAttachment) this.reply({t:"entry", seq:1, doc:tag, envelope:record});
+					if (withAttachment) this.reply({t:"entry", seq:1, doc:tag, envelope:record, snapshot:false});
 					this.reply({t:"synced",seq:withAttachment ? 1 : 0});
 				}
 				if (f.t === "migrationEstimate") this.reply({t:"migrationBudget",allowed:true});

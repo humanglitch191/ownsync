@@ -327,6 +327,7 @@ test("a mismatched attachment tombstone reserves its path while later rows catch
 	await worker.connect(restarted.sync);
 	assert.deepEqual(worker.requests, []);
 	assert.equal(await restarted.sync.connect(worker.ask, true), note.seq);
+	assert.match(restarted.problems.join(" "), /conflicting deletion flag/);
 });
 
 test("a hidden rename accepted by an older Worker clears its claim without sending a visible deletion", async () => {
