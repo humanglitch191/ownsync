@@ -575,6 +575,8 @@ test("an unidentified refusal is a quiet problem dismissed per vault and Worker 
 	try {
 		await plugin.restart(); await plugin.refreshNames();
 		assert.deepEqual(plugin.problems, [message(at)]);
+		assert.ok(plugin.describe(plugin.problems).includes(message(at)), "The settings problem list includes the dated warning");
+		assert.ok(!plugin.describe().includes(message(at)), "Show sync status must keep the quiet problem out of its popup");
 		plugin.clearProblems();
 		await plugin.restart(); await plugin.refreshNames();
 		assert.deepEqual(plugin.problems, []);

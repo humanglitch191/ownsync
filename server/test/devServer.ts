@@ -25,7 +25,7 @@ export async function ownerOverview(host: string) {
 	if (!cookie) throw new Error("no dashboard session");
 	return (await fetch(host + "/api/overview", { headers: { cookie } })).json() as Promise<{
 		limits: { rowsWrittenPerDay: number }; usage: { rowsWrittenToday: number };
-		vaults: { id: string; migrationNeedsWrites?: number }[];
+		vaults: { id: string; migrationNeedsWrites?: number; unidentifiedUpdateAt: number | null }[];
 	}>;
 }
 

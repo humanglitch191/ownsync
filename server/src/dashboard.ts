@@ -457,6 +457,7 @@ export class Dashboard {
 				created: v.created,
 				bytes: v.stats!.bytes,
 				lastActivity: v.stats!.lastActivity,
+				unidentifiedUpdateAt: v.stats!.unidentifiedUpdateAt,
 				conflicts: Math.max(0, ...v.stats!.devices.filter(d => !d.left).map((d) => d.conflicts)),
 				settings: v.stats!.settings, migration: v.stats!.migration, migrationNeedsWrites: v.stats!.migrationNeedsWrites,
 				snapshots: v.stats!.snapshots ?? [],

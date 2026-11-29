@@ -843,8 +843,8 @@ export default class OwnsyncPlugin extends Plugin {
 			: STATUS_TEXT[this.status];
 	}
 
-	describe(): string {
-		return [`Ownsync: ${this.statusText}`, ...Array.from(this.refusedDevices, id => this.peerWarning(id)), ...this.problems.slice(-5)].join("\n");
+	describe(problems = this.recentProblems): string {
+		return [`Ownsync: ${this.statusText}`, ...Array.from(this.refusedDevices, id => this.peerWarning(id)), ...problems.slice(-5)].join("\n");
 	}
 
 	/** What a bug report may carry: no vault ID, server, device IDs, keys, or note names. */
@@ -961,7 +961,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		}
 		const status = new Setting(containerEl).setName("Status");
 		const showStatus = () => {
-			status.setDesc(`${plugin.describe()}\nWorker: ${plugin.settings.host}`);
+			status.setDesc(`${plugin.describe(plugin.problems)}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
 			if (plugin.status === "update needed") status.addButton(b => b.setButtonText("Update").setCta().onClick(() => { openPluginUpdate(); }));
 			if (plugin.startupFailed) status.addButton((b) => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));

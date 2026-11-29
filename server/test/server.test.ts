@@ -1573,6 +1573,8 @@ test("an unidentified 4005 records and announces only the latest authenticated r
 			assert.deepEqual(await monitor.next(), {t:"unidentifiedUpdate",at});
 			const overview = await stats(home,v);
 			assert.equal(overview.unidentifiedUpdateAt, at);
+			const dashboard = (await ownerOverview(home)).vaults.find(vault => vault.id === v);
+			assert.equal(dashboard?.unidentifiedUpdateAt, at);
 			assert.deepEqual(overview.devices, []);
 			previous = at;
 		}
