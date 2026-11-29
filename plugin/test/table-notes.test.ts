@@ -749,5 +749,16 @@ test("note work and startup do not repeat attachment vault walks when attachment
 	await t.row(await t.wireNote({ ...note, seq: ++seq }));
 	await t.idle();
 	assert.equal(attachmentLists, 1, "note work and note rows skip attachment directory walks");
+	const input = t.notes.input.bind(t.notes);
+	let rechecks = 0, walks = 0;
+	t.notes.input = async event => {
+		if (event.t === "recheck") rechecks++;
+		await input(event);
+	};
+	const notes = t.notes.state!.notes, values = notes.values.bind(notes);
+	notes.values = () => { walks++; return values(); };
+	t.noteWork(); await t.idle();
+	assert.equal(rechecks, 0, "draining pending requests does not recheck every note");
+	assert.equal(walks, 0, "draining uses the pending-note index");
 	d.crash();
 });

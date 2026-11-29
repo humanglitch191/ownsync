@@ -195,6 +195,7 @@ export type NoteInput =
 	| { t: "intentDeferred" }
 	| { t: "forgotten"; req: string }
 	| { t: "recheck" }
+	| { t: "attachmentInventory" }
 	| { t: "crashRestart" }
 	| { t: "setFirstSync"; firstSync: boolean; noteAuthority?: boolean }
 	| { t: "finishFirstSync" }
@@ -738,6 +739,7 @@ export function apply(prev: VaultNoteState, input: NoteInput, env: StepEnv): Vau
 			return s;
 		}
 		case "forgotten": s.forget.delete(input.req); return s;
+		case "attachmentInventory": return s; // Recount the brake using the current note indexes.
 		case "recheck": s.fullScan = true; s.fullDiskWork = true; return s;
 		case "crashRestart": {
 			s.dirtyPaths.clear();

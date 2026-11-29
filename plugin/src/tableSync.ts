@@ -527,7 +527,11 @@ export class TableSync {
 		const ranAttachments = this.attachmentsDirty || this.notes.env.attachmentTotalLive === undefined;
 		if (ranAttachments) await this.planAttachments(event);
 		if (this.engine && !this.noteActive) return;
-		if (this.noteActive) await this.notes.input({t:"recheck"});
+		const state = this.notes.state;
+		if (this.noteActive && ranAttachments && this.inputs.attachments && (this.notes.env.attachmentDeletes?.length ||
+			state?.brakePaused || state?.pendingDeletes.size || state?.tombstonesOnDisk.size)) {
+			await this.notes.input({ t: "attachmentInventory" });
+		}
 		const brake = this.notes.state?.brakePaused;
 		if (brake?.awaiting) return;
 		const held = new Set(brake?.declinedIds);
@@ -545,8 +549,9 @@ export class TableSync {
 				await this.request({ t: "forget", req: unhex(req) }, f => f.t === "forgotten" && hex(f.req) === req);
 				await this.notes.input({ t: "forgotten", req });
 			}
-			for (const n of this.notes.state!.notes.values()) {
-				if (!n.inFlight || n.inFlight.accepted !== undefined || this.failedNotes.has(n.id) || noteRequestBlocked(this.notes.state!, n) || !includedNote(this.notes.env, n.inFlight.path)) continue;
+			for (const id of this.notes.state!.inFlightNotes) {
+				const n = this.notes.state!.notes.get(id);
+				if (!n?.inFlight || n.inFlight.accepted !== undefined || this.failedNotes.has(n.id) || noteRequestBlocked(this.notes.state!, n) || !includedNote(this.notes.env, n.inFlight.path)) continue;
 				try { await this.transmitNote(n.id, n.inFlight); }
 				catch (err) { this.failedNotes.add(n.id); this.problem(n.inFlight.path, err); }
 			}
