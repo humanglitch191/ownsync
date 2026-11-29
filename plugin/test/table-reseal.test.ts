@@ -398,3 +398,21 @@ test("an attachment retries a failed install once per fresh drain", async () => 
 	await a.sync.event({kind: "settle"}); await a.sync.idle();
 	assert.equal(a.disk.text(attachment.path), "");
 });
+
+test("a rotated vault trusts a 0.2.6 holder's applied cache when that device upgrades", async () => {
+	const worker = new TableWorker(), holder = replica();
+	// 0.2.6 persisted the applied row without the epoch or when it was accepted.
+	const cached = {...attachment, path: "cached after removal.png"};
+	holder.store.values.set("table/latest/" + cached.file, cached);
+	worker.insert(await holder.sync.wireRow(cached));
+	holder.keys.epoch = 1;
+	const fresh = replica(); fresh.keys.epoch = 1;
+	await worker.connect(fresh.sync);
+	assert.equal(await fresh.store.get("table/latest/" + cached.file), undefined);
+	await worker.connect(holder.sync);
+	fresh.sync.disconnect();
+	await worker.connect(fresh.sync);
+	const accepted = await fresh.store.get<typeof cached & {epoch: number}>("table/latest/" + cached.file);
+	assert.equal(accepted?.path, cached.path);
+	assert.equal(accepted?.epoch, holder.keys.epoch);
+});
