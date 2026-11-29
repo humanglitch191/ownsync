@@ -28,3 +28,4 @@ export class MarkdownView {}
 export const normalizePath = (path: string) => path;
 export const Platform = {};
 export const debounce = (callback: () => void) => Object.assign(callback, {cancel() {}});
+export async function requestUrl(_request: unknown) { return {status: 200}; }

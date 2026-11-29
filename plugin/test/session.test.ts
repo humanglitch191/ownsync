@@ -6,15 +6,18 @@ import { createJiti } from "jiti";
 const stub = fileURLToPath(new URL("./obsidian-events.ts", import.meta.url));
 const jiti = createJiti(import.meta.url, {alias: {obsidian: stub}, tryNative: false});
 const load = <T>(path: string): T => jiti(path) as T;
-const { Events, TFile, MarkdownView } = load<typeof import("./obsidian-events")>(stub);
+const obsidian = load<typeof import("./obsidian-events")>(stub);
+const { Events, TFile, MarkdownView } = obsidian;
 const { Doc } = load<typeof import("yjs")>("yjs");
 const Plugin = load<typeof import("../src/main")>("../src/main.ts").default;
 const { Engine } = load<typeof import("../src/core/engine")>("../src/core/engine.ts");
 const { IdbStore } = load<typeof import("../src/idbStore")>("../src/idbStore.ts");
 const { TableDisk } = load<typeof import("../src/tableDisk")>("../src/tableDisk.ts");
-const { VaultKeys } = load<typeof import("../src/keys")>("../src/keys.ts");
+const { VaultKeys, vaultIdOf } = load<typeof import("../src/keys")>("../src/keys.ts");
 const { Transport } = load<typeof import("../src/transport")>("../src/transport.ts");
 const { installHistory } = load<typeof import("../src/history")>("../src/history.ts");
+const { hex, recordHash, unpackStored } = load<typeof import("../../protocol/ownsync")>("../../protocol/ownsync.ts");
+const { encodeServer } = load<typeof import("../../server/src/wire")>("../../server/src/wire.ts");
 
 function latch() {
 	let release!: () => void;
@@ -25,7 +28,7 @@ function latch() {
 function sessionHost(t: TestContext) {
 	const vault = Object.assign(new Events(), {configDir: ".settings"});
 	const workspace = new Events();
-	const app = {vault, workspace, loadLocalStorage: () => null, secretStorage: {getSecret: () => "ring"}};
+	const app = {vault, workspace, loadLocalStorage: () => null, saveLocalStorage: () => {}, secretStorage: {getSecret: () => "ring", setSecret: (_id: string, _value: string) => {}}};
 	const plugin = new Plugin(app as never, {id:"ownsync"} as never);
 	plugin.settings.host = "https://example.com"; plugin.settings.vaultId = "vault";
 	Object.assign(plugin, {setStatus: (status: typeof plugin.status) => { plugin.status = status; }});
@@ -34,10 +37,10 @@ function sessionHost(t: TestContext) {
 		const req = {result: {close: () => closed.push(name)}, onsuccess: () => {}};
 		queueMicrotask(() => req.onsuccess()); return req;
 	}} });
-	t.mock.method(VaultKeys, "open", async () => ({vaultId: new Uint8Array(16), me:{id:new Uint8Array(16)}, state:{}}));
+	t.mock.method(VaultKeys, "open", async (vaultId: string) => ({vaultId: await vaultIdOf(vaultId), me:{id:new Uint8Array(16)}, state:{}, token: async () => new Uint8Array(32)}));
 	t.mock.method(Transport.prototype, "connect", async () => { sockets.push("connected"); });
 	const listeners = () => vault.refs.size + workspace.refs.size;
-	return {plugin, closed, sockets, listeners, vault, workspace};
+	return {plugin, app, closed, sockets, listeners, vault, workspace};
 }
 
 test("concurrent restart and attachment setting changes serialize; shutdown detaches before history drains", async t => {
@@ -124,7 +127,7 @@ test("a scratch cleanup failure keeps the saved cursor and pending edit offline 
 		assert.deepEqual(sockets, ["connected"]);
 		const engine = plugin.session!.engine;
 		const outgoing: unknown[] = [];
-		await engine.connected({send: message => outgoing.push(message)});
+		await engine.connected({send: message => { outgoing.push(message); }});
 		assert.deepEqual(outgoing, [{t: "subscribe", after: 123}]);
 		assert.equal(engine.hasPendingText, true);
 		assert.equal(data.get("out:1"), pending);
@@ -133,6 +136,75 @@ test("a scratch cleanup failure keeps the saved cursor and pending edit offline 
 		await plugin.onunload();
 	}
 });
+
+test("pairing validates the pinned membership record for the target vault before replacing its replica", async t => {
+	const {plugin, app} = sessionHost(t);
+	const host = "https://worker.example", vaultId = "feedfacefeedfacefeedfacefeedface";
+	const vmk = new Uint8Array(32).fill(5), ring = new Map([[0, vmk]]);
+	const prepared = await VaultKeys.prepare(vaultId, ring, {}, undefined, keys => keys.genesis());
+	const blob = prepared.state.pending!.blob;
+	const pin = {number: 0, hash: await recordHash(unpackStored(blob).record), pairedBy: prepared.state.me.id};
+	const replaced = t.mock.method(IdbStore.prototype, "replaceReplica", async () => {});
+	const savedRing = t.mock.method(app.secretStorage, "setSecret");
+	t.mock.method(app.secretStorage, "getSecret", () => "");
+	t.mock.method(Engine.prototype, "start", async () => {});
+	const requests: string[] = [];
+	class RecordSocket {
+		onopen?: () => void;
+		onmessage?: (event: {data: Uint8Array}) => void;
+		constructor(url: string) { requests.push(url); queueMicrotask(() => this.onopen?.()); }
+		send() {
+			this.onmessage?.({data: encodeServer({t: "record", number: 0, blob})});
+			this.onmessage?.({data: encodeServer({t: "records", recovery: new Uint8Array()})});
+		}
+		close() {}
+	}
+	t.mock.method(plugin, "saveData", async () => {});
+	const descriptor = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+	Object.defineProperty(globalThis, "WebSocket", {configurable: true, value: RecordSocket});
+	t.after(() => { if (descriptor) Object.defineProperty(globalThis, "WebSocket", descriptor); else Reflect.deleteProperty(globalThis, "WebSocket"); });
+	try {
+		const preferences = { attachments: false, name: "Laptop" };
+		await assert.rejects(plugin.setUp(host, vaultId, new Map([[0, new Uint8Array(32)]]), undefined, pin, undefined, preferences));
+		assert.equal(plugin.settings.vaultId, "vault");
+		assert.equal(plugin.settings.attachments, true);
+		assert.equal(plugin.settings.deviceName, "");
+		assert.equal(savedRing.mock.callCount(), 0);
+		assert.equal(replaced.mock.callCount(), 0);
+		await plugin.setUp(host, vaultId, ring, undefined, pin, undefined, preferences);
+		assert.equal(plugin.settings.vaultId, vaultId);
+		assert.equal(plugin.settings.attachments, false);
+		assert.equal(plugin.settings.deviceName, "Laptop");
+		assert.equal(savedRing.mock.callCount(), 1);
+		assert.equal(replaced.mock.callCount(), 1);
+		assert.deepEqual(requests, Array(2).fill(`wss://worker.example/vault/${hex(await vaultIdOf(vaultId))}`));
+	} finally { await plugin.onunload(); }
+});
+
+for (const action of ["leave", "deleteFromServer"] as const) {
+	for (const field of ["host", "vaultId"] as const) {
+		test(`${action} checks the confirmed ${field} inside the transition`, async t => {
+			const {plugin} = sessionHost(t);
+			const target = {host: plugin.settings.host, vaultId: plugin.settings.vaultId};
+			const starting = latch(), proceed = latch();
+			t.mock.method(Engine.prototype, "start", async () => { starting.release(); await proceed.done; });
+			const erase = t.mock.method(IdbStore, "erase", async () => {});
+			const request = t.mock.method(obsidian, "requestUrl");
+			const restart = plugin.restart();
+			await starting.done;
+			const confirmed = plugin[action](target);
+			plugin.settings[field] = field === "host" ? "https://other.example" : "other-vault";
+			proceed.release();
+			await restart;
+			try {
+				await assert.rejects(confirmed, /vault changed/i);
+				assert.equal(erase.mock.callCount(), 0);
+				assert.equal(request.mock.callCount(), 0);
+				assert.ok(plugin.session);
+			} finally { await plugin.onunload(); }
+		});
+	}
+}
 
 function dbRequest<T>(result: T) {
 	const request = { result, onsuccess() {} };

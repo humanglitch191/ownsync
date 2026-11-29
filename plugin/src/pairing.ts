@@ -12,19 +12,20 @@ import type { VaultKeys } from "./keys";
 import { shortId } from "./keys";
 import { parsePairLink, trimHost } from "./links";
 
+export interface PairingPreferences { attachments: boolean; name: string; }
+
 export interface PairingHost {
 	app: App;
 	settings: { host: string; vaultId: string };
 	session: { keys: VaultKeys } | null;
 	hasKey(): boolean;
-	setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: VaultKeys["state"]["pin"]): Promise<void>;
+	setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: VaultKeys["state"]["pin"], ownerCode?: string, preferences?: PairingPreferences): Promise<void>;
 	createVault(host: string, ownerCode: string): Promise<void>;
 	/** Whether this device syncs attachments too, or notes only. */
 	attachments: boolean;
 	setAttachments(on: boolean): Promise<void>;
 	/** This device's name, given while pairing. */
 	deviceName: string;
-	setDeviceName(name: string): Promise<void>;
 	/** Names the devices gave themselves, by short ID, as the Worker last reported them. */
 	deviceNames: Map<string, string>;
 	refreshNames(): Promise<boolean>;
@@ -109,9 +110,13 @@ export async function handlePairLink(host: PairingHost, params: Record<string, s
 		say("Pairing failed: the Worker returned something this code can't open. Both devices need the same Ownsync version.", 8000);
 		return false;
 	}
-	await host.setAttachments(attachments);
-	if (name.trim()) await host.setDeviceName(name);
-	await host.setUp(server, vaultId, new Map([[p.epoch, p.vmk]]), undefined, { number: p.number, hash: p.hash, pairedBy: p.pairerId });
+	try {
+		await host.setUp(server, vaultId, new Map([[p.epoch, p.vmk]]), undefined,
+			{ number: p.number, hash: p.hash, pairedBy: p.pairerId }, undefined, { attachments, name });
+	} catch (err) {
+		say(`Pairing failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+		return false;
+	}
 	const me = host.session?.keys.me.id;
 	say(`Paired and syncing.${me ? ` This device's ID is ${shortId(me)}: check that your other device shows the same.` : ""}`, 15000);
 	return true;

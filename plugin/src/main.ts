@@ -12,17 +12,18 @@ import { Editors, editorBinding } from "./editors";
 import { IdbStore } from "./idbStore";
 import { type KeyPorts, type KeyState, VaultKeys, shortId, vaultIdOf } from "./keys";
 import { noteUrl, parseOpenLink, parseSetupLink, trimHost } from "./links";
-import { handlePairLink, showPairingCode } from "./pairing";
+import { handlePairLink, showPairingCode, type PairingPreferences } from "./pairing";
 import { SetupModal, openDashboard } from "./setup";
 import { createSnapshots } from "./snapshots";
 import { installSnapshots } from "./snapshotsView";
 import { renameEvent, visiblePath } from "./core/table/path";
 import { TableDisk } from "./tableDisk";
 import { TableSync } from "./tableSync";
-import { type Status, Transport } from "./transport";
+import { type Status, Transport, fetchRecords } from "./transport";
 import { MAX_MARK } from "../../server/src/wire";
 
 type State = Status | "not set up" | "starting";
+type VaultTarget = { host: string; vaultId: string };
 const STATUS_ICON: Record<State, string> = {
 	"not set up": "circle-dashed",
 	starting: "refresh-cw",
@@ -447,7 +448,7 @@ export default class OwnsyncPlugin extends Plugin {
 				// The vault now exists on the Worker: the owner code that created it isn't needed again.
 				if (s === "synced" && this.ownerCode) this.app.saveLocalStorage("ownsync-owner-code", null);
 				if (s === "synced") void this.reportNames();
-				if (s === "synced") editors.announce(); // presence sent while offline was lost: the others in each open note learn this device is back
+				if (s === "synced") { editors.refresh(); editors.announce(); }
 				this.setStatus(s);
 				if (s === "frozen") void chooseFork(this);
 			},
@@ -583,8 +584,23 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** This device stops syncing the vault and forgets its key ring. The notes stay as ordinary files. */
-	leave(): Promise<void> {
-		return this.transition(() => this.leaveSession());
+	leave(target: VaultTarget = this.vaultTarget()): Promise<void> {
+		return this.transition(() => {
+			this.requireVaultTarget(target);
+			return this.leaveSession();
+		});
+	}
+
+	vaultTarget(): VaultTarget {
+		const { host, vaultId } = this.settings;
+		return { host: trimHost(host), vaultId };
+	}
+
+	private requireVaultTarget(target: VaultTarget): void {
+		const current = this.vaultTarget();
+		if (current.host !== target.host || current.vaultId !== target.vaultId) {
+			throw new Error("The vault changed. Confirm again for the current vault.");
+		}
 	}
 
 	private async leaveSession(): Promise<void> {
@@ -600,16 +616,19 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** Deletes the vault from the server, which stops sync on every device, then leaves it here. Notes stay on every device. */
-	deleteFromServer(): Promise<void> {
-		return this.transition(() => this.deleteCurrentVault());
+	deleteFromServer(target: VaultTarget): Promise<void> {
+		return this.transition(() => this.deleteCurrentVault(target));
 	}
 
-	private async deleteCurrentVault(): Promise<void> {
+	private async deleteCurrentVault(target: VaultTarget): Promise<void> {
+		this.requireVaultTarget(target);
 		const session = this.session;
 		if (!session) throw new Error("Ownsync isn't running for this vault");
+		const workerVaultId = hex(await vaultIdOf(target.vaultId));
+		if (workerVaultId !== hex(session.keys.vaultId)) throw new Error("The vault changed. Confirm again for the current vault.");
 		const token = await session.keys.token();
 		session.transport.disconnect(); // this device leaves anyway: it needn't be told "deleted" like the others
-		const res = await requestUrl({ url: `${trimHost(this.settings.host)}/vault/${hex(session.keys.vaultId)}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength) as ArrayBuffer, throw: false }).catch(() => null);
+		const res = await requestUrl({ url: `${target.host}/vault/${workerVaultId}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength) as ArrayBuffer, throw: false }).catch(() => null);
 		// 410: already deleted, from another device.
 		if (res?.status !== 200 && res?.status !== 410) {
 			await this.restartSession();
@@ -619,9 +638,14 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** Starts this device afresh in a vault (created, paired or recovered): new device keys, then `init`. */
-	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string): Promise<void> {
+	async setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string, preferences?: PairingPreferences): Promise<void> {
 		return this.transition(async () => {
-			const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, init);
+			if (pin && this.hasKey()) throw new Error("Leave the current vault before pairing this device.");
+			const initialize = pin ? async (keys: VaultKeys) => {
+				const { records } = await fetchRecords(host, keys.vaultId);
+				await keys.validatePairing(records);
+			} : init;
+			const prepared = await VaultKeys.prepare(vaultId, ring, {onProblem: (what, err) => this.problem(what, err)}, pin, initialize);
 			if (this.lifetime.signal.aborted) return;
 			await this.stopSession();
 			if (this.lifetime.signal.aborted) return;
@@ -636,6 +660,10 @@ export default class OwnsyncPlugin extends Plugin {
 				throw err;
 			} finally { await store.close(); }
 			this.settings.createdHere = ownerCode !== undefined ? vaultId : "";
+			if (preferences) {
+				this.settings.attachments = preferences.attachments;
+				if (preferences.name.trim()) this.settings.deviceName = preferences.name;
+			}
 			this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
 			await this.saveConnection(host, vaultId);
 		});
@@ -802,6 +830,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 	}
 
 	private confirmLeave(): void {
+		const target = this.plugin.vaultTarget();
 		const modal = new Modal(this.app);
 		modal.titleEl.setText("Leave this vault?");
 		modal.contentEl.createEl("p", { text: "This device stops syncing and forgets the vault's key. To sync it again, add it from another device. If this is your only device, the copy on your Worker can no longer be opened." });
@@ -809,7 +838,9 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => modal.close());
 		buttons.createEl("button", { text: "Leave", cls: "mod-warning" }).addEventListener("click", () => {
 			modal.close();
-			void this.plugin.leave().then(() => this.display());
+			void this.plugin.leave(target).catch((err: unknown) => {
+				say(`Ownsync: couldn't leave the vault: ${err instanceof Error ? err.message : String(err)}`, 10000);
+			}).then(() => this.display());
 		});
 		modal.open();
 	}
@@ -852,15 +883,17 @@ class OwnsyncSettingTab extends PluginSettingTab {
 	}
 
 	private deleteFromServer(containerEl: HTMLElement): void {
-		const keys = this.plugin.session?.keys, short = keys ? shortId(keys.vaultId) : "";
-		if (short) new Setting(containerEl)
+		if (this.plugin.session) new Setting(containerEl)
 			.setName("Delete this vault from the Worker")
 			.setDesc("Sync stops on every device, and the Worker's copy is gone for good. The notes on your devices stay.")
-			.addButton((b) => b.setButtonText("Delete from Worker").setWarning().onClick(() => this.confirmDelete(short)));
+			.addButton((b) => b.setButtonText("Delete from Worker").setWarning().onClick(() => this.confirmDelete()));
 	}
 
-	private confirmDelete(short: string): void {
+	private confirmDelete(): void {
 		const { plugin } = this;
+		const keys = plugin.session?.keys;
+		if (!keys) return;
+		const target = plugin.vaultTarget(), short = shortId(keys.vaultId);
 		const modal = new Modal(this.app);
 		modal.titleEl.setText("Delete this vault from the Worker?");
 		modal.contentEl.createEl("p", { text: "Sync stops on every device of this vault. The notes on each device stay there as ordinary files. The copy on your Worker is deleted and can't be restored, and this vault can't be synced again: to sync these notes, set up a new vault." });
@@ -872,7 +905,7 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		del.disabled = true;
 		del.addEventListener("click", () => {
 			modal.close();
-			void plugin.deleteFromServer().then(
+			void plugin.deleteFromServer(target).then(
 				() => say("Ownsync: the vault was deleted from the Worker. Your notes stay on this device.", 10000),
 				(err: unknown) => say(`Ownsync: couldn't delete the vault: ${err instanceof Error ? err.message : String(err)}`, 10000),
 			).then(() => this.display());

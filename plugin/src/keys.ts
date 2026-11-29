@@ -157,6 +157,16 @@ export class VaultKeys {
 	/** The first record number to ask the Worker for: the head again, to notice if the server's copy changed. */
 	fetchFrom(): number { return this.s.head?.number ?? this.s.pin?.number ?? 0; }
 
+	/** Opens the exact record from the invitation before these keys replace a local replica. */
+	async validatePairing(records: Stored[]): Promise<void> {
+		const pin = this.s.pin;
+		if (!pin) throw new Error("The pairing code has no membership record.");
+		await this.anchor(await parse(records));
+		if (!this.s.head?.members.some(member => same(member.id, pin.pairedBy))) {
+			throw new Error("The Worker did not return the pairing device's membership record.");
+		}
+	}
+
 	/** Takes in records from the Worker and accepts every one that follows the head by the rules. */
 	async receive(records: Stored[]): Promise<void> {
 		const got = await parse(records);
