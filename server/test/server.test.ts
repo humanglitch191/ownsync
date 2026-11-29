@@ -1276,9 +1276,11 @@ test("table CAS includes renames, replays exact answers and distinguishes restor
 		const monitor = await connect(v + "?multipart&deviceUpdates", tok);
 		monitor.send({t:"table"}); assert.equal((await monitor.next()).t,"multipart"); assert.equal((await monitor.next()).t,"format");
 		const outdated = await tablePeer(v, tok, true);
+		const reason = new Promise<string>(resolve => outdated.ws.addEventListener("close", event => resolve(event.reason), {once:true}));
 		outdated.send(status(9, 0, "0.2.6"));
 		outdated.send({ t: "del", req: doc(5), file: set.file, base: 2 });
 		assert.equal(await outdated.closed, CLOSE.updateNeeded);
+		assert.equal(await reason, "update needed for attachment deletion");
 		assert.equal((await stats("http://localhost:"+PORT, v)).devices.find(d => d.id === "ABCD0009")?.updateNeeded, true);
 		const warning = {t:"deviceUpdateNeeded",id:Uint8Array.of(0xab,0xcd,0,9),needed:true};
 		assert.deepEqual(await monitor.next(),warning);

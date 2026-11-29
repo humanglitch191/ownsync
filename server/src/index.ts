@@ -768,7 +768,7 @@ export class Vault extends DurableObject<Env> {
 	private changeAttachment(ws: WebSocket, f: AttachmentMutation, available = Infinity): void {
 		const current = this.sql.exec<StoredAttachment>("SELECT * FROM attachments WHERE file = ?", f.file).toArray()[0];
 		if (f.t === "del" && !f.record && current?.version.byteLength)
-			return this.refuseUpdate(ws);
+			return this.refuseUpdate(ws, "update needed for attachment deletion");
 		const replay = this.sql.exec<{ answer: ArrayBuffer }>("SELECT answer FROM attachment_answers WHERE req = ?", f.req).toArray()[0];
 		if (replay) return ws.send(replay.answer);
 		let changed: AttachmentRow | undefined, resealWrites = 0;
@@ -938,7 +938,7 @@ export class Vault extends DurableObject<Env> {
 		return this.sql.exec<{ value: number }>("SELECT value FROM settings WHERE key='unidentifiedUpdateAt'").toArray()[0]?.value ?? null;
 	}
 
-	private refuseUpdate(ws: WebSocket) {
+	private refuseUpdate(ws: WebSocket, reason = "update needed") {
 		const s = ws.deserializeAttachment() as Session;
 		if (!s.device && s.token !== null && s.token === this.token) {
 			const at = Date.now();
@@ -952,7 +952,7 @@ export class Vault extends DurableObject<Env> {
 				this.announceUpdate(s.device, true);
 			}
 		}
-		ws.close(CLOSE.updateNeeded, "update needed");
+		ws.close(CLOSE.updateNeeded, reason);
 	}
 
 	private refreshMultipart() {
