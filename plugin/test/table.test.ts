@@ -216,7 +216,7 @@ test("missing chunks retry from durable staging after a second save", async () =
 	await b.settle(); assert.equal(w.live()[0]!.bytes.h,hash(enc.encode("C")));
 });
 
-test("a coalesced catch-up with a path swap preserves both files across a crash during the move", async () => {
+test("an interrupted legacy private park during a path swap finishes from staged or published bytes", async () => {
 	for (const available of [true,false]) {
 		const {a,b,w} = await pair();
 		a.disk.edit("y.bin","Y"); await a.settle(); await b.settle();
@@ -229,7 +229,13 @@ test("a coalesced catch-up with a path swap preserves both files across a crash 
 		b.i.readStage = ref => { stageReads++; return available ? read(ref) : Promise.resolve(undefined); };
 		b.i.fetch = ref => { downloads++; return fetch(ref); };
 		await b.pull(); await b.plan();
-		assert.equal(await b.dev.change(s => s.intent?.kind),"park");
+		// 0.2.6 persisted a private park before moving the first member of a cycle.
+		await b.dev.change(async s => {
+			const [file, local] = [...s.local].find(([,f]) => f.path === "x.bin")!;
+			const obs = s.observed.get(local.path)!;
+			const saved = await b.i.stage(obs);
+			s.intent = {kind: "park", file, path: local.path, seq: s.latest.get(file)!.seq, hash: obs.hash!, saved};
+		});
 		b.disk.crash = "effect"; await assert.rejects(b.effect(),/killed/);
 		await b.reopen(); await b.plan({kind:"startup"}); await b.settle();
 		assert.equal(b.disk.text("x.bin"),"Y"); assert.equal(b.disk.text("y.bin"),"A");
@@ -405,4 +411,29 @@ test("a device rejects duplicate local paths before committing any changes", asy
 	await b.reopen();
 	assert.deepEqual(await b.dev.change(s => [...s.local.keys()]), [file]);
 	assert.equal(await b.dev.change(s => s.cursor), 1);
+});
+
+test("open attachment viewers follow their files through a remote path swap", async () => {
+	const {a, b, w} = await pair();
+	a.disk.edit("y.bin", "Y"); await a.settle(); await b.settle();
+	for (const [from,to] of [["x.bin","temporary.bin"], ["y.bin","x.bin"], ["temporary.bin","y.bin"]] as const) {
+		await a.disk.moveIf(from,to,a.disk.hash(from)!);
+		await a.plan({kind:"renamed", from, to}); await a.settle();
+	}
+	const seq = w.seq, leaves = ["x.bin","y.bin"];
+	const move = b.disk.moveIf.bind(b.disk), remove = b.disk.removeIf.bind(b.disk);
+	b.disk.moveIf = async (from,to,expected) => {
+		const moved = await move(from,to,expected);
+		if (moved && leaves.includes(from)) leaves[leaves.indexOf(from)] = to;
+		return moved;
+	};
+	b.disk.removeIf = async (path,expected) => {
+		const removed = await remove(path,expected);
+		if (removed && leaves.includes(path)) leaves[leaves.indexOf(path)] = "";
+		return removed;
+	};
+	await b.settle();
+	assert.deepEqual(leaves, ["y.bin", "x.bin"]);
+	assert.equal(b.disk.text(leaves[0]!), "A"); assert.equal(b.disk.text(leaves[1]!), "Y");
+	assert.equal(w.seq, seq, "the intermediate path is never published");
 });

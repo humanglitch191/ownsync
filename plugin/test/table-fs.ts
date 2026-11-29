@@ -29,12 +29,19 @@ export function attachmentFs(files = new Map<string, { content: string | Uint8Ar
 			const f = files.get(p);
 			return f ? { type: "file", size: f.content.length, ctime: f.mtime, mtime: f.mtime } : null;
 		},
+		async process(p, change) {
+			const current = new TextDecoder("utf-8", {ignoreBOM: true}).decode(bytes(p));
+			const changed = change(current);
+			await fs.writeBinary(p, new TextEncoder().encode(changed).buffer);
+			return changed;
+		},
 		async readBinary(p) { return bytes(p).slice().buffer; },
 		async writeBinary(p, b) { files.set(p, { content: p.endsWith(".md") ? new TextDecoder().decode(b) : new Uint8Array(b).slice(), mtime: ++time }); },
 		async exists(p) { return folders.has(p) || files.has(p); },
 		async mkdir(p) { folders.add(p); },
 		async remove(p) { files.delete(p); },
 		async rename(from, to) {
+			if (files.has(to)) throw new Error("Destination occupied");
 			const file = files.get(from); if (!file) throw new Error("Missing " + from);
 			files.set(to, file); files.delete(from);
 		},

@@ -112,3 +112,16 @@ test("presence goes out only when someone else is in the note and Obsidian is in
 	assert.equal(presenceGoes("leave", false, true), true); // leaving is always told to whoever is there
 	assert.equal(presenceGoes("leave", true, false), false);
 });
+
+test("a returning editor asks an already-present peer for its current cursor once", () => {
+	const receiver = new Awareness(new Y.Doc()), sender = new Awareness(new Y.Doc());
+	try {
+		const packet = () => encodeAwarenessUpdate(sender, [sender.clientID]);
+		assert.equal(applyPresence(receiver, packet()), true);
+		const states = new Map([[sender.clientID, {...sender.getLocalState(), requestPresence: true}]]);
+		const announcement = encodeAwarenessUpdate(sender, [sender.clientID], states);
+		assert.equal(applyPresence(receiver, announcement), true, "the previous leave was lost offline");
+		assert.equal(receiver.getStates().get(sender.clientID)?.requestPresence, undefined);
+		assert.equal(applyPresence(receiver, packet()), false, "an ordinary response doesn't request another response");
+	} finally { receiver.destroy(); sender.destroy(); }
+});

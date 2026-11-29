@@ -590,7 +590,7 @@ function runAsyncStep(w: World, sk: StepKind): void {
 			if (!op || d.disk.journal) return;
 			// Enforce open-editor & held invariant!
 			const note = d.state.notes.get(op.id);
-			assert.notEqual(note?.editor, "open", "Invariant violated: disk intent targeting open editor");
+			if (op.kind !== "move") assert.notEqual(note?.editor, "open", "Invariant violated: content mutation targeting open editor");
 			if (op.kind === "write") assert.notEqual(note?.held, true, "Invariant violated: writing held note");
 			const targetPath = op.kind === "move" ? op.from : op.path;
 			const cur = op.expectedHash !== null ? d.disk.files.get(targetPath) : undefined;

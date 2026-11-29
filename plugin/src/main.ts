@@ -376,6 +376,26 @@ export default class OwnsyncPlugin extends Plugin {
 		};
 	}
 
+	private fileTable(store: IdbStore, vaultId: string, keys: VaultKeys, waiting?: (count: number) => void) {
+		const { vault } = this.app;
+		const problem = (what: string, err: unknown) => this.problem(what, err);
+		const visible = (p: string) => visiblePath(p) && normalizePath(p) === p && p !== vault.configDir && !p.startsWith(vault.configDir+"/");
+		const allowed = (p: string) => visible(p) && !p.endsWith(".md");
+		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
+		const rename = async (from: string, to: string) => {
+			const file = vault.getFileByPath(from);
+			if (file) await this.app.fileManager.renameFile(file, to);
+			else await vault.adapter.rename(from, to);
+		};
+		const tableDisk: TableDisk = new TableDisk(vault.adapter, store, scratch, allowed,
+			b => table.hash(b), (h,n) => table.suffix(h,n), "table/fs", problem, rename);
+		const maxBytes = Math.min(this.settings.maxFileMB, MAX_MARK) * 2 ** 20;
+		const table: TableSync = new TableSync(store, keys, tableDisk, allowed, this.settings.attachments, maxBytes, problem, waiting);
+		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
+			b => sha256(b).then(hex), (h,n) => table.suffix(h,n), "table/note-fs", problem, rename);
+		return {visible, allowed, table, noteDisk, tableDisk};
+	}
+
 	private async start(host: string, vaultId: string): Promise<Session> {
 		const { vault, workspace } = this.app;
 		const store = new IdbStore(`ownsync:${vaultId}`);
@@ -386,22 +406,14 @@ export default class OwnsyncPlugin extends Plugin {
 		});
 		const signal = this.lifetime.signal;
 		if (signal.aborted) { await store.close(); throw new Error("Sync stopped during startup"); }
-		const visible = (p: string) => visiblePath(p) && normalizePath(p) === p && p !== vault.configDir && !p.startsWith(vault.configDir+"/");
-		const synced = (f: unknown): f is TFile => f instanceof TFile && visible(f.path);
-		const allowed = (p: string) => visible(p) && !p.endsWith(".md");
-		const scratch = (this.manifest.dir ?? vault.configDir+"/plugins/"+this.manifest.id)+"/attachments/"+vaultId;
-		const tableDisk: TableDisk = new TableDisk(vault.adapter,store,scratch,allowed,
-			b => table.hash(b),(h,n) => table.suffix(h,n), "table/fs", problem);
-		const maxBytes = Math.min(this.settings.maxFileMB, MAX_MARK) * 2 ** 20;
 		let waitingNotice: Notice | undefined;
-		const table = new TableSync(store,keys,tableDisk,allowed,this.settings.attachments,maxBytes,problem, count => {
+		const {visible, allowed, noteDisk, table} = this.fileTable(store, vaultId, keys, count => {
 			if (!count) { waitingNotice?.hide(); waitingNotice = undefined; return; }
 			const message = `Ownsync: ${count === 1 ? "1 file is" : count + " files are"} waiting for another device to re-seal ${count === 1 ? "its record" : "their records"}.`;
 			if (waitingNotice) waitingNotice.setMessage(message);
 			else waitingNotice = new Notice(message, 0);
 		});
-		const noteDisk = new TableDisk(vault.adapter, store, scratch + "/notes", p => visible(p) && p.endsWith(".md"),
-			b => sha256(b).then(hex), (h, n) => table.suffix(h, n), "table/note-fs", problem);
+		const synced = (f: unknown): f is TFile => f instanceof TFile && visible(f.path);
 		const engine = new Engine(store, {
 			noteDisk,
 			tableHistory: table,

@@ -1,7 +1,7 @@
 // A plan is committed before executing any filesystem intent. The injected adapter owns the
 // private plugin-folder temp file and the conditional mutations at the visible endpoints.
 import type { DiskFile, Ref } from "../ports";
-import { proposeLegacy, reconcile, reserved, type Blocked, type Inputs, type Observation, type State, type TableDevice } from "./device";
+import { proposeLegacy, reconcile, reserved, withSuffix, type Blocked, type Inputs, type Observation, type State, type TableDevice } from "./device";
 
 export type Event = { kind: "startup" | "settle" } | { kind: "changed" | "deleted"; path: string }
 	| { kind: "renamed"; from: string; to: string };
@@ -116,8 +116,8 @@ function bindEvent(s: State, view: Map<string, Observation>, event: Event, input
 	return defer;
 }
 
-// Last-change catch-up can deliver a completed path swap without its temporary name. Break a
-// closed cycle by staging one agreed file privately. The saved ref survives until installation.
+// Last-change catch-up omits intermediate names in a swap. Break a cycle with a visible
+// rename so Obsidian can follow the same file through both moves.
 async function parkCycle(s: State, view: Map<string, Observation>, inputs: DiskInputs) {
 	const moving = new Map<string, string>();
 	for (const [id, local] of s.local) {
@@ -134,10 +134,14 @@ async function parkCycle(s: State, view: Map<string, Observation>, inputs: DiskI
 			path = s.latest.get(moving.get(path)!)!.path;
 		}
 		if (!chain.has(path)) continue;
-		const file = moving.get(path)!, obs = view.get(path)!, saved = await inputs.stage(obs);
-		if (saved.h !== obs.hash || saved.n !== obs.size) throw new Error("File changed while staging a move");
-		s.intent = { kind: "park", file, path, hash: saved.h, saved, seq: s.latest.get(file)!.seq };
-		return;
+		const file = moving.get(path)!, hash = view.get(path)!.hash!;
+		for (let n = 0; ; n++) {
+			const to = withSuffix(path, `conflict ${await inputs.suffix(hash, n)}`);
+			if (view.has(to) || [...s.local.values()].some(f => f.path === to) ||
+				[...s.latest.values()].some(r => r.deleted === null && r.path === to) || await inputs.waitingPath?.(to)) continue;
+			s.intent = {kind: "rename", file, from: path, path: to, hash, seq: s.latest.get(file)!.seq};
+			return;
+		}
 	}
 }
 

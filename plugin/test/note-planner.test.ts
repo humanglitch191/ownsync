@@ -662,6 +662,20 @@ test("NoteDevice.open batch-loads note states via list rather than per-note gets
 	assert.equal(lists, 2);
 });
 
+test("a remote rename immediately moves the file under a bound editor", () => {
+	const env = makeEnv();
+	const row: NoteRow = {kind: "note", id: "a", file: "f", path: "old.md", seq: 1, deleted: null};
+	let s = runStep(emptyVaultNoteState(), {t: "row", row}, env).state;
+	s = runStep(s, {t: "yjsUpdate", id: row.id, docState: env.crdt.create("draft", 1)}, env).state;
+	s = runStep(s, {t: "intentDone", intent: s.intent!, outcome: "applied", after: obsFile(row.path, "draft")}, env).state;
+	s = runStep(s, {t: "editorOpen", id: row.id}, env).state;
+	assert.equal(s.notes.get(row.id)?.editor, "open");
+	s = runStep(s, {t: "row", row: {...row, path: "new.md", seq: 2}}, env).state;
+	assert.equal(s.intent?.kind, "move");
+	assert.equal(s.intent?.path, "new.md");
+	assert.equal(s.notes.get(row.id)?.editor, "open");
+});
+
 test("a startup inventory cannot delete a note inside this device's config directory", () => {
 	const env = makeEnv(), path = "Config/kept.md", id = "11", file = "22";
 	const row: NoteRow = { kind: "note", id, file, path, seq: 1, deleted: null };

@@ -86,7 +86,7 @@ test("genesis dates undated tombstones at commit and preserves a replaced split 
 	}
 });
 
-test("private displacement and no-overwrite installation preserve racing saves across restart", async () => {
+test("private backup and guarded installation preserve racing saves across restart", async () => {
 	const { TableDisk } = await import("../src/tableDisk");
 	const { attachmentFs } = await import("./table-fs");
 	for (const race of ["before", "after", "both", "crash"] as const) {
@@ -94,13 +94,14 @@ test("private displacement and no-overwrite installation preserve racing saves a
 		const text = (s: string) => new TextEncoder().encode(s).buffer;
 		const hash = async (b: Uint8Array) => new TextDecoder().decode(b);
 		const open = () => new TableDisk(fs, store, ".private/scratch", p => !p.startsWith("."), hash, async () => "abcdef");
-		const disk = open(), rename = fs.rename;
+		const disk = open(), copy = fs.copy;
 		await fs.writeBinary("x", text("agreed")); await disk.writeTemp(new Uint8Array(text("remote")));
-		fs.rename = async (from, to) => {
+		fs.copy = async (from, to) => {
+			if (from !== "x") return copy(from, to);
 			if (race === "before" || race === "both") await fs.writeBinary(from, text("first save"));
-			await rename(from, to);
+			await copy(from, to);
 			if (race === "after" || race === "both") await fs.writeBinary(from, text("second save"));
-			if (race === "crash") throw new Error("killed after displacement");
+			if (race === "crash") throw new Error("killed after backup");
 		};
 		if (race === "crash") await assert.rejects(disk.installTemp("x", "agreed"), /killed/);
 		else assert.equal(await disk.installTemp("x", "agreed"), false);
@@ -358,10 +359,10 @@ test("a locked destination blocks only that file and preserves displaced bytes a
 	const disk = () => new TableDisk(fs, store, ".private", p => !p.startsWith("."),
 		async b => noteHash(new TextDecoder().decode(b)), async () => "abcdef");
 	await fs.writeBinary("locked.md", new TextEncoder().encode("local").buffer);
-	const copy = fs.copy;
-	fs.copy = async (from, to) => {
-		if (to === "locked.md") throw new Error("Permission denied");
-		await copy(from, to);
+	const process = fs.process;
+	fs.process = async (path, change) => {
+		if (path === "locked.md") throw new Error("Permission denied");
+		return process(path, change);
 	};
 	const write = (path: string, expectedHash: string | null) =>
 		({ kind: "write" as const, id: path, path, expectedHash, text: "remote", seq: 1 });
@@ -373,7 +374,7 @@ test("a locked destination blocks only that file and preserves displaced bytes a
 	assert.equal((await executeNote(d, write("free.md", null))).outcome, "applied");
 	assert.equal(new TextDecoder().decode(bytes("free.md")), "remote");
 	assert.ok([...files.keys()].some(p => p.startsWith(".private/displaced") && new TextDecoder().decode(bytes(p)) === "local"));
-	fs.copy = copy; await d.discardTemp();
+	fs.process = process; await d.discardTemp();
 	assert.equal(new TextDecoder().decode(bytes("locked.md")), "remote");
 });
 
@@ -411,3 +412,98 @@ for (const path of ["Agenda.md", "photo.png", "document.pdf"]) {
 		assert.equal(decode(bytes(newPath)), "remote");
 	});
 }
+
+test("an editor save between the private backup and the guarded update survives in the original tab", async () => {
+	const { TableDisk } = await import("../src/tableDisk");
+	const { attachmentFs } = await import("./table-fs");
+	const { fs, store, bytes } = attachmentFs();
+	const encode = (s: string) => new TextEncoder().encode(s), decode = (b: Uint8Array) => new TextDecoder().decode(b);
+	const disk = new TableDisk(fs, store, ".private", p => !p.startsWith("."), async b => decode(b), async () => "abcdef");
+	await fs.writeBinary("Agenda.md", encode("agreed").buffer);
+	const copy = fs.copy;
+	let saved = false;
+	fs.copy = async (from, to) => {
+		await copy(from, to);
+		if (from === "Agenda.md" && to.startsWith(".")) {
+			await fs.writeBinary(from, encode("my unsaved typing").buffer);
+			saved = true;
+		}
+	};
+	await disk.writeTemp(encode("their edit"));
+	assert.equal(await disk.installTemp("Agenda.md", "agreed"), false);
+	assert.equal(saved, true);
+	assert.equal(decode(bytes("Agenda.md")), "my unsaved typing");
+});
+
+for (const file of ["Agenda.md", "photo.png"]) {
+	test("replay preserves the original bytes after an interrupted in-place write to " + file, async () => {
+		const { TableDisk } = await import("../src/tableDisk");
+		const { attachmentFs } = await import("./table-fs");
+		const {fs, store, files, bytes} = attachmentFs();
+		const encode = (s: string) => new TextEncoder().encode(s), decode = (b: Uint8Array) => new TextDecoder().decode(b);
+		const disk = () => new TableDisk(fs, store, ".private", path => !path.startsWith("."), async b => decode(b), async () => "abcdef");
+		const d = disk();
+		await fs.writeBinary(file, encode("original user bytes").buffer);
+		await d.writeTemp(encode("replacement"));
+		const write = fs.writeBinary;
+		fs.writeBinary = async (path, data) => {
+			if (path !== file) return write(path, data);
+			await write(path, data.slice(0, 1));
+			throw new Error("interrupted write");
+		};
+		await assert.rejects(d.installTemp(file, "original user bytes"), /interrupted write/);
+		fs.writeBinary = write;
+		await disk().discardTemp();
+		assert.ok([...files.keys()].some(p => !p.startsWith(".") && decode(bytes(p)) === "original user bytes"));
+	});
+}
+
+test("on an old Worker an empty vault can start, while a legacy attachment keeps migration uncommitted", async t => {
+	const { Transport } = await import("../src/transport");
+	const { decodeClient, encodeServer } = await import("../../server/src/wire");
+	const { docTag, packEntry, sealEnvelope, KIND } = await import("../../protocol/ownsync");
+	const vaultId = key.slice(0, 16), keys = { epoch: 0, vaultId, vmk: key, vmks: [key], state: {}, token: async () => key, keyFor: () => key };
+	const original = globalThis.WebSocket;
+	t.after(() => { globalThis.WebSocket = original; });
+	for (const withAttachment of [false, true]) {
+		const sent: string[] = [];
+		const index = new Y.Doc();
+		index.getMap("notes").set(id(1), { p: "kept.png" });
+		const tag = await docTag(key, vaultId, "index");
+		const record = await sealEnvelope({ kind: KIND.update, epoch: 0, vaultId, vmk: key, deviceId: vaultId, docId: tag,
+			plaintext: packEntry("index", Y.encodeStateAsUpdate(index)) });
+		index.destroy();
+		let finish!: (reason?: unknown) => void;
+		const completed = new Promise<unknown>(resolve => { finish = resolve; });
+		class Socket {
+			onopen?: () => void;
+			onmessage?: (e: {data: ArrayBufferLike}) => void;
+			constructor() { queueMicrotask(() => this.onopen?.()); }
+			reply(f: import("../../server/src/wire").ServerFrame) { queueMicrotask(() => this.onmessage?.({ data: encodeServer(f).buffer })); }
+			send(packet: Uint8Array) {
+				const f = decodeClient(packet);
+				sent.push(f.t);
+				if (f.t === "table") this.reply({t:"format", table:false});
+				if (f.t === "subscribe") {
+					if (withAttachment) this.reply({t:"entry", seq:1, doc:tag, envelope:record});
+					this.reply({t:"synced",seq:withAttachment ? 1 : 0});
+				}
+				if (f.t === "migrationEstimate") this.reply({t:"migrationBudget",allowed:true});
+				if (f.t === "genesis") { this.reply({t:"format", table:true}); finish(); }
+			}
+			close() {}
+		}
+		globalThis.WebSocket = Socket as unknown as typeof WebSocket;
+		const link = new Transport("http://worker.test",keys as never,{} as never,{attachments:{nameKey:async () => key},
+			onProblem:(what: string, e: unknown) => { if (what !== "migration gap") finish(e); }} as never);
+		const ws = {} as WebSocket;
+		link["ws"] = ws;
+		await link["receive"](ws,{t:"format",table:false});
+		const error = await completed;
+		assert.equal(sent.includes("genesis"), !withAttachment);
+		if (withAttachment) {
+			assert.match(String(error), /update.*worker/i);
+			assert.ok(!sent.includes("migrationEstimate") && !sent.includes("stagePart"));
+		} else assert.equal(error, undefined);
+	}
+});

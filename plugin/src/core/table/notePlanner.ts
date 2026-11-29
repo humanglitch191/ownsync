@@ -1755,7 +1755,7 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 
 	// P2: Move placed files whose desired path moved to a free path (run before vacating occupants).
 	for (const n of sorted) {
-		if (!n.diskPath || n.held || n.editor === "open" || s.blocked.has(n.id) || n.row?.deleted != null) continue;
+		if (!n.diskPath || n.held || s.blocked.has(n.id) || n.row?.deleted != null) continue;
 		const want = placementPath(n);
 		if (!want || want === n.diskPath) continue;
 		if (isDirty(s, n.diskPath) || isDirty(s, want)) continue;
@@ -1789,7 +1789,7 @@ function pickNextDiskIntent(s: VaultNoteState, env: StepEnv): NoteIntent | undef
 		// creates can request the same path while their answers are in flight.
 		if (ownerId && ownerId !== n.id && s.rowsByPath.get(want) === n.id) {
 			const owner = s.notes.get(ownerId)!;
-			if (owner.editor === "open" || owner.held || declinedIncoming.has(noteDeletionKey(owner, true)) || s.blocked.has(ownerId) || isDirty(s, want)) continue;
+			if (owner.held || declinedIncoming.has(noteDeletionKey(owner, true)) || s.blocked.has(ownerId) || isDirty(s, want)) continue;
 			if (owner.row?.deleted === null && owner.row.path === want) continue;
 			const obs = s.observed.get(want);
 			if (!obs || obs.unreadable || obs.text === undefined) continue;

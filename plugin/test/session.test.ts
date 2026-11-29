@@ -146,6 +146,8 @@ test("pairing validates the pinned membership record for the target vault before
 	const prepared = await VaultKeys.prepare(vaultId, ring, {}, undefined, keys => keys.genesis());
 	const blob = prepared.state.pending!.blob;
 	const pin = {number: 0, hash: await recordHash(unpackStored(blob).record), pairedBy: prepared.state.me.id};
+	t.mock.method(IdbStore.prototype, "get", async () => undefined);
+	t.mock.method(IdbStore.prototype, "list", async () => []);
 	const replaced = t.mock.method(IdbStore.prototype, "replaceReplica", async () => {});
 	const savedRing = t.mock.method(app.secretStorage, "setSecret");
 	t.mock.method(app.secretStorage, "getSecret", () => "");
@@ -294,3 +296,67 @@ for (const outcome of ["placed", "file replaced", "session replaced"] as const) 
 		assert.deepEqual(uploads, outcome === "placed" ? [[id, text]] : []);
 	});
 }
+
+for (const signal of ["caught up", "foreground"]) {
+	test("an editor refused during catch-up retries on " + signal + " without reopening", async t => {
+		const {plugin, workspace} = sessionHost(t);
+		t.mock.method(Engine.prototype, "start", async () => {});
+		Object.assign(plugin, {reportNames: async () => {}});
+		await plugin.restart();
+		const {engine, editors, transport} = plugin.session!;
+		const file = new TFile("open.md"), note = new Doc();
+		const dispatch = t.mock.fn(), view = Object.assign(new MarkdownView(), {
+			file, save: async () => {}, getMode: () => "source",
+			editor: {cm: {state: {doc: {toString: () => ""}}, dispatch}},
+			containerEl: {querySelector: () => null},
+		});
+		Object.assign(workspace, {getLeavesOfType: () => [{view}]});
+		Object.defineProperty(engine, "readyForEditors", {get: () => true});
+		t.mock.method(engine, "noteAt", () => "note");
+		let catchingUp = true;
+		const open = t.mock.method(engine, "open", async () => catchingUp ? undefined : note);
+		t.mock.method(engine, "close", async () => {});
+		try {
+			workspace.trigger("file-open", file);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.equal(open.mock.callCount(), 1);
+			assert.equal(dispatch.mock.callCount(), 0);
+			catchingUp = false;
+			if (signal === "caught up") (transport as unknown as {set(s: string): void}).set("synced");
+			else {
+				Object.assign(activeDocument, {visibilityState: "visible", hasFocus: () => true});
+				editors.viewChanged();
+			}
+			await new Promise<void>(resolve => setImmediate(resolve));
+			assert.equal(dispatch.mock.callCount(), 1);
+		} finally { await plugin.onunload(); note.destroy(); }
+	});
+}
+
+test("switching to reading removes live cursor and typing handlers from the retained editor", async t => {
+	const {plugin, workspace} = sessionHost(t);
+	t.mock.method(Engine.prototype, "start", async () => {});
+	await plugin.restart();
+	const {engine} = plugin.session!;
+	const note = new Doc(), file = new TFile("open.md");
+	let mode = "source";
+	const dispatch = t.mock.fn(), view = Object.assign(new MarkdownView(), {
+		file, save: async () => {}, getMode: () => mode,
+		editor: {cm: {state: {doc: {toString: () => ""}}, dispatch}},
+		containerEl: {querySelector: () => null},
+	});
+	Object.assign(workspace, {getLeavesOfType: () => [{view}]});
+	Object.defineProperty(engine, "readyForEditors", {get: () => true});
+	t.mock.method(engine, "noteAt", () => "note");
+	t.mock.method(engine, "open", async () => note);
+	t.mock.method(engine, "close", async () => {});
+	try {
+		workspace.trigger("file-open", file);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.equal(dispatch.mock.callCount(), 1);
+		mode = "preview";
+		workspace.trigger("layout-change");
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.equal(dispatch.mock.callCount(), 2, "remove the old binding before reusing this CodeMirror view");
+	} finally { await plugin.onunload(); note.destroy(); }
+});

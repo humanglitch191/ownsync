@@ -58,16 +58,16 @@ export function presenceGoes(why: "announce" | "change" | "leave", inView: boole
 	return why === "leave" ? others : inView && (others || why === "announce");
 }
 
-/** Apply another device's presence. Returns true if a device appeared, so it can be sent this device's state at once. */
+/** Apply another device's presence. Returns true when a newcomer or returning editor needs our current cursor. */
 export function applyPresence(aw: Awareness, update: Uint8Array): boolean {
 	const d = decoding.createDecoder(update), out: [number, number, string][] = [];
-	let appeared = false;
+	let reply = false;
 	for (let n = decoding.readVarUint(d); n > 0; n--) {
 		const client = decoding.readVarUint(d);
 		decoding.readVarUint(d); // the sender's clock, replaced below
 		const state: unknown = JSON.parse(decoding.readVarString(d));
 		if (client === aw.clientID) continue;
-		appeared ||= state !== null && !aw.states.has(client);
+		reply ||= state !== null && (!aw.states.has(client) || (state as {requestPresence?: unknown}).requestPresence === true);
 		// A device's clock starts again each time it opens the note, and frames from one device arrive in order:
 		// the newest frame wins.
 		out.push([client, (aw.meta.get(client)?.clock ?? 0) + 1, JSON.stringify(state === null ? null : cleanState(state))]);
@@ -76,7 +76,7 @@ export function applyPresence(aw: Awareness, update: Uint8Array): boolean {
 	encoding.writeVarUint(e, out.length);
 	for (const [client, clock, state] of out) { encoding.writeVarUint(e, client); encoding.writeVarUint(e, clock); encoding.writeVarString(e, state); }
 	applyAwarenessUpdate(aw, encoding.toUint8Array(e), "remote");
-	return appeared;
+	return reply;
 }
 
 /** The Worker's list of device names, by short ID: untrusted, so only 8-hex IDs and cleaned names. */

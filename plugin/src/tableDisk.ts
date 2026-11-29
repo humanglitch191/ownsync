@@ -4,8 +4,8 @@ import type { DataAdapter } from "obsidian";
 import type { Store } from "./core/ports";
 import { FileMutationError, type DiskPort } from "./core/table/disk";
 
-type AttachmentFs = Pick<DataAdapter, "stat" | "list" | "readBinary" | "writeBinary" | "exists" | "mkdir" | "remove" | "copy" | "rename">;
-type Mutation = { from: string; to?: string; expected: string | null; kind: "remove" | "install" | "move" };
+type AttachmentFs = Pick<DataAdapter, "stat" | "list" | "readBinary" | "process" | "writeBinary" | "exists" | "mkdir" | "remove" | "copy" | "rename">;
+type Mutation = { from: string; to?: string; expected: string | null; copied?: true; kind: "remove" | "install" | "move" };
 export class TableDisk implements DiskPort {
 	// Normally all operations reuse the original scratch slot. If a locked path
 	// strands a private copy, reserve that slot (including its journal) until recovery.
@@ -19,7 +19,8 @@ export class TableDisk implements DiskPort {
 	}
 	constructor(private fs: AttachmentFs, private store: Store, private scratch: string,
 		readonly allowed: (path: string) => boolean, private hash: (bytes: Uint8Array) => Promise<string>,
-		private suffix: (h: string, n: number) => Promise<string>, private journal = "table/fs", private problem?: (path: string, err: unknown) => void) { }
+		private suffix: (h: string, n: number) => Promise<string>, private journal = "table/fs", private problem?: (path: string, err: unknown) => void,
+		private renameVisible = (from: string, to: string) => fs.rename(from, to)) { }
 	private check(p: string) { if (!this.allowed(p)) throw new Error("Invalid attachment path"); }
 	async stat(path: string) {
 		this.check(path);
@@ -73,16 +74,64 @@ export class TableDisk implements DiskPort {
 			dest = path.replace(/(\.[^./]*)?$/, (_, ext) => ` (conflict ${suffix})${ext ?? ""}`);
 		}
 	}
-	private async finish(op: Mutation, slot: string) {
+	// For replacements and renames the original stays visible while we snapshot it.
+	// A replay can encounter either side of the visible operation.
+	private async applyCopy(op: Mutation, slot: string, backup: string, actual: string | null) {
+		if (actual !== op.expected) {
+			if (actual !== null) await this.putBack(backup, op.from, actual);
+			return false;
+		}
+		if (op.kind === "move") {
+			const dest = op.to!;
+			if (!await this.fs.exists(op.from)) return await this.fs.exists(dest) && await this.digest(dest) === actual;
+			await this.folder(dest);
+			if (await this.fs.exists(dest) || await this.digest(op.from) !== actual) return false;
+			await this.renameVisible(op.from, dest);
+			return true;
+		}
+		const incoming = this.privateFile("incoming", slot);
+		if (!await this.fs.exists(incoming)) throw new Error("Missing staged replacement for " + op.from);
+		const bytes = new Uint8Array(await this.fs.readBinary(incoming));
+		if (actual === null) {
+			await this.copy(incoming, op.from);
+			return await this.digest(op.from) === await this.hash(bytes);
+		}
+		if (!await this.fs.exists(op.from)) return false;
+		const before = new Uint8Array(await this.fs.readBinary(backup));
+		if (op.from.endsWith(".md")) {
+			const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+			const oldText = decoder.decode(before), newText = decoder.decode(bytes);
+			const changed = new Error("Note changed before replacement");
+			try {
+				await this.fs.process(op.from, current => {
+					if (current !== oldText && current !== newText) throw changed;
+					return newText;
+				});
+			} catch (err) { if (err === changed) return false; throw err; }
+		} else {
+			const current = new Uint8Array(await this.fs.readBinary(op.from));
+			if (current.length !== before.length || !current.every((v, index) => v === before[index]))
+				return current.length === bytes.length && current.every((v, index) => v === bytes[index]);
+			await this.fs.writeBinary(op.from, bytes.buffer);
+		}
+		return true;
+	}
+	private async finish(op: Mutation, slot: string, replay = false) {
 		const displaced = this.privateFile("displaced", slot);
 		this.check(op.from);
 		if (op.to) this.check(op.to);
 		let applied = false;
 		const held = await this.fs.exists(displaced);
-		// A private rename is exclusive to this journal. Installing at any visible destination
-		// uses copy's no-overwrite contract: a later user save always survives.
+		// Older journals moved the original into scratch. Finish those using copy without replacement.
 		const actual = held ? await this.digest(displaced) : null;
-		if (actual !== op.expected) {
+		if (op.copied) {
+			applied = await this.applyCopy(op, slot, displaced, actual);
+			// A crash can interrupt a binary write after truncation. An unfamiliar
+			// visible file might also be a newer user save; keep it and the backup.
+			if (replay && !applied && actual !== null && actual === op.expected)
+				await this.putBack(displaced, op.from, actual);
+		}
+		else if (actual !== op.expected) {
 			if (held) await this.putBack(displaced, op.from, actual!);
 		} else if (op.kind === "remove") applied = true;
 		else {
@@ -119,11 +168,13 @@ export class TableDisk implements DiskPort {
 	async discardTemp() {
 		for (const [key, op] of await this.store.list<Mutation>(this.journal)) {
 			const slot = key.slice(this.journal.length);
-			try { await this.finish(op, slot); await this.remove(this.privateFile("incoming", slot)); }
+			try { await this.finish(op, slot, true); await this.remove(this.privateFile("incoming", slot)); }
 			catch (err) { await this.failed(slot, op, err); this.problem?.(op.from, err); }
 		}
-		await this.remove(this.privateFile("displaced"));
-		await this.remove(this.privateFile("incoming"));
+		if (!this.held.has(this.slot)) {
+			await this.remove(this.privateFile("displaced"));
+			await this.remove(this.privateFile("incoming"));
+		}
 	}
 	private async mutate(op: Mutation) {
 		const slot = this.slot, displaced = this.privateFile("displaced");
@@ -133,14 +184,17 @@ export class TableDisk implements DiskPort {
 			await this.folder(displaced);
 			await this.remove(displaced);
 			await this.store.commit(new Map([[this.journalKey(), op]]), []);
-			if (op.expected !== null && await this.fs.exists(op.from)) await this.fs.rename(op.from, displaced);
+			if (op.expected !== null && await this.fs.exists(op.from)) {
+				if (op.copied) await this.fs.copy(op.from, displaced);
+				else await this.fs.rename(op.from, displaced); // Capture the exact bytes removed by a deletion.
+			}
 			return await this.finish(op, slot);
 		} catch (e) {
 			await this.failed(slot, op, e);
 			throw new FileMutationError(String(e));
 		}
 	}
-	installTemp(path: string, before: string | null) { return this.mutate({ kind: "install", from: path, expected: before }); }
+	installTemp(path: string, before: string | null) { return this.mutate({ kind: "install", copied: true, from: path, expected: before }); }
 	removeIf(path: string, expected: string) { return this.mutate({ kind: "remove", from: path, expected }); }
-	moveIf(from: string, to: string, expected: string) { return this.mutate({ kind: "move", from, to, expected }); }
+	moveIf(from: string, to: string, expected: string) { return this.mutate({ kind: "move", copied: true, from, to, expected }); }
 }

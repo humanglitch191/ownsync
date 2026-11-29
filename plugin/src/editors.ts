@@ -46,7 +46,7 @@ export class Editors {
 	/** Window focus or visibility changed. Back in view: tell the others in each open note this device is there. */
 	viewChanged(): void {
 		const now = inView();
-		if (now && !this.shown) this.announce();
+		if (now && !this.shown) { this.refresh(); this.announce(); }
 		this.shown = now;
 	}
 
@@ -73,7 +73,7 @@ export class Editors {
 	async stop(): Promise<void> {
 		this.stopped = true;
 		await this.queue;
-		for (const cm of [...this.bound.keys()]) await this.unbind(cm, true);
+		for (const cm of [...this.bound.keys()]) await this.unbind(cm);
 	}
 
 	private editors(): { cm: EditorView; view: MarkdownView }[] {
@@ -92,7 +92,7 @@ export class Editors {
 			for (const [cm, { id }] of [...this.bound]) {
 				const view = onScreen.find((e) => e.cm === cm)?.view;
 				const showing = view?.file ? this.engine.noteAt(view.file.path) : undefined;
-				if (showing !== id || !this.engine.isOpen(id)) await this.unbind(cm, !!view);
+				if (showing !== id || !this.engine.isOpen(id)) await this.unbind(cm);
 			}
 		}
 		for (const { cm, view } of onScreen) {
@@ -136,11 +136,13 @@ export class Editors {
 		}
 	}
 
-	private async unbind(cm: EditorView, onScreen: boolean): Promise<void> {
+	private async unbind(cm: EditorView): Promise<void> {
 		const { id, view, editor, undo } = this.bound.get(cm)!;
 		this.bound.delete(cm);
 		showAvatars(view.containerEl, [], () => {});
-		if (onScreen) cm.dispatch({ effects: editorBinding.reconfigure([]) });
+		// Reading view can retain its hidden EditorView. Remove the actual plugins so
+		// the next bind creates observers for the new document and awareness instance.
+		cm.dispatch({ effects: editorBinding.reconfigure([]) });
 		delete (editor as Partial<Editor>).undo; // back to the prototype's
 		delete (editor as Partial<Editor>).redo;
 		undo.destroy();
@@ -192,7 +194,9 @@ export class Editors {
 
 	private offer(id: string, aw: Awareness, why: "announce" | "change" | "leave"): void {
 		const others = [...aw.getStates().keys()].some((client) => client !== aw.clientID);
-		if (presenceGoes(why, inView(), others)) this.sendPresence(id, encodeAwarenessUpdate(aw, [aw.clientID]));
+		if (!presenceGoes(why, inView(), others)) return;
+		const states = why === "announce" ? new Map([[aw.clientID, {...aw.getLocalState(), requestPresence: true}]]) : undefined;
+		this.sendPresence(id, encodeAwarenessUpdate(aw, [aw.clientID], states));
 	}
 
 	/** Close the note in the engine once no editor shows it. The engine then writes the file itself. */

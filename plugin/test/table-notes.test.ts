@@ -67,10 +67,10 @@ test("table note editors use the placed ID and the durable Yjs stream regardless
 	await returning.row(await returning.wireNote(moved));
 	assert.equal(a.engine!.pathOf(note.id), moved.path);
 	assert.equal(a.engine!.noteAt(note.path), undefined);
-	assert.equal(a.engine!.noteAt(moved.path), undefined, "disk has not been placed here");
+	assert.equal(a.engine!.noteAt(moved.path), note.id, "the bound document follows the visible rename");
 	const second = { ...note, id: "4b".repeat(8), file: "ee".repeat(16), seq: 3 };
 	await returning.row(await returning.wireNote(second));
-	assert.equal(a.engine!.noteAt(note.path), undefined, "another ID still owns the local file");
+	assert.equal(a.engine!.noteAt(note.path), undefined, "the new row still needs its own text");
 	assert.deepEqual([...a.problems,...b.problems], []);
 	doc.destroy(); a.engine!.stop(); b.engine!.stop();
 });
