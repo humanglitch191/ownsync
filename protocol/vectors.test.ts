@@ -62,6 +62,7 @@ const outputs: Hex = {
 	nameKey: v.hex(await v.nameKey(I.vmk0, I.vaultId)),
 	authToken: v.hex(await v.authToken(I.vmk0, I.vaultId)),
 	authTokenHash: v.hex(await v.sha256(await v.authToken(I.vmk0, I.vaultId))),
+	leaveProof: v.hex(await v.leaveProof(await v.sha256(await v.authToken(I.vmk0, I.vaultId)), "https://worker.example", I.vaultId, A.id.subarray(0, 4))),
 	memberKey: v.hex(await v.memberKey(I.vmk0, I.vaultId)),
 	envelope: v.hex(await v.sealEnvelope({ vmk: I.vmk0, vaultId: I.vaultId, docId: I.docId, kind: v.KIND.update, epoch: 0, deviceId: A.id, plaintext: I.plaintext, nonce: I.nonce })),
 	chunkName: v.hex(await v.chunkName(I.vmk0, I.vaultId, I.plaintext)),

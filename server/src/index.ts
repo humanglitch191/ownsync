@@ -4,7 +4,7 @@
 // chunks are kept apart, once per name.
 
 import { DurableObject } from "cloudflare:workers";
-import { leaveProof, unhex } from "../../protocol/ownsync";
+import { leaveProof } from "./leaveProof";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { CHUNK_OVERHEAD, CLOSE, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
@@ -25,6 +25,7 @@ const MIN_SETUP_KEY = 12;
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
 type Session = { multipart?: boolean; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16));
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
 // The existing BLOB column uses an empty blob for a note, outside the fixed-width version-tag space.
 const NO_VERSION = new Uint8Array(0);
