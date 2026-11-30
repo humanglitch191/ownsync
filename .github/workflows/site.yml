@@ -1,12 +1,10 @@
 name: Site
 
-# Rebuild ownsync.dev when what it shows changes: the docs, or release notes edited after publishing.
-# (New releases start the rebuild from the Release workflow.) SITE_DEPLOY_HOOK is a Cloudflare deploy hook.
+# Rebuild ownsync.dev when a release's notes are edited or a release is deleted. The site shows the newest release's
+# docs, so pushes don't rebuild it. (New releases start the rebuild from the Release workflow.) SITE_DEPLOY_HOOK is a
+# Cloudflare deploy hook.
 
 on:
-  push:
-    branches: [main]
-    paths: ["docs/**"]
   release:
     types: [edited, deleted]
   workflow_dispatch:
