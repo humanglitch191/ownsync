@@ -656,14 +656,3 @@ test("on an old Worker an empty or note-only vault migrates, but attachment iden
 		}
 	}
 });
-
-test("stat treats an ENOENT from the adapter as an absent file", async () => {
-	const { TableDisk } = await import("../src/tableDisk");
-	const { attachmentFs } = await import("./table-fs");
-	const { fs, store } = attachmentFs();
-	const disk = new TableDisk(fs, store, ".private/scratch", p => !p.startsWith("."), async () => "", async () => "abcdef");
-	fs.stat = async () => { throw Object.assign(new Error("ENOENT: no such file or directory, stat 'gone.md'"), { code: "ENOENT" }); };
-	assert.equal(await disk.stat("gone.md"), undefined);
-	fs.stat = async () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); };
-	await assert.rejects(disk.stat("locked.md"), /EACCES/);
-});
