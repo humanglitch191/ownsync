@@ -27,7 +27,8 @@ export class TableDisk implements DiskPort {
 	async stat(path: string) {
 		this.check(path);
 		if (this.occupied(path)) return { path, size: -1, mtime: 0 };
-		const f = await this.fs.stat(path);
+		// Desktop's adapter throws ENOENT instead of returning null when the file vanished after the event.
+		const f = await this.fs.stat(path).catch(e => { if ((e as { code?: string })?.code === "ENOENT") return null; throw e; });
 		return f?.type === "file" ? { path, size: f.size, mtime: f.mtime } : undefined;
 	}
 	async list() {
