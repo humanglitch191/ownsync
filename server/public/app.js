@@ -315,7 +315,7 @@ const VAULT_PAGES = ["overview", "devices", "storage"];
 const vaultOf = () => o.vaults.find((v) => v.id === here.vault) ?? null;
 document.addEventListener("click", () => { for (const m of document.querySelectorAll(".vmenu")) m.hidden = true; });
 
-async function dashboard(page = here.page, vault = here.vault) {
+async function dashboard(page = here.page, vault = here.vault, deferredCleanup) {
 	let buckets = [];
 	try {
 		o = await api("/api/overview");
@@ -324,7 +324,7 @@ async function dashboard(page = here.page, vault = here.vault) {
 		if (here.vault && (here.page === "overview" || here.page === "storage")) buckets = await api(`/api/vaults/${here.vault}/cleanup/sizes`, {});
 	} catch (err) { return err.status === 401 ? welcome() : show(h("p", { class: "error" }, failure(err))); }
 	const moved = app.dataset.page !== here.page;
-	show(shell(PAGES[here.page](vaultOf(), buckets)));
+	show(shell(PAGES[here.page](vaultOf(), buckets, here.vault === vault ? deferredCleanup : undefined)));
 	if (moved) scrollTo(0, 0);
 	app.dataset.page = here.page;
 }
@@ -500,7 +500,7 @@ function when(t) {
 	return `${back === 0 ? "Today" : back === 1 ? "Yesterday" : dayLabel(t)}, ${time}`;
 }
 
-function moveCard(v) {
+function moveCard(v, deferredCleanup) {
 	const move = v.move, error = h("p", { class: "error", hidden: true });
 	const action = async (op, id) => {
 		try {
@@ -508,12 +508,7 @@ function moveCard(v) {
 			let result = await send(op);
 			if (op === "cancel" || (op === "gone" && !result.waiting.length)) result = await send("reclaim");
 			while (result.more) result = await send("reclaim");
-			if (result.reclaimAt) {
-				error.textContent = `Cleanup is possible from ${new Date(result.reclaimAt).toLocaleDateString(undefined, { day: "numeric", month: "long" })}, 30 days after the move. Until then, your old data stays as a safety net.`;
-				error.hidden = false;
-				return;
-			}
-			await dashboard("storage");
+			await dashboard("storage", v.id, result.reclaimAt);
 		} catch (e) {
 			error.textContent = e.message === "daily reserve" ? "Cleanup will fit after the daily reset at midnight UTC." : FAILED;
 			error.hidden = false;
@@ -524,7 +519,12 @@ function moveCard(v) {
 	if (move.phase === "stage" || move.phase === "frozen")
 		children.push(button("Cancel move", () => confirmDialog("Cancel the move?", "Devices can continue using the old vault.", "Keep moving", "Cancel move", () => action("cancel"))));
 	const opens = move.phase === "waiting" && !move.waiting.length && move.reclaimAt > Date.now() ? new Date(move.reclaimAt).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" }) : null;
-	if (move.phase === "cancelled" || move.phase === "waiting" && !move.waiting.length && !opens)
+	const waitingForCleanup = move.phase === "waiting" && !move.waiting.length && !opens;
+	if (waitingForCleanup && deferredCleanup && deferredCleanup === move.reclaimAt) {
+		error.textContent = `Cleanup is possible from ${new Date(deferredCleanup).toLocaleDateString(undefined, { day: "numeric", month: "long" })}, 30 days after the move. Until then, your old data stays as a safety net.`;
+		error.hidden = false;
+	}
+	if (move.phase === "cancelled" || waitingForCleanup)
 		children.push(button("Finish cleanup", () => action("reclaim")));
 	if (move.phase === "waiting") for (const id of move.waiting) {
 		const device = v.devices.find(d => d.id === id.slice(0, 8).toUpperCase());
@@ -547,7 +547,7 @@ function migrationCard(v) {
 			"The first updated device will migrate this vault. Older devices will need to update before syncing again."));
 }
 
-function storagePage(v, buckets) {
+function storagePage(v, buckets, deferredCleanup) {
 	const view = VIEWS.find(([, m]) => m === months)[0];
 	const current = period(Date.now(), months), periods = new Map([[current.start, { ...current, old: 0, deleted: 0 }]]);
 	for (const b of buckets) {
@@ -585,7 +585,7 @@ function storagePage(v, buckets) {
 		h("p", { class: "lede" }, h("b", {}, size(v.bytes)), " on your Worker.",
 			removable.length ? [" ", h("b", {}, size(sum(removable, bytes))), ` of it is attachment history from ${listed(removable.map((r) => r.label).reverse())} that you can remove.`] : null),
 		sizeBar(v, buckets),
-	...(v.move ? [moveCard(v)] : []),
+	...(v.move ? [moveCard(v, deferredCleanup)] : []),
 		...(v.migration === "failedToday" || v.migration === "legacy" ? [migrationCard(v)] : []),
 		h("div", { class: "cols" },
 			h("section", { class: "card" },

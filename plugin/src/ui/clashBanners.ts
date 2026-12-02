@@ -77,9 +77,13 @@ export class ClashBanners{
             keys.sort((a,b)=>a.n-b.n);
             for(let i=0;i<keys.length;i+=2){
                 const slots=keys.slice(i,i+2),group=item+'/'+rev+'/'+slots[0]!.n;
-                const remote=await c.version(item,slots[0]!),theirs=remote.content;
+                let remote:Awaited<ReturnType<typeof c.version>>,mine:typeof base.content;
+                try{
+                    remote=await c.version(item,slots[0]!);
+                    mine=slots[1]?(await c.version(item,slots[1])).content:base.content;
+                }catch{continue}
+                const theirs=remote.content;
                 const writer=Object.keys(remote.last).find(key=>remote.last[key]===remote.op);
-                const mine=slots[1]?(await c.version(item,slots[1])).content:base.content;
                 if(typeof mine!=='string'||typeof theirs!=='string')continue;
                 const left=ChangeSet.of(edits(mine,text),mine.length),right=ChangeSet.of(edits(theirs,text),theirs.length);
                 // An unmappable difference is still protected in History.

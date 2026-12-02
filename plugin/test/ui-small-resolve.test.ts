@@ -314,6 +314,34 @@ test("successive remote saves share one answer and a second region keeps its pro
 	assert.deepEqual(releases[1], ["7/1", "7/2"]);
 });
 
+test("an unreadable saved copy leaves its pair protected and another pair available to resolve", async () => {
+	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
+	const mine = "local\n", theirs = "remote\n";
+	const screen = { value: mine, generation: 0, diskGeneration: 0 };
+	const slots = [1, 2, 3, 4].map(n => ({ rev: 4, n, reason: "clash" }));
+	const releases: unknown[] = [];
+	const host = new ClashBanners({} as never, {
+		review: async () => ({ screen, state: { base: { op: "head", content: mine } } }),
+		client: {
+			versions: async () => slots,
+			version: async (_: string, k: { n: number }) => {
+				if (k.n === 2) throw Error("Version unavailable");
+				return { content: k.n % 2 === 0 ? mine : theirs, last: {} };
+			},
+			replace: async (_: string, _text: string, _screen: unknown, _op: string, release: unknown) => {
+				releases.push(release);
+				return true;
+			},
+		},
+	} as never, () => true);
+	const parts = await host.parts("note");
+	assert.equal(parts.length, 1);
+	assert.equal(parts[0]!.theirs, theirs);
+	assert.deepEqual(releases, []);
+	assert.equal(await host["done"]("note", parts), "done");
+	assert.deepEqual(releases, [slots.slice(2)]);
+});
+
 test("zero-row cleanup needs accounted-for text and an accepted guarded replacement", async () => {
 	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
 	const mine = "local\n";

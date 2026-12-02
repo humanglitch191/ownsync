@@ -50,7 +50,9 @@ export function validVaultPath(path: unknown): path is string {
         /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
 }
 export function checkPath(path: unknown): asserts path is string {
-    if (!validVaultPath(path)) throw new InvalidPath("Invalid vault path: " + String(path));
+    if (validVaultPath(path)) return;
+    const detail = typeof path === "string" ? ": " + path.slice(0, 300) + (path.length > 300 ? "…" : "") : "";
+    throw new InvalidPath("Invalid vault path" + detail);
 }
 function checkNames(names: unknown, count:number): asserts names is string[] {
     if(!Array.isArray(names) || names.length!==count)throw Error("Incomplete snapshot names");

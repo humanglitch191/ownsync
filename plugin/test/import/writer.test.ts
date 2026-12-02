@@ -84,6 +84,24 @@ async function setup(t: TestContext, broken = false) {
     return { source, destination, temp, vaultPath, reads };
 }
 
+test('desktop backup distinguishes a missing folder from a permission error', async () => {
+    const vaultPath = path.resolve('vault'), parent = path.resolve('backup');
+    for (const code of ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM']) {
+        const error = Object.assign(Error('Cannot resolve backup folder'), { code });
+        const input = { ...fs, realpath: async (p: string) => {
+            if (p === parent) throw error;
+            return p;
+        } } as typeof fs;
+        await assert.rejects(desktopBackup(input, path, vaultPath, parent), cause => {
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+                assert.ok(cause instanceof Error);
+                assert.equal(cause.message, 'No folder at ' + parent + '. Make the folder first, then type its full path.');
+            } else assert.equal(cause, error);
+            return true;
+        });
+    }
+});
+
 test('released store exports queues, plain files, buffers, History, private bytes and a two-part notes-only snapshot', async t => {
     const { source, destination, vaultPath, reads } = await setup(t);
     const result = await writeLegacyBackup(source, destination);
