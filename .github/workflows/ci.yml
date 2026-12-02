@@ -28,17 +28,23 @@ jobs:
         working-directory: protocol
         run: npm test
 
-      # The plugin's tests also run the Worker under wrangler dev, so the server is installed first.
+      # The plugin's tests run the Worker under wrangler dev, and two server tests use the plugin's
+      # IndexedDB stand-in, so both are installed first.
+      - name: Install
+        run: |
+          npm ci --prefix server
+          npm ci --prefix plugin
+
       - name: Server
         working-directory: server
         run: |
-          npm ci
           npm run typecheck
           npm test
 
       - name: Plugin
         working-directory: plugin
+        env:
+          OWNSYNC_OPEN_BYTES: "41943040" # the release value, as in release.yml
         run: |
-          npm ci
           npm test
           npm run build
