@@ -142,7 +142,15 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 .ownsync-side { margin: var(--size-4-2) var(--size-4-3); }
 
 .setting-item-control.ownsync-resolve-actions { flex-wrap: wrap; }
-.ownsync-resolve { padding-top: var(--view-top-spacing-markdown, 0); }
+/* The banner sits above the note: same width as the text, each part a card, each side a scrolling box. */
+.ownsync-resolve { padding: var(--view-top-spacing-markdown, 0) var(--size-4-4) 0; max-width: calc(var(--file-line-width, 700px) + 2 * var(--size-4-4)); margin: var(--size-4-2) auto 0; }
+.ownsync-resolve-part { margin-top: var(--size-4-3); padding: var(--size-4-3) var(--size-4-4); border: 1px solid var(--background-modifier-border); border-radius: var(--radius-m); background: var(--background-primary-alt); }
+.ownsync-resolve-part .setting-item, .ownsync-resolve-done.setting-item { padding: 0; border: 0; background: none; }
+.ownsync-resolve-part .setting-item-heading { margin-bottom: var(--size-4-2); }
+.ownsync-resolve-part .ownsync-side { margin: 0 0 var(--size-4-3); }
+.ownsync-resolve-part .ownsync-side > .setting-item-name { font-size: var(--font-ui-small); color: var(--text-muted); margin-bottom: var(--size-4-1); }
+.ownsync-resolve-part .ownsync-shown { max-height: 14em; overflow-y: auto; padding: var(--size-4-2) var(--size-4-3); border-radius: var(--radius-s); background: var(--background-secondary); }
+.ownsync-resolve-done.setting-item { margin-top: var(--size-4-3); }
 .ownsync-resolve button[hidden] { display: none; }
 :is(.ownsync-resolve, :has(> .ownsync-resolve)) + .markdown-source-view { --view-top-spacing-markdown: 0px; }
 

@@ -109,7 +109,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 			if (!expanded) return;
 			for (let i = 0; i < items.length; i++) {
 				const part = items[i]!;
-				const partEl = bodyEl.createDiv();
+				const partEl = bodyEl.createDiv({ cls: "ownsync-resolve-part" });
 				new Setting(partEl).setName(partHeading(i, items.length, part.line)).setHeading();
 				renderSide(partEl, "Mine", part.mine, part.mineDevice);
 				renderSide(partEl, "Theirs", part.theirs, part.theirsDevice);
@@ -117,7 +117,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 				actions.controlEl.addClass("ownsync-resolve-actions");
 				for (const action of flow.list.each) actionButton(actions, flow, action, [part]);
             }
-            if(flow.list.all?.length){const done=new Setting(bodyEl);for(const action of flow.list.all)actionButton(done,flow,action,items)}
+            if(flow.list.all?.length){const done=new Setting(bodyEl);done.settingEl.addClass("ownsync-resolve-done");for(const action of flow.list.all)actionButton(done,flow,action,items)}
 		});
 	};
 
