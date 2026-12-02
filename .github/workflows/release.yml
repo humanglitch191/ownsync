@@ -41,6 +41,8 @@ jobs:
 
       - name: Build
         working-directory: plugin
+        env:
+          OWNSYNC_OPEN_BYTES: "41943040" # 40 MiB: opens an attachment up to the default 20 MiB Largest attachment
         run: |
           npm ci
           npm run build

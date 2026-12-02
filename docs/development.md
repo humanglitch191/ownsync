@@ -6,4 +6,4 @@
 
 Install dependencies in `plugin/` and `server/` separately. Run `npm test` in either directory. Run `npm run typecheck` in `server/`.
 
-In `plugin/`, `npm run dev` watches the sources. A production `npm run build` requires a positive integer `OWNSYNC_OPEN_BYTES`. It is the release opening allowance in bytes. Use the approved release value. The build writes `main.js` and bundles the lazy move reader inside it. The installed package also needs `manifest.json` and `styles.css`.
+In `plugin/`, `npm run dev` watches the sources. A production `npm run build` requires a positive integer `OWNSYNC_OPEN_BYTES`. It is the release opening allowance in bytes. Releases use 41943040 (40 MiB), enough to open an attachment up to the default 20 MiB Largest attachment. The build writes `main.js` and bundles the lazy move reader inside it. The installed package also needs `manifest.json` and `styles.css`.

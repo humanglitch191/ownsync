@@ -1,6 +1,6 @@
 # Verification for 0.2.7
 
-The final engine passed 316 plugin tests and 126 Worker tests. Both TypeScript checks passed. The release build was checked with an opening allowance and refused to build with it unset.
+The final engine passed 359 plugin tests and 126 Worker tests. Both TypeScript checks passed. The release build was checked with an opening allowance and refused to build with it unset.
 
 ## Packaged Obsidian runs
 
