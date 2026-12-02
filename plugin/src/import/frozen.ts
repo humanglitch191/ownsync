@@ -65,7 +65,9 @@ export async function frozenReads(host:string,keys:VaultKeys,frozen=true){
                     const w=f.row, opened=await P.openEnvelope(w.record,keys.vaultId,w.file,keys.keyFor);
                     if(opened.epoch!==keys.epoch)throw Error('Unverified placement epoch.');
                     const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(opened.plaintext));
-                    if(!visiblePath(data.path)||P.hex(await P.tablePathKey(await P.nameKey(first,keys.vaultId),data.path))!==P.hex(w.pathkey))throw Error('Invalid frozen path.');
+                    // Retain legacy-valid placements here. A frozen rename to an unsupported name
+                    // must supersede the previously staged path before moveSnapshot filters it.
+                    if(!visiblePath(data.path)||P.hex(await P.tablePathKey(await P.nameKey(first,keys.vaultId),data.path))!==P.hex(w.pathkey))throw Error('Invalid frozen path: '+String(data.path));
                     const coords={seq:w.seq,file:P.hex(w.file),epoch:opened.epoch,deleted:w.deleted};
                     if(opened.kind===P.KIND.noteRecord && w.version===null && data.kind==='note' && isLegacyItemId(data.id)
                         && (w.deleted===null?data.snapshot===undefined&&data.vector===undefined:(data.snapshot===undefined)!==(data.vector===undefined))){

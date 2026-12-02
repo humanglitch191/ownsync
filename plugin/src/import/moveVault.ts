@@ -1,3 +1,4 @@
+import {validVaultPath} from '../engine/client/seal';
 import {replayRecords,returnDevice} from './returnDevice';
 import {recoverySaves} from './recoverySaves';
 import type {ClientDatabase} from '../engine/client/database';
@@ -47,7 +48,7 @@ export function moveEndpoint(host:string,keys:VaultKeys,post:MoveHost['post']) {
 const utf8=new TextEncoder();
 type Backup=Awaited<ReturnType<typeof openBackup>>;
 function requireBody(source:LegacyBackupSource,row:Row){
-    if(source.phone && row.bytes.n>(source.snapshotJsonLimit??Infinity) && (row.deleted===null || recentlyDeleted(row.deleted,Date.now()).remaining>0))
+    if(validVaultPath(row.path) && source.phone && row.bytes.n>(source.snapshotJsonLimit??Infinity) && (row.deleted===null || recentlyDeleted(row.deleted,Date.now()).remaining>0))
         throw Error(row.path+' is too large for this phone to move. Move this vault on a computer first, then open it here.');
 }
 async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:Backup):AsyncGenerator<BackupFile>{
@@ -86,7 +87,7 @@ async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:
     }
     for(const [id,row] of delta.rows){
         yield {worker:true,source:'names',path:'frozen/'+id+'.json',bytes:utf8.encode(JSON.stringify(row))};
-        if('bytes' in row){
+        if('bytes' in row && validVaultPath(row.path)){
             const bytes=await cached.attachment(row.bytes);
             if(bytes && !await verifyAttachment(row.bytes,bytes,source.naming) || !bytes && row.deleted===null && row.bytes.n<=(source.snapshotJsonLimit??Infinity))throw Error('Incomplete frozen attachment '+row.path);
             if(bytes)yield {worker:true,source:'attachments',path:'frozen/'+id+'.bin',bytes};
@@ -98,8 +99,9 @@ async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:
         if(entry.parts.every((hash,i)=>original.inventory.snapshots?.get('snapshots/'+id+'/parts/'+i)===hash))continue;
         for(const [i,bytes] of parts.entries())yield {worker:true,source:'snapshots',path:'frozen/'+id+'/parts/'+i,bytes};
         yield {worker:true,source:'snapshots',path:'frozen/'+id+'/snapshot.json',bytes:utf8.encode(JSON.stringify({...entry,attachments:snapshot.attachments}))};
-        for(const note of snapshot.notes)yield {worker:true,source:'snapshots',path:'frozen/'+id+'/files/'+note.path,bytes:utf8.encode(note.text)};
+        for(const note of snapshot.notes)if(validVaultPath(note.path))yield {worker:true,source:'snapshots',path:'frozen/'+id+'/files/'+note.path,bytes:utf8.encode(note.text)};
         for(const a of snapshot.attachments){
+            if(!validVaultPath(a.path))continue;
             const bytes=await cached.attachment(a.ref);
             if(bytes){
                 if(!await verifyAttachment({...a.ref,u:a.ref.u??a.ref.h},bytes,source.naming))throw Error('Invalid snapshot attachment.');

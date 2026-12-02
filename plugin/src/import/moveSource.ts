@@ -1,6 +1,6 @@
 import {legacyItemId} from '../legacyItemId';
 import * as P from '../../../protocol/ownsync';
-import {ItemSeal,type Opened,type Value} from '../engine/client/seal';
+import {ItemSeal,validVaultPath,type Opened,type Value} from '../engine/client/seal';
 import type {VaultKeys} from '../keys';
 import {base64,unbase64,type Position,type Snapshot,type Stage} from './move';
 import {openDevice} from './store';
@@ -100,6 +100,10 @@ export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sea
             const row=frozen?.delta.rows.get(id)??note.row??(await device.attachment(id)).row;
             // A private creation has no accepted placement. Its ordinary save follows publication.
             if(!row)continue;
+            if(!validVaultPath(row.path)){
+                if(row.deleted===null)source.leftInPlace?.(row.path);
+                continue;
+            }
             if('kind' in row){
                 const state=frozen?.delta.states.get(id)??note.body;
                 if(!state)throw Error('Missing note body for '+row.path);

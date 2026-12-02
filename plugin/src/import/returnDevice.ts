@@ -1,3 +1,4 @@
+import {validVaultPath} from '../engine/client/seal';
 import {legacyItemId} from '../legacyItemId';
 import type {recoverySaves} from './recoverySaves';
 import {hex,nameKey,sha256} from '../../../protocol/ownsync';
@@ -67,8 +68,11 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             if(key.startsWith('table/note-state/'))noteIds.add(key.slice(17));
             if(key.startsWith('table/legacy/'))files.add(key.slice(13));
         }
-        const remaining=new Map((await source.files.list()).map(f=>[f.path,f]));
-        const editors=new Map([...source.editors()].map(e=>[e.view,e]));
+        const remaining=new Map((await source.files.list()).filter(f=>{
+            if(validVaultPath(f.path))return true;
+            source.leftInPlace?.(f.path);return false;
+        }).map(f=>[f.path,f]));
+        const editors=new Map([...source.editors()].filter(e=>validVaultPath(e.path)).map(e=>[e.view,e]));
         for(const note of noteIds){
             const item=legacyItemId(note),record=records.get(item);
             if(record?.kind==='note' && record.row.id!==note)throw Error('Conflicting legacy note identity.');
@@ -78,6 +82,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             const path=n.entry?.diskPath??n.oldMeta?.diskPath??n.entry?.row?.path;
             const views=[...editors.values()].filter(e=>e.path===path);
             const endpoints=[path,n.entry?.basePath,n.entry?.change?.path,n.intendedWrite?.path,n.intendedWrite?.kind==='move'?n.intendedWrite.from:undefined];
+            if([path,n.entry?.change?.path,n.entry?.inFlight?.change?.path,n.intendedWrite?.path,n.entry?.row?.path].some(p=>p!==undefined && !validVaultPath(p)))continue;
             const oversized=endpoints.find(p=>p && (remaining.get(p)?.size??0)>(source.snapshotJsonLimit??Infinity)), e=n.entry;
             const queued=n.queue.length || e?.unpublished || e?.change || e?.inFlight || e?.needsInitialPublish;
             if(oversized && (queued || e?.heldText!==undefined || e?.intended || n.intendedWrite || e?.needsSnapshotPublish ||
@@ -113,6 +118,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             const cut=record?.kind==='attachment'?record.row:record||!complete?undefined:null;
             const a=await db.attachment(file,projection);
             const path=a.local?.path??a.pending?.request.data.path??a.legacy?.path??a.row?.path;
+            if(path!==undefined && !validVaultPath(path))continue;
             const stat=path?remaining.get(path):undefined;
             if(stat && stat.size>(source.snapshotJsonLimit??Infinity)){
                 remaining.delete(stat.path);

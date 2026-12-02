@@ -1,3 +1,4 @@
+import {validVaultPath} from '../engine/client/seal';
 import { hex, nameKey } from '../../../protocol/ownsync';
 import { visiblePath } from '../core/table/path';
 import { verifyAttachment, type NamingKey } from './attachment';
@@ -58,6 +59,7 @@ export function backupEditor(view: string, path: string, editor: Pick<import('ob
         for (const ch of line) size += ch.length === 2 ? 4 : ch < '\u0080' ? 1 : ch < '\u0800' ? 2 : 3;
     }
     if (size <= limit && diskSize <= limit) return [{view, path, text:editor.getValue()}];
+    if (!validVaultPath(path)) return [];
     if (matches && offset === saved?.length && size + extraCR === diskSize) return [];
     throw Error(path + ' is open with unsaved changes and is too large to move on this device. Close it, or move this vault on a computer first.');
 }
@@ -90,7 +92,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
         }
         for (const entry of await source.files.list()) {
             check(visiblePath(entry.path), 'file name');
-            if (entry.size > limit) { yield inPlace(entry); continue }
+            if (!validVaultPath(entry.path) || entry.size > limit) { yield inPlace(entry); continue }
             const bytes = await source.files.readBinary(entry.path);
             const after = await source.files.stat(entry.path);
             check(after && entry.size === bytes.length && after.size === entry.size && after.mtime === entry.mtime, 'changed file ' + entry.path);
@@ -147,7 +149,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
                 // Read the recorded endpoints too. A move may have landed between a
                 // planner intent and its acknowledgement, with the old path absent.
                 for (const p of new Set([state?.diskPath ?? state?.change?.path ?? path, note.intendedWrite?.path, note.intendedWrite?.kind === 'move' ? note.intendedWrite.from : undefined])) {
-                    if (!p || left.has(p)) continue;
+                    if (!validVaultPath(p) || left.has(p)) continue;
                     const observation = await readFile(source.files, p);
                     check(observation.kind !== 'unreadable', 'note observation ' + p);
                     yield record('names', name(id) + '-' + name(p), { id, path: p, kind: observation.kind,
@@ -168,6 +170,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
                 (ref.s === undefined || ref.s === 1 && typeof ref.u === 'string' && !!ref.u), 'attachment reference');
             const encoded = JSON.stringify([ref.h, ref.n, ref.c, ref.s, ref.s === 1 ? ref.u : undefined]);
             const version = versions.get(encoded) ?? { ref, required: false, paths: new Map<string, number | null>() };
+            required &&= path === undefined || validVaultPath(path);
             if (required && !version.required) version.ref = ref;
             version.required ||= required;
             if (path && (!version.paths.has(path) || deletedAt !== null)) version.paths.set(path, deletedAt);
@@ -210,6 +213,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
         const byStage = new Map([...versions.values()].map(version => [version.ref.u, version]));
         for (const key of catalog.staged) {
             const id = key.slice(key.lastIndexOf('/') + 1), version = byStage.get(id);
+            if (version?.paths.size && ![...version.paths.keys()].some(validVaultPath)) continue;
             if (!version || version.ref.n > limit) throw Error('Cannot verify staged attachment ' + (version?.paths.keys().next().value ?? id) + '. Keep the original device and its private copy.');
             if (key.startsWith('table/blob/')) {
                 const bytes = await device.stagedBytes(id);
@@ -246,13 +250,14 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
                     return { id, path, body: version + '.bin', storage: version + '.json' };
                 }) }));
             for (const [part, bytes] of parts.entries()) yield worker(file('snapshots', id + '/parts/' + part, bytes));
-            for (const note of opened.notes) yield worker(file('snapshots', id + '/files/' + note.path, text(note.text)));
+            for (const note of opened.notes) if (validVaultPath(note.path)) yield worker(file('snapshots', id + '/files/' + note.path, text(note.text)));
         }
         for (const [key, { ref, required, paths }] of versions) {
-            const version = name(key), bytes = await bytesFor(ref);
+            const skipped = paths.size > 0 && ![...paths.keys()].some(validVaultPath);
+            const version = name(key), bytes = skipped ? undefined : await bytesFor(ref);
             if (required && ref.n <= limit) check(bytes !== undefined, 'required attachment body ' + ([...paths.keys()].join(', ') || ref.h));
             if (bytes === undefined) {
-                yield worker(record('attachments', version, { ...ref, status: ref.n > limit ? 'over opening allowance' : 'no longer stored',
+                yield worker(record('attachments', version, { ...ref, status: skipped ? 'unsupported vault path' : ref.n > limit ? 'over opening allowance' : 'no longer stored',
                     references: [...paths].map(([path, deletedAt]) => ({ path, deletedAt })) }));
             } else {
                 yield worker(record('attachments', version, ref));

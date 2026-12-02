@@ -44,11 +44,13 @@ export function hasInvalidPathCharacters(part: string): boolean {
 }
 
 export class InvalidPath extends Error {}
-export function checkPath(path: unknown): asserts path is string {
-    if (!visiblePath(path) || text.encode(path).length>4095 || path.split("/").some(part=>
+export function validVaultPath(path: unknown): path is string {
+    return visiblePath(path) && text.encode(path).length<=4095 && !path.split("/").some(part=>
         text.encode(part).length>255 || hasInvalidPathCharacters(part) ||
-        /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))
-        throw new InvalidPath("Invalid vault path");
+        /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+}
+export function checkPath(path: unknown): asserts path is string {
+    if (!validVaultPath(path)) throw new InvalidPath("Invalid vault path: " + String(path));
 }
 function checkNames(names: unknown, count:number): asserts names is string[] {
     if(!Array.isArray(names) || names.length!==count)throw Error("Incomplete snapshot names");

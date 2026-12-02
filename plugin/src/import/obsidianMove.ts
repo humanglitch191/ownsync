@@ -1,3 +1,4 @@
+import {validVaultPath} from '../engine/client/seal';
 import {FileSystemAdapter, MarkdownView, Platform, requestUrl, type App} from 'obsidian';
 import {concat,hex} from '../../../protocol/ownsync';
 import {visiblePath} from '../core/table/path';
@@ -40,7 +41,7 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
         for(const p of entries.files){
             const entry=await stat(p);
             if(!entry)throw Error('Missing scratch file '+p);
-            yield entry.size>codec.allowance.bytes?{left:entry}:{path:p.slice(scratch.length+1),bytes:await readFile(p)};
+            yield !validVaultPath(p.slice(scratch.length+1)) || entry.size>codec.allowance.bytes?{left:entry}:{path:p.slice(scratch.length+1),bytes:await readFile(p)};
         }
         for(const p of entries.folders)yield* privateFiles(p);
     }

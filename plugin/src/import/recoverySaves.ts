@@ -1,3 +1,4 @@
+import {validVaultPath} from '../engine/client/seal';
 import {legacyItemId} from '../legacyItemId';
 import * as Y from 'yjs';
 import {sha256,hex,hmac,engineKey} from '../../../protocol/ownsync';
@@ -51,6 +52,7 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
         return new Map(rows.map(row=>[row.base.item,row]));
     }
     async function create(path:string,value:Value,identity?:string,onDisk=false) {
+        if(!validVaultPath(path))return;
         const item=identity??await fingerprint('copy',path,typeof value==='string'?value:value.hash);
         const inc=await fingerprint('incarnation',item);
         const base:Opened={vault:codec.vault,item,incarnation:inc,kind:typeof value==='string'?'note':'attachment',version:1,
@@ -67,8 +69,10 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
             rev:deleted?2:1,op:c.op,path:c.row.path,deleted,...(deleted?{deletedFrom:1}:{}),content,last:{}};
     }
     async function submit(r:Replay){
+        if('cut' in r && r.cut && !validVaultPath(r.cut.row.path))return;
         if(r.kind==='private editor')return create(r.path,r.text);
         if(r.kind==='private file'){
+            if(!validVaultPath(r.path))return;
             const value=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(r.bytes);
             return create(r.path,value,await fingerprint('file',r.path),true);
         }
@@ -125,6 +129,7 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
                 if(p.staged)copies.push(await codec.stageAttachment(p.staged));
             }
         }
+        if(path!==undefined && !validVaultPath(path) || target!==undefined && !validVaultPath(target))return;
         if(!seed){
             if(!copies.length)return;
             if(!path)throw Error('Cannot identify the path of local work. Keep the verified backup.');
