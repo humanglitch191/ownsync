@@ -6,7 +6,7 @@ import {EditorView,ViewPlugin} from '@codemirror/view';
 import {VaultClient,type VaultAdapter} from './engine/client/vault';
 import {publishInventory} from './engine/client/inventory';
 import {ClientDatabase} from './engine/client/database';
-import {OpenBudget,TooLarge,checkPath,type Opened,type Value,type Attachment} from './engine/client/seal';
+import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type Attachment} from './engine/client/seal';
 import type {Projection,State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
@@ -17,6 +17,7 @@ import {createLiveLetters,createLiveSession} from './ui/live';
 import {keepBoth} from './merge/attachments';
 import {visiblePath} from './core/table/path';
 import {conflictName} from './core/places';
+import type {WaitingItem} from './ui/status';
 
 const equal=(a:Value,b:Value)=>typeof a==='string'||typeof b==='string'?a===b:a.hash===b.hash&&a.size===b.size;
 type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
@@ -116,11 +117,17 @@ export class VaultSession extends Component {
         if(f.stat.size>limit)return `Too large to sync from this device (${f.stat.size.toLocaleString()} bytes; this device's limit is ${limit.toLocaleString()} bytes). It stays here.`;
     }
     localWaiting(){
-        if(this.limits?.attachments===false)return [];
-        return this.app.vault.getFiles().flatMap(f=>{
-            const detail=!this.itemAt(f.path) && this.included(f.path) && this.localLimit(f);
-            return detail?[{id:f.path,name:f.path,sinceLabel:'',reason:'too large' as const,detail}]:[];
-        });
+        const waiting:WaitingItem[]=[];
+        for(const f of this.app.vault.getFiles()){
+            const path=f.path;
+            if(this.itemAt(path)||!this.included(path))continue;
+            if(!validVaultPath(path))waiting.push({id:path,name:path,sinceLabel:'',reason:'unsupported name'});
+            else if(this.limits?.attachments!==false){
+                const detail=this.localLimit(f);
+                if(detail)waiting.push({id:path,name:path,sinceLabel:'',reason:'too large',detail});
+            }
+        }
+        return waiting;
     }
     private checkAttachment(kind:string,size:number){
         if(kind==='attachment' && this.limits && (!this.limits.attachments || size>this.limits.maxBytes))throw new TooLarge();
@@ -319,7 +326,7 @@ export class VaultSession extends Component {
     }
     private async enroll(file:TFile){
         const path=file.path;
-        if(this.closed||this.joining||this.paths.has(path)||!this.included(path)||this.localLimit(file)||this.app.vault.getFileByPath(path)!==file)return;
+        if(this.closed||this.joining||this.paths.has(path)||!this.included(path)||!validVaultPath(path)||this.localLimit(file)||this.app.vault.getFileByPath(path)!==file)return;
         await this.client.serialize('path/'+path,async()=>{
             if(!this.closed&&!this.paths.has(path)&&this.app.vault.getFileByPath(path)===file)
                 await this.client.create(path,file.extension.toLowerCase()==='md'?'note':'attachment').catch(error=>{

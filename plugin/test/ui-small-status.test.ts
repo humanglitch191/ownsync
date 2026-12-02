@@ -51,6 +51,7 @@ test("status wording matches 21c728b across connection states and waiting reason
 		["sending", "Sending now.", "Wait a moment — this happens automatically."],
 		["offline", "Waiting until this device is back online.", "Check your internet connection, then click Try now."],
 		["refused", "The sync server refused this file.", "Click Try now. If it keeps happening, the details can help when asking for support."],
+		["unsupported name", "This name cannot sync. The file stays on this device.", "Rename the file or folder to sync it."],
 		["too large", "This file is too large to sync.", "Make the file smaller or move it out of the vault."],
 		["too large for this device", "This file is too large for this device.", "Raise the limit or switch attachments on in Settings → Ownsync to get it."],
 		["no room on this device", "There's no room for this file on this device.", "Free up space on this device, then download it."],

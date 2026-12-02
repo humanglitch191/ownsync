@@ -282,3 +282,51 @@ test('a legacy deletion vector cannot adjudicate a queued deletion-only edit',as
     const [row]=await s.seeds();
     assert.equal(row!.placement,undefined);assert.ok(row!.pins.some(pin=>pin.content===noteText(state)));
 });
+
+test('replay keeps a settled tombstone off a path reused by a different synced note', async()=>{
+    const path='Plan.md', replacementId='33'.repeat(16), replacementFile='44'.repeat(16);
+    const replacementText='Replacement on the same path', doc=new Y.Doc();
+    doc.getText('t').insert(0,replacementText);
+    const replacementBody=Y.encodeStateAsUpdate(doc);doc.destroy();
+    const oldDoc=new Y.Doc();
+    Y.applyUpdate(oldDoc,fixture.base);
+    const deletion=b64(Y.encodeSnapshot(Y.snapshot(oldDoc)));oldDoc.destroy();
+    const records=cut(fixture.base,2);
+    const old=records.get(id)!;
+    old.row={...old.row,snapshot:deletion} as typeof old.row;
+    const replacement={...old,op:'cc'.repeat(16),state:b64(replacementBody),
+        row:{kind:'note' as const,id:replacementId,file:replacementFile,path,seq:3,deleted:null}};
+    records.set(replacementId,replacement);
+    const disk=new Map([[path,replacementText]]);
+    const factory=await legacy('behind',kv=>{
+        const entry=fixture.behind.find(([k]:[string])=>k==='table/note-state/'+id)[1];
+        // f7ee410 retains the acknowledged tombstone row and the old basePath.
+        const {diskPath,...deletedEntry}=entry;
+        kv.put({...deletedEntry,row:old.row},'table/note-state/'+id);
+        kv.put(fixture.base,'state:'+id);
+        kv.put({...entry,id:replacementId,file:replacementFile,row:replacement.row,baseState:replacementBody,
+            baseStat:undefined},'table/note-state/'+replacementId);
+        kv.put(replacementBody,'state:'+replacementId);
+    });
+    const s=saves();
+    await replayRecords(source(factory,disk),records,s.submit);
+    const seeds=await s.seeds();
+    assert.equal(seeds.length,2);
+    const tombstone=seeds.find(row=>row.base.item===id)!;
+    assert.equal(tombstone.base.deleted,true);
+    assert.equal(tombstone.base.path,path);
+    assert.equal(tombstone.textBeforeDelete,'Plan');
+    assert.equal(tombstone.disk,undefined,'the reused disk file was never read as the old note');
+    assert.equal(tombstone.mine,undefined);
+    assert.equal(tombstone.placement,undefined);
+    assert.equal(tombstone.intent,undefined);
+    assert.equal(tombstone.previousPath,undefined);
+    assert.equal(tombstone.pins.length,0);
+    assert.equal(open(tombstone,undefined).put,undefined);
+    const live=seeds.find(row=>row.base.item===replacementId)!;
+    assert.equal(live.base.path,path);
+    assert.equal(live.base.deleted,false);
+    assert.equal(live.base.content,replacementText);
+    assert.equal(open(live,replacementText).shown,replacementText);
+    assert.equal(disk.get(path),replacementText);
+});

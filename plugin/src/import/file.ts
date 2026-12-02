@@ -19,12 +19,12 @@ export async function readFile(files: Files, path: string): Promise<FileObservat
     } catch { return { kind: 'unreadable' } }
 }
 
-export async function inspectNote(source: NoteSource, files: Files, cut: NoteCut | null | undefined, editors: readonly string[] = []) {
+export async function inspectNote(source: NoteSource, files: Files, cut: NoteCut | null | undefined, editors: readonly string[] = [], reusedPath?: string) {
     const { entry, intendedWrite } = source;
     const path = entry?.diskPath ?? source.oldMeta?.diskPath ?? intendedWrite?.path ?? entry?.change?.path ?? entry?.basePath ?? entry?.row?.path;
     const paths = new Set([path, intendedWrite?.path, intendedWrite?.kind === 'move' ? intendedWrite.from : undefined]);
     const observations = new Map<string, FileObservation>();
-    for (const p of paths) if (p !== undefined) observations.set(p, await readFile(files, p));
+    for (const p of paths) if (p !== undefined) observations.set(p, p === reusedPath ? { kind: 'missing' } : await readFile(files, p));
     const existing = [...observations.values()].filter(f => f.kind === 'text');
     const ambiguous = existing.length > 1 || [...observations.values()].some(f => f.kind === 'unreadable');
     // A move may have landed before its intent was acknowledged. Check both endpoints.

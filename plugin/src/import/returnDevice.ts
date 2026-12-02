@@ -68,6 +68,8 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             if(key.startsWith('table/note-state/'))noteIds.add(key.slice(17));
             if(key.startsWith('table/legacy/'))files.add(key.slice(13));
         }
+        const liveNotePaths=new Set<string>();
+        for(const record of records.values())if(record.kind==='note' && record.row.deleted===null)liveNotePaths.add(record.row.path);
         const remaining=new Map((await source.files.list()).filter(f=>{
             if(validVaultPath(f.path))return true;
             source.leftInPlace?.(f.path);return false;
@@ -80,7 +82,10 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
                 deleted:record.row.deleted!==null,snapshot:record.row.snapshot,vector:record.row.vector,state:unbase64(record.state)}:record||!complete?undefined:null;
             const n=await db.note(note,projection,c.outbox.filter(e=>e.doc===note));
             const path=n.entry?.diskPath??n.oldMeta?.diskPath??n.entry?.row?.path;
-            const views=[...editors.values()].filter(e=>e.path===path);
+            // A settled local deletion can retain its old path in the row and baseline.
+            // The frozen live note, not that tombstone, owns any file now at that name.
+            const reusedPath=cut?.deleted && n.entry?.row?.deleted!=null && liveNotePaths.has(cut.path)?cut.path:undefined;
+            const views=[...editors.values()].filter(e=>e.path===path && e.path!==reusedPath);
             const endpoints=[path,n.entry?.basePath,n.entry?.change?.path,n.intendedWrite?.path,n.intendedWrite?.kind==='move'?n.intendedWrite.from:undefined];
             if([path,n.entry?.change?.path,n.entry?.inFlight?.change?.path,n.intendedWrite?.path,n.entry?.row?.path].some(p=>p!==undefined && !validVaultPath(p)))continue;
             const oversized=endpoints.find(p=>p && (remaining.get(p)?.size??0)>(source.snapshotJsonLimit??Infinity)), e=n.entry;
@@ -89,7 +94,15 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
                 e?.firstTextPending || e?.editor==='owed-doc' || e?.editor==='owed-recover' || n.oldMeta?.owed || n.oldMeta?.writing))
                 throw Error(oversized+' has changes waiting to sync and is too large to move on this device. Move this vault on a computer first.');
             if(oversized)continue;
-            const plan=await inspectNote(n,source.files,cut,views.map(e=>e.text));
+            const plan=await inspectNote(n,source.files,cut,views.map(e=>e.text),reusedPath);
+            const restorePath=plan.placementPlan.kind==='restore'?plan.placementPlan.path:undefined;
+            if(reusedPath && (restorePath===reusedPath || restorePath===undefined && plan.action.kind==='edit' && plan.action.revive)){
+                const texts=plan.action.kind==='edit'?[plan.action.text]:
+                    plan.action.kind==='no provable base: clash copy'?plan.action.texts:
+                    plan.localText===undefined?[]:[plan.localText];
+                plan.action={kind:'no provable base: clash copy',reason:'The deleted note’s path is now owned by another note.',texts};
+                plan.placementPlan={kind:'none'};
+            }
             for(const [p,file] of plan.observations)if(file.kind==='text')remaining.delete(p);
             for(const e of views)editors.delete(e.view);
             if(!complete && !record && plan.action.kind==='no provable base: clash copy'){

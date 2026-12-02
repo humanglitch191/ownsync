@@ -20,6 +20,7 @@ export type WaitingReason =
 	| "sending"
 	| "offline"
 	| "refused"
+	| "unsupported name"
 	| "too large"
 	| "too large for this device"
 	| "no room on this device"
@@ -202,6 +203,11 @@ const REASONS: Record<WaitingReason, {
 		todo: "If it keeps happening, the details can help when asking for support.",
 		kind: "problem",
 	},
+    "unsupported name": {
+        why: "This name cannot sync. The file stays on this device.",
+        todo: "Rename the file or folder to sync it.",
+        kind: "problem",
+    },
 	"too large": {
 		why: "This file is too large to sync.",
 		todo: "Make the file smaller or move it out of the vault.",
