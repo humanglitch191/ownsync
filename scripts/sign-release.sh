@@ -12,4 +12,5 @@ grep -q "\"version\": \"$v\"" plugin/manifest.json || fail "plugin/manifest.json
 grep -qx "export const VERSION = \"$v\";" server/src/dashboard.ts || fail "server/src/dashboard.ts isn't at $v."
 git -c gpg.format=ssh tag -s "$v" -m "$v"
 scripts/verify-release-tag.sh "$v" > /dev/null || { git tag -d "$v" > /dev/null; fail "Deleted tag $v: it doesn't pass the updater's check."; }
-echo "Signed $v. Publish it with: git push origin main $v"
+# The release branch is what the Deploy button installs. --atomic: a rejected part publishes nothing.
+echo "Signed $v. Publish it with: git push --atomic origin main $v $v^{commit}:refs/heads/release"

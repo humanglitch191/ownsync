@@ -1,0 +1,838 @@
+import {snapshotPages,snapshotPageCapacity,SNAPSHOT_PAGE_REFS} from "../../../../server/src/itemsCodec";
+import type {Head,ItemClientFrame,ItemServerFrame,VersionKey} from "../../../../server/src/itemsCodec";
+import type {VaultKeys} from "../../keys";
+import type {Status} from "./connection";
+import {FlushClock,resolveRange,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
+import {EngineConnection,type ConnectionSink} from "./connection";
+import {InventorySocket} from "./inventorySocket.ts";
+import {MissingOpening,readInventory} from "./inventory";
+import type {openHeadList} from "./headList";
+import {ClientDatabase} from "./database.ts";
+import {LocalItem} from "./localItem.ts";
+import {ItemSeal,openedLink,OpenBudget,TooLarge,InvalidPath,checkPath,type OpenSnapshot,type Attachment,type Opened,type Value} from "./seal.ts";
+
+class UnavailableVersion extends Error {}
+class ChunkStoreFailure extends Error {}
+function chunkStore<T>(request:Promise<T>):Promise<T> {
+    return request.catch(cause=>{throw new ChunkStoreFailure("Local chunk store failed: "+String(cause))});
+}
+type Local = LocalItem<Opened,Value>;
+type Request = Exclude<ItemClientFrame,{t:"since"}>;
+type Frame = Exclude<ItemServerFrame,{t:"more"|"done"}>;
+type Snapshot = Extract<Frame,{t:"snapshot"}>;
+type VersionInfo = Extract<Frame,{t:"versionInfo"}>;
+type Reply = {accept:(f:Frame)=>void; reject:(e:Error)=>void};
+export interface VaultAdapter {
+    // Return a host view belonging to this item, independent of any other item's path claim.
+    // An unavailable observation rejects and is retried. Empty text is an actual observation.
+    publishInventory?(prefix:string,signal:AbortSignal):Promise<void>;
+    accept?(head:Opened):void;
+    committed?(item:string,error?:unknown):void;
+    presented?(item:string,local:Local):Promise<void>;
+    readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    status(value:Status):void;
+    problem(item:string|undefined, error:unknown):void;
+    relay?(item:string,value:unknown,delivery:{session:string;order:number;expires:number}):void;
+    itemStatus?(item:string,state:"too large for this device"|"missing on this device"|"ready"):void;
+}
+const LIVE_MS=5000; // The owner's live-preview lifetime.
+const fresh = () => crypto.randomUUID().replace(/-/g,"");
+const equal = (a:Value,b:Value) => typeof a==="string" || typeof b==="string" ? a===b : a.hash===b.hash && a.size===b.size;
+const reason = (s:string) => {if(s!=="ok")throw Error("Worker refused: "+s)};
+const itemPart = (id:string) => {
+    if(!/^[a-f0-9]{32}$/.test(id))throw Error("Invalid item ID");
+    return id;
+};
+
+export class VaultClient {
+    readonly connection:EngineConnection;
+    readonly codec:ItemSeal;
+    afterCatchUp?:()=>Promise<void>;
+    private readonly link;
+    private readonly prefix:string;
+    private sessions = new Map<string,Promise<Local>>();
+    private tasks = new Map<string,Promise<void>>();
+    private waiting = new Map<string,Reply>();
+    private requests = new Map<string,Promise<unknown>>();
+    private inflight = new Map<string,string>(); // item -> op, transient until disconnect or an answer
+    private noRoom=new Set<string>();
+    private failed = new Set<string>();
+    private blocked = new Set<string>();
+    private oversized=new Map<string,number>();
+    private generation=0;
+    private status:Status="offline";
+    private readonly screen=fresh();
+    private focused=new Set<string>();
+    private peers=new Map<string,Map<string,number>>();
+    private readonly receiverStart=Date.now();
+    private live=new Map<string,{order:number;expires:number}>();
+    private relayOrder=0;
+    private announced=new Map<string,number>();
+    private clocks=new Map<string,FlushClock>();
+    private cursorCeiling=Infinity;
+
+    private list?:Awaited<ReturnType<typeof openHeadList>>;
+    private waitingForList=false;
+    private transportScope=new AbortController();
+    constructor(private host:string, private keys:VaultKeys, private db:ClientDatabase, private adapter:VaultAdapter,
+                private display:string, budget:OpenBudget, owner?:Uint8Array) {
+        this.link={...openedLink(keys),canFetchDeletedVersion:true};
+        this.prefix="vault/"+Array.from(keys.vaultId,b=>b.toString(16).padStart(2,"0")).join("")+"/";
+        const piece=(r:Attachment,n:string)=>this.prefix+"received/"+r.hash+"/"+n;
+        this.codec=new ItemSeal(keys,{
+            received:{
+                read:(r,n)=>chunkStore(db.update<Uint8Array,Uint8Array|undefined>(piece(r,n),x=>({result:x}))),
+                write:(r,n,b)=>chunkStore(db.update(piece(r,n),()=>({put:b,result:undefined}))),
+                remove:(r,n)=>chunkStore(db.update(piece(r,n),()=>({remove:true,result:undefined}))),
+                file:r=>this.adapter.readAttachment?.(r)??Promise.resolve(undefined),
+                fetch:n=>this.chunk(n),
+                confirmed:(r,value)=>db.update(this.prefix+"confirmed/"+r.stage,old=>
+                    value?{put:value,result:value}:{result:old as typeof value | {epoch:number;names:string[]}}),
+                epoch:(r,epoch)=>chunkStore(db.update<number,number|undefined>(
+                    this.prefix+"piece-key/"+r.hash+"/"+(r.chunks[0]??"empty"),
+                    old=>epoch===undefined?{result:old}:{put:epoch,result:epoch}))
+            },
+            read:(n,stage)=>chunkStore(db.update<Uint8Array,Uint8Array|undefined>(this.prefix+"chunk/"+stage+"/"+n,x=>({result:x}))),
+            write:(n,b,stage)=>chunkStore(db.update(this.prefix+"chunk/"+stage+"/"+n,()=>({put:b,result:undefined})))
+        },budget,(epoch,head,slot,owner)=>this.permits(epoch,head,slot,owner));
+        const sink:ConnectionSink={
+            cursor:async()=>{
+                let seq=await db.update<number,number>(this.prefix+"cursor",v=>({result:v??0}));
+                // Re-fetch queued heads as well: the previous delivery may have been damaged.
+                for(const key of await db.keys(this.prefix+"in/")){
+                    const [item,position]=key.slice((this.prefix+"in/").length).split("/");
+                    if(!await this.sizePaused(item!))seq=Math.min(seq,Number(position)-1);
+                }
+                return seq;
+            },
+            checkpoint:async seq=>{
+                const end=Math.min(seq,this.cursorCeiling);
+                try{await db.update<number,void>(this.prefix+"cursor",v=>end>(v??0)?{put:end,result:undefined}:{result:undefined})}
+                catch(e){this.adapter.problem(undefined,e)}
+            },
+            receive:f=>this.receive(f),
+            defer:async(f,e)=>{
+                if(f.t!=="item")throw e;
+                // If there is no space even for its sealed frame, replay from before this sequence.
+                this.cursorCeiling=Math.min(this.cursorCeiling,f.seq-1);
+                this.adapter.problem(f.item,e);
+            },
+            status:s=>this.changeStatus(s),problem:e=>adapter.problem(undefined,e)
+        };
+        this.connection=new EngineConnection(host,keys,sink,owner);
+    }
+    private permits(epoch:number,head:Head,slot:number,owner?:symbol){
+        return this.codec.allowance.run(async()=>(await this.inventory(epoch)).permits(epoch,head,slot,slot===0?"live":"unresolved"),owner);
+    }
+    // The caller owns the open budget, which serializes reads and page eviction.
+    private async inventory(epoch:number){
+        this.codec.checkLive(epoch);
+        if(this.list?.epoch===epoch)return this.list;
+        const key=this.keys.keyFor(epoch);
+        if(!key)throw Error("Missing current rotation key");
+        this.codec.allowance.release(this);this.list=undefined;
+        const list=await readInventory(this.db,this.prefix,this.keys.vaultId,key,epoch,this.codec.allowance,
+            ()=>this.connection.verifiedOpening(epoch),
+            read=>InventorySocket.use(this.host,this.keys,this.codec.allowance,read,this.transportScope.signal),
+            size=>this.codec.allowance.cache(this,size,()=>{this.list=undefined}));
+        this.codec.checkLive(epoch);
+        this.list=list;
+        this.waitForList(false);
+        return list;
+    }
+    private waitForList(waiting:boolean){
+        if(this.waitingForList===waiting)return;
+        this.waitingForList=waiting;this.showStatus();
+    }
+    private showStatus(){
+        this.adapter.status(this.status==="synced" && this.waitingForList ? "catching up" : this.status);
+    }
+    emptyAttachment(){return this.link.open(this.initial("0".repeat(32),"0".repeat(32),"attachment")) as Attachment}
+    async settled(){while(this.tasks.size)await Promise.all(this.tasks.values())}
+    connect(){this.connection.connect()}
+    disconnect(){this.transportScope.abort();this.connection.disconnect()}
+    private changeStatus(s:Status) {
+        const previous=this.status;
+        this.status=s;
+        if((previous==="daily limit" || previous==="catching up") && s==="synced")this.blocked.clear();
+        if(s==="connecting"){
+            this.transportScope.abort();this.transportScope=new AbortController();
+            this.generation++;
+            this.cursorCeiling=Infinity;
+            this.failed.clear();this.blocked.clear();
+        }
+        if(s!=="synced" && s!=="daily limit" && s!=="catching up"){
+            if(s!=="connecting")this.transportScope.abort();
+            this.generation++;
+            this.inflight.clear();
+            for(const waiter of this.waiting.values())waiter.reject(Error("Connection changed"));
+            this.waiting.clear();
+            this.peers.clear();
+        }
+        if(s==="synced" || s==="daily limit") {
+            this.syncPass().catch(e=>this.adapter.problem(undefined,e));
+            for(const item of this.focused)this.presence(item,true).catch(e=>this.adapter.problem(item,e));
+        }
+        this.showStatus();
+    }
+    serialize<T>(item:string, action:()=>Promise<T>):Promise<T> {
+        const old=this.tasks.get(item)??Promise.resolve(),next=old.then(action);
+        const tail=next.then(()=>{},()=>{});
+        this.tasks.set(item,tail);
+        void tail.then(()=>{if(this.tasks.get(item)===tail)this.tasks.delete(item)});
+        return next;
+    }
+    private observe(item:string,p:Promise<unknown>){p.catch(e=>{
+        if(e instanceof TooLarge)this.pauseSize(item).catch(err=>this.adapter.problem(item,err));
+        else this.adapter.problem(item,e);
+    })}
+    private initial(item:string,incarnation:string,kind:string):Opened {
+        return {vault:this.codec.vault,item:itemPart(item),incarnation:itemPart(incarnation),kind,
+            version:1,rev:0,epoch:this.keys.epoch,op:"0".repeat(32),path:null,deleted:true,last:{},content:null};
+    }
+    private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>):Promise<Local> {
+        const known=this.sessions.get(h.item);
+        if(known)return known;
+        const pending=(async()=>{
+            if(stored===undefined && h.rev){
+                const key="item/"+JSON.stringify([this.codec.vault,h.item,h.incarnation]);
+                stored=await this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,row=>({result:row}));
+            }
+            const parts=await this.adapter.attach(h,ref=>this.codec.attachment(ref,owner),stored,owner);
+            const local=await LocalItem.open(this.db,{device:this.display,initialBase:this.initial(h.item,h.incarnation,h.kind),
+                committed:e=>this.adapter.committed?.(h.item,e),link:this.link,merge:parts.merge,adapter:parts.adapter,equal},parts.disk,()=>{
+                parts.bind?.();
+                if(!parts.join)return;
+                this.codec.checkOpened(h);
+                const disk=parts.join();
+                if(disk!==undefined)return {base:h,disk};
+            }).catch(error=>{parts.unbind?.();throw error});
+            if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
+            return local;
+        })();
+        this.sessions.set(h.item,pending);
+        pending.catch(()=>{if(this.sessions.get(h.item)===pending)this.sessions.delete(h.item)});
+        return pending;
+    }
+    async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
+        checkPath(path);
+        const local=await this.open({...this.initial(item,inc,kind),path});
+        await local.retry({path,deleted:false});
+        await this.flush(item);
+        return item;
+    }
+    private async storedState(item:string,key?:string){
+        key??=(await this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+','))[0];
+        if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
+    }
+    async itemKind(item:string){return (await this.storedState(item))?.base.kind}
+    private async storedItem(item:string,key?:string){
+        const known=this.sessions.get(item);
+        if(known)return known;
+        const stored=await this.storedState(item,key);
+        if(!stored)return;
+        const base=stored.base;
+        if(base.path!==null)checkPath(base.path);
+        return this.open(base,undefined,stored);
+    }
+    async itemIds(includePaused=false){
+        const ids=new Set((await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')).map(k=>JSON.parse(k.slice(5))[1] as string));
+        if(includePaused)for(const key of await this.db.keys(this.prefix+'oversize/')){
+            const id=key.slice(key.lastIndexOf('/')+1);
+            if(await this.sizePaused(id))ids.add(id);
+        }
+        return [...ids];
+    }
+    get sessionId(){return this.screen}
+    present(item:string){return [...this.peers.get(item)??[]].filter(([,until])=>until>Date.now()).map(([id])=>id)}
+    async openKnown(){
+        for(const key of await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')){
+            const item=JSON.parse(key.slice(5))[1] as string;
+            try{await this.serialize(item,()=>this.storedItem(item,key))}
+            catch(error){
+                if(error instanceof TooLarge)await this.pauseSize(item);
+                else this.adapter.problem(item,error);
+            }
+        }
+    }
+    async item(item:string):Promise<Local>{
+        const local=await this.storedItem(item);
+        if(!local)throw Error("Item is unavailable");
+        return local;
+    }
+    async answerMissing(item:string,answer:"delete everywhere"|"bring back",expected?:{op:string;path:string},absent?:()=>Promise<boolean>){
+        return this.serialize(item,async()=>{
+            const local=await this.item(item);
+            const state=await local.state();
+            if(!local.missing || expected && (state.base.op!==expected.op || state.base.path!==expected.path) || absent && !await absent())return false;
+            await local.answerMissing(answer);this.adapter.itemStatus?.(item,"ready");await this.publish(item);return true;
+        });
+    }
+    async syncPass(){
+        const signal=this.transportScope.signal;
+        await this.recover();
+        if(this.status!=='synced'||signal.aborted)return;
+        try{
+            if(this.keys.epoch && this.adapter.publishInventory){
+                await this.adapter.publishInventory(this.prefix,signal);
+                if(signal.aborted)return;
+                const inbox=this.prefix+'in/';
+                const items=new Set((await this.db.keys(inbox)).map(key=>key.slice(inbox.length).split('/')[0]!));
+                for(const item of items)this.observe(item,this.serialize(item,async()=>{await this.drain(item);await this.publish(item)}));
+            }
+            if(this.afterCatchUp){
+                await this.settled();
+                if(!signal.aborted && this.status==='synced' && !this.waitingForList && this.cursorCeiling===Infinity)
+                    await this.afterCatchUp?.();
+            }
+        }catch(error){if(!signal.aborted)this.adapter.problem(undefined,error)}
+    }
+    resumePending(){return this.recover()}
+    private async recover(){
+        const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+','), inbox=this.prefix+"in/";
+        const pendingKeys=await this.db.keys(inbox);
+        const ids=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
+        const rows=new Map(localKeys.map(key=>[JSON.parse(key.slice(5))[1] as string,key]));
+        for(const item of rows.keys())ids.add(item);
+        if(this.status==="synced"){
+            for(const key of await this.db.keys(this.prefix+"snapshot/")){
+                const id=key.slice(key.lastIndexOf("/")+1);
+                this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
+            }
+        }
+        for(const item of ids)this.observe(item,this.serialize(item,async()=>{
+            if(await this.sizePaused(item))return;
+            if(rows.has(item))await this.storedItem(item,rows.get(item));
+            await this.drain(item);await this.publish(item);
+        }));
+    }
+    private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
+    private async receive(f:Frame){
+        if(f.t==="item"){
+            await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
+            this.failed.delete(f.item);
+            if(this.status==="synced" || this.status==="daily limit")
+                this.observe(f.item,this.serialize(f.item,async()=>{await this.drain(f.item);await this.publish(f.item)}));
+            return;
+        }
+        if(f.t==="ok" || f.t==="refused"){
+            const item=Array.from(this.inflight).find(([,op])=>op===f.op)?.[0];
+            if(!item)return;
+            // An unanswered put survives locally. Reconnect re-reads the head or resends it.
+            this.observe(item,this.serialize(item,async()=>{
+                const local=await this.item(item);
+                await this.codec.allowance.delivery(async owner=>{
+                    if(f.t==="ok"){
+                        const attempt=(await local.state()).attempts?.find(a=>a.put.op===f.op);
+                        if(attempt?.put.keep.length){
+                            const h=await this.version(item,{rev:f.rev,n:0},true,owner);
+                            if(h.op!==f.op || h.rev!==f.rev)throw Error("Clash readback does not match");
+                            await this.adopt(local,h,owner);
+                        }else await local.receive({kind:"ok",op:f.op,rev:f.rev},()=>{if(attempt)this.codec.checkLive(attempt.put.epoch)});
+                    }
+                    else {
+                        if(f.head){
+                            if(f.head.item!==item)throw Error("Wrong refusal item");
+                            // The cursor alone cannot recover the head nested in this reply.
+                            await this.db.update(this.inbox(f.head),()=>({put:f.head,result:undefined}));
+                        }
+                        const h=f.head?await this.openCurrent(f.head,0,n=>this.chunk(n),owner):null;
+                        if(h){
+                            this.codec.retainOpened(owner,h);
+                            await this.verifyCopies(local,h,owner);this.codec.checkOpened(h)
+                        }
+                        if(f.reason==="chunk")this.blocked.add(item);
+                        else if(f.reason==="rev"||f.reason==="full"||f.reason==="path"||f.reason==="epoch"){
+                            await local.receive({kind:"refused",op:f.op,reason:f.reason,head:h},()=>{if(h)this.codec.checkOpened(h)});
+                            if(f.reason==="full" || f.reason==="epoch" && !this.connection.canWrite(this.keys.epoch))this.blocked.add(item);
+                        } else throw Error("Unknown put refusal: "+f.reason);
+                        if(f.head)await this.db.update(this.inbox(f.head),()=>({remove:true,result:undefined}));
+                        if(this.blocked.has(item))this.adapter.problem(item,Error("Put refused: "+f.reason));
+                    }
+                });
+                if(this.inflight.get(item)===f.op)this.inflight.delete(item);
+                await this.publish(item);
+            }));
+            return;
+        }
+        if(f.t==="relay"){
+            // Relays are transient. Decrypt outside the connection's serialized delivery callback.
+            this.incomingRelay(f.item,f.sealed).catch(error=>this.adapter.problem(f.item,error));
+            return;
+        }
+        const key=f.t==="version"||f.t==="missingVersion" ? "version/"+[f.item,f.rev,f.n].join("/") :
+            f.t==="versionInfo"||f.t==="versionsDone" ? "versions/"+f.item :
+            f.t==="snapshot"||f.t==="snapshotsDone" ? "snapshots" :
+            f.t==="snapshotAnswer" ? "snapshot/"+f.id : f.t==="chunkAnswer" ? "put/"+f.id : "get/"+f.id;
+        this.waiting.get(key)?.accept(f);
+    }
+    private async openCurrent(wire:Head,slot:number,fetch:(id:string)=>Promise<Uint8Array>,owner?:symbol){
+        const row="item/"+JSON.stringify([this.codec.vault,wire.item,wire.inc]);
+        const check=async()=>{
+            const floor=await this.db.update<State<Opened,Value>,number>(row,s=>({result:s?.base.rev?s.base.epoch:0}));
+            if(wire.epoch<floor)throw Error("Live version predates item epoch");
+        };
+        await check();
+        const head=await this.codec.openLive(wire,slot,fetch,owner);
+        await check();
+        this.codec.checkOpened(head);
+        return head;
+    }
+    private async verifyCopies(local:Local,h:Opened,owner:symbol){
+        const attempt=(await local.state()).attempts?.find(a=>a.put.op===h.op);
+        if(!attempt)return;
+        for(const [index,expected] of attempt.put.keep.entries()){
+            const copy=await this.version(h.item,{rev:h.rev,n:index+1},true,owner);
+            if(copy.op!==expected.op || copy.incarnation!==expected.incarnation || copy.path!==expected.path ||
+                copy.rev!==expected.rev || copy.deleted!==expected.deleted ||
+                (copy.content===null || expected.content===null ? copy.content!==expected.content : !equal(copy.content,expected.content)))
+                throw Error("Clash copy readback does not match");
+        }
+        return attempt;
+    }
+    private async adopt(local:Local,h:Opened,owner:symbol){
+        this.codec.retainOpened(owner,h);
+        const own=(await this.verifyCopies(local,h,owner))?.put.head.content;
+        const head=own && typeof own!=="string" && own.stage && h.content!==null && equal(own,h.content)?{...h,content:own}:h;
+        await local.pull(head,()=>this.codec.checkOpened(h));
+    }
+    private async sizePaused(item:string){
+        if(this.oversized.get(item)===this.codec.allowance.bytes)return true;
+        const limit=await this.db.update<number,number|undefined>(this.prefix+"oversize/"+item,n=>({result:n}));
+        if(limit!==this.codec.allowance.bytes)return false;
+        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");return true;
+    }
+    private async pauseSize(item:string){
+        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");
+        await this.db.update(this.prefix+"oversize/"+item,()=>({put:this.codec.allowance.bytes,result:undefined}));
+    }
+    pausedForDisk(item:string){return this.noRoom.has(item)}
+    async waitingReason(id:string,state:State<Opened,Value>){
+        if(this.pausedForDisk(id))return 'no room on this device' as const;
+        if(await this.sizePaused(id))return 'too large for this device' as const;
+        if(this.failed.has(id))return "can't be opened" as const;
+        if(this.blocked.has(id))return 'refused' as const;
+        if(this.inflight.has(id)||state.attempts?.length||state.placement||state.intent||state.dirty)
+            return this.status==='offline'?'offline' as const:'sending' as const;
+    }
+    async itemStatus(item:string){
+        if(this.noRoom.has(item))return "no room for this file on this device";
+        if(await this.sizePaused(item))return "too large for this device";
+        return (await this.sessions.get(item))?.missing?"missing on this device":"ready";
+    }
+    async retryItem(item:string){
+        this.noRoom.delete(item);
+        await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
+        this.oversized.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
+        this.inflight.delete(item);
+        await this.serialize(item,async()=>{
+            await this.storedItem(item);
+            await this.drain(item);await this.publish(item);
+        });
+    }
+    async changeBudget(bytes:number){
+        if(bytes===this.codec.allowance.bytes)return;
+        this.codec.allowance.resize(bytes);
+        await this.retrySizePaused();
+    }
+    async retrySizePaused(){
+        for(const key of await this.db.keys(this.prefix+"oversize/"))
+            await this.retryItem(key.slice(key.lastIndexOf("/")+1));
+    }
+    private async drain(item:string) {
+        if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
+        const pending=await this.db.keys(this.prefix+"in/"+item+"/");
+        const unprocessed:{key:string;inc:string;rev:number}[]=[];
+        for(const key of pending) {
+            let frame:Head|undefined;
+            try{
+                frame=await this.db.update<Head,Head|undefined>(key,v=>({result:v}));
+                if(!frame)continue;
+                const packet=frame;
+                const local=await this.codec.allowance.delivery(async owner=>{
+                    const h=await this.openCurrent(packet,0,n=>this.chunk(n),owner);
+                    this.adapter.accept?.(h);
+                    const local=await this.open(h,owner);
+                    await this.adopt(local,h,owner);
+                    return local;
+                });
+                await this.db.update(key,()=>({remove:true,result:undefined}));
+                // since() supplies current heads. An authenticated successor carries the last
+                // operation map and supersedes an earlier unreadable delivery of this same item.
+                for(const earlier of unprocessed){
+                    if(earlier.inc===packet.inc && earlier.rev<packet.rev)
+                        await this.db.update(earlier.key,()=>({remove:true,result:undefined}));
+                }
+                this.failed.delete(item);
+                if(this.inflight.get(item)!==(await local.enqueue())?.op)this.inflight.delete(item);
+            }catch(e){
+                if(e instanceof TooLarge){await this.pauseSize(item);break}
+                if(e instanceof MissingOpening)this.waitForList(true);
+                else {
+                    this.failed.add(item);
+                    this.adapter.problem(item,e);
+                    if(frame && e instanceof InvalidPath)
+                        await this.db.update(this.prefix+"unreadable/"+item+"/"+frame.seq,()=>({put:frame,result:undefined}));
+                }
+                if(frame)unprocessed.push({key,inc:frame.inc,rev:frame.rev});
+            }
+        }
+        if(this.waitingForList && pending.length && (unprocessed.length<pending.length || this.failed.has(item))){
+            const inbox=this.prefix+"in/";
+            const remaining=await this.db.keys(inbox);
+            if(!remaining.some(key=>{
+                const other=key.slice(inbox.length).split("/")[0]!;
+                return !this.failed.has(other) && this.oversized.get(other)!==this.codec.allowance.bytes;
+            }))this.waitForList(false);
+        }
+        return pending.length===0;
+    }
+    async recoverUnreadable(item:string,seq:number){
+        if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
+        const key=this.prefix+"unreadable/"+itemPart(item)+"/"+seq;
+        const wire=await this.db.update<Head,Head|undefined>(key,h=>({result:h}));
+        if(!wire || wire.item!==item || wire.seq!==seq)throw Error("Recovery version unavailable");
+        return this.codec.recoverContent(wire,n=>this.chunk(n));
+    }
+    // Called after the host closes and independently re-reads a materialized file.
+    async attachmentWritten(item:string,ref:Attachment){
+        const state=await (await this.item(item)).state();
+        if(!state.base.rev || !state.base.content || typeof state.base.content==="string" || !equal(state.base.content,ref) || !this.adapter.readAttachment)return false;
+        ref=state.base.content;
+        if(state.pins.length || state.attempts?.length || state.replacement)return false;
+        const key="item/"+JSON.stringify([this.codec.vault,item,state.base.incarnation]);
+        const staged=ref.stage?ref.chunks.map(n=>this.prefix+"chunk/"+ref.stage+"/"+n):[];
+        return this.codec.attachmentWritten(ref,()=>this.adapter.readAttachment!(ref),names=>
+            this.db.removeIf<State<Opened,Value>>(key,[...new Set([...staged,...names.map(n=>this.prefix+"received/"+ref.hash+"/"+n)])],row=>
+                !!row && row.base.content!==null && equal(row.base.content,ref) &&
+                row.base.op===state.base.op && !row.pins.length && !row.attempts?.length && !row.replacement),state.base.epoch);
+    }
+    async flush(item:string){
+        return this.serialize(item,async()=>{
+            const empty=await this.drain(item);
+            await this.publish(item);
+            if(empty && this.status==="synced" && this.waitingForList){
+                try{await this.codec.allowance.run(()=>this.inventory(this.keys.epoch))}
+                catch(e){if(!(e instanceof MissingOpening))throw e}
+            }
+        });
+    }
+    private async publish(item:string):Promise<void> {
+        if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
+        const local=await this.sessions.get(item); if(!local)return;
+        const state=await local.state(), rev=state.placement?.fetchRevision;
+        if(rev!==undefined && this.connection.canWrite(this.keys.epoch) && (this.status==="synced" || this.status==="daily limit")){
+            const generation=this.generation;
+            let version:Opened|null=null;
+            try{
+                version=await this.version(item,{rev,n:0});
+                if(version.deleted || version.incarnation!==state.base.incarnation || version.kind!==state.base.kind)
+                    throw new UnavailableVersion("Pre-delete version belongs to a different item lifetime");
+            }
+            catch(e){
+                if(this.generation!==generation || this.status!=="synced" && this.status!=="daily limit")return;
+                if(!(e instanceof UnavailableVersion))throw e;
+                version=null;
+                this.adapter.problem(item,e);
+            }
+            if(this.generation!==generation)return;
+            await local.revivalVersion(rev,version);
+        }
+        const intent=await local.prepare();
+        if(intent){
+            const checked=await local.verify(intent);
+            if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
+                this.sessions.delete(item);
+                if(checked.kind==="no-room")this.noRoom.add(item);
+                await this.storedItem(item);
+                this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
+                return;
+            }
+        }
+        await local.dispatch(); await local.finish();
+        await this.adapter.presented?.(item,local);
+        const ref=state.base.content;
+        if(ref && typeof ref!=="string" && this.adapter.readAttachment && (state.intent ||
+            ref.stage && (await this.db.keys(this.prefix+"chunk/"+ref.stage+"/")).length))await this.attachmentWritten(item,ref);
+        await local.freeze();
+        if(rev===undefined && (await local.state()).placement?.fetchRevision!==undefined &&
+            (this.status==="synced" || this.status==="daily limit"))return this.publish(item);
+        if(this.status!=="synced" || this.inflight.has(item) || this.blocked.has(item))return;
+        let p=await local.enqueue();
+        if(p && p.epoch!==this.keys.epoch){
+            await local.retry();await local.freeze();p=await local.enqueue();
+        }
+        if(!p || !this.connection.canWrite(p.epoch))return;
+        const generation=this.generation;
+        let wire;
+        try{wire=await this.codec.put(p,piece=>this.upload(piece))}
+        catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
+        if(generation===this.generation && this.connection.send({t:"put",...wire}))this.inflight.set(item,p.op);
+    }
+    // All three entry points use the core's guarded, copy-first replacement.
+    async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
+        return this.serialize(item,async()=>{
+            const local=await this.item(item);
+            const accepted=await local.replace(value,screen,op,release);
+            if(accepted)await this.publish(item);
+            return accepted;
+        });
+    }
+    async resolve(item:string,screen:Sample<string>,op:string,range:readonly [number,number]|null,
+                  observed:string,choice:string,release:VersionKey[]){
+        const result=resolveRange(screen.value,range,observed,choice);
+        return result!==null && this.replace(item,result,screen,op,release);
+    }
+    async restoreVersion(item:string,key:VersionKey,screen:Sample<Value>,op:string){
+        const source=await this.version(item,key);
+        if(source.deleted || source.content===null)throw Error("Version has no content");
+        const target=await (await this.item(item)).state();
+        if(source.incarnation!==target.base.incarnation || source.kind!==target.base.kind)throw Error("Version belongs to another item lifetime");
+        return this.replace(item,source.content,screen,op);
+    }
+    private query<T>(key:string,req:Request,consume:(f:Frame)=>{result:T}|undefined):Promise<T> {
+        const active=this.requests.get(key);
+        if(active)return active as Promise<T>;
+        const pending=new Promise<T>((resolve,reject)=>{
+            this.waiting.set(key,{reject,accept:f=>{try{const end=consume(f);if(end)resolve(end.result)}catch(e){reject(e)}}});
+            if(!this.connection.send(req))reject(Error("Connection unavailable"));
+        }).finally(()=>{this.waiting.delete(key);this.requests.delete(key)});
+        this.requests.set(key,pending);
+        return pending;
+    }
+    private chunk(id:string) {
+        return this.query("get/"+id,{t:"chunkGet",id},f=>{
+            if(f.t==="chunkMissing")throw new UnavailableVersion("Missing chunk");
+            if(f.t==="chunk")return {result:f.sealed};
+        });
+    }
+    private async upload(p:{id:string;epoch:number;sealed:Uint8Array}){
+        // The current wire has chunkGet and no existence-only request.
+        try{
+            const existing=await this.chunk(p.id);
+            await this.codec.verifyStoredPiece(p.id,p.epoch,existing);
+            return;
+        }catch(e){if(!(e instanceof UnavailableVersion))throw e}
+        return this.query("put/"+p.id,{t:"chunkPut",...p},f=>{
+            if(f.t==="chunkAnswer"){reason(f.reason);return {result:undefined}}
+        });
+    }
+    versions(item:string){
+        const rows:VersionInfo[]=[];
+        return this.query("versions/"+item,{t:"versions",item},f=>{
+            if(f.t==="versionInfo")rows.push(f);
+            if(f.t==="versionsDone")return {result:rows};
+        });
+    }
+    async version(item:string,key:VersionKey & {reason?:string},live=key.n>0 && (key.reason===undefined || key.reason==="clash"),owner?:symbol){
+        const h=await this.query("version/"+[item,key.rev,key.n].join("/"),{t:"version",item,rev:key.rev,n:key.n},f=>{
+            if(f.t==="missingVersion")throw new UnavailableVersion("Version unavailable");
+            if(f.t==="version")return {result:f.value};
+        });
+        if(h.item!==item || h.rev!==key.rev)throw new UnavailableVersion("Wrong version coordinates");
+        let fetchFailed=false;
+        try{
+            const open=live?this.openCurrent.bind(this):this.codec.open.bind(this.codec);
+            return await open(h,key.n,async n=>{
+                try{return await this.chunk(n)}
+                catch(e){fetchFailed=!(e instanceof UnavailableVersion);throw e}
+            },owner);
+        }catch(cause){
+            if(fetchFailed || cause instanceof ChunkStoreFailure || cause instanceof TooLarge)throw cause;
+            throw new UnavailableVersion("Version cannot be opened: "+String(cause));
+        }
+    }
+    private snapshotRows(request:Extract<Request,{t:"snapshots"}>, remaining:number){
+        // The end marker carries no request ID. Serialize all list and page requests.
+        return this.serialize("snapshot listing",async()=>{
+            const rows:Snapshot[]=[];
+            let used=0;
+            return this.query("snapshots",request,f=>{
+                if(f.t==="snapshot"){
+                    used+=f.names.length+128*(f.refs.length+f.chunks.length);
+                    if(used>remaining)throw new TooLarge();
+                    rows.push(f);
+                }
+                if(f.t==="snapshotsDone")return {result:rows};
+            });
+        });
+    }
+    snapshot(id:string){return this.codec.readSnapshots(open=>this.readSnapshots(open,itemPart(id))).then(rows=>rows[0])}
+    snapshots(){return this.codec.readSnapshots(open=>this.readSnapshots(open))}
+    private async readSnapshots(open:OpenSnapshot,only?:string){
+        const roots=await this.snapshotRows(only?{t:"snapshots",id:only,part:0}:{t:"snapshots"},this.codec.allowance.bytes);
+        let retained=roots.reduce((sum,r)=>sum+r.names.length+128*(r.refs.length+r.chunks.length),0);
+        const verified=[];
+        for(const s of roots){
+            try{
+                if(s.part!==undefined){
+                    if(s.part!==0 || !s.count || s.count<2 || !s.refs.length || s.refs.length>snapshotPageCapacity(s.names,s.chunks))
+                        throw Error("Invalid snapshot root");
+                    this.codec.allowance.check(retained+128*(s.count-1));
+                    for(let part=1;part<s.count;part++){
+                        const rows=await this.snapshotRows({t:"snapshots",id:s.id,part},this.codec.allowance.bytes-retained);
+                        const page=rows[0];
+                        if(rows.length!==1 || !page || page.part!==part || page.count!==s.count ||
+                            page.id!==s.id || page.epoch!==s.epoch || page.names.length || page.chunks.length ||
+                            !page.refs.length || page.refs.length>SNAPSHOT_PAGE_REFS)
+                            throw Error("Incomplete snapshot pointer list");
+                        retained+=128*page.refs.length;
+                        for(const pointer of page.refs)s.refs.push(pointer);
+                    }
+                    if(s.refs.some((p,i)=>i>0 && p.item<=s.refs[i-1]!.item))throw Error("Unordered snapshot pointers");
+                }
+                const names=await open(s,n=>this.chunk(n),retained);
+                retained+=names.reduce((n,name)=>n+2*name.length+32,0);
+                this.codec.allowance.check(retained);
+                verified.push({id:s.id,at:s.at,refs:s.refs,names});
+            }catch(e){if(only)throw e;this.adapter.problem(s.id,e)}
+        }
+        return verified;
+    }
+    async snapshotPut(refs:{item:string;rev:number}[],names:unknown,id=fresh()) {
+        if(!Array.isArray(names) || names.length!==refs.length)throw Error("Incomplete snapshot names");
+        for(const name of names)checkPath(name);
+        this.codec.allowance.check(refs.length*128+names.reduce((n,name)=>n+name.length*2,0));
+        if(this.codec.needsPointerOrder(refs.length,names)){
+            const order=refs.map((p,i)=>({p,i})).sort((a,b)=>a.p.item<b.p.item?-1:a.p.item>b.p.item?1:0);
+            const source=names;
+            names=order.map(e=>source[e.i]);
+            refs=order.map(e=>e.p);
+        }
+        const key=this.prefix+"snapshot/"+itemPart(id), request=structuredClone({refs,names});
+        return this.serialize("snapshot/"+id,async()=>{
+            await this.db.update<SnapshotRequest,void>(key,old=>{
+                if(old && ("remove" in old || JSON.stringify(old.refs)!==JSON.stringify(refs) || JSON.stringify(old.names)!==JSON.stringify(names)))throw Error("Snapshot ID already pending");
+                return {put:old??request,result:undefined};
+            });
+            return this.finishSnapshot(id);
+        });
+    }
+    private async finishSnapshot(keyId:string,restarted=false):Promise<string> {
+        const key=this.prefix+"snapshot/"+keyId;
+        const request=await this.db.update<SnapshotRequest,SnapshotRequest|undefined>(key,x=>({result:x}));
+        if(!request)return keyId;
+        const id=request.id??keyId;
+        if("remove" in request){
+            await this.query("snapshot/"+id,{t:"snapshotDelete",id},f=>{if(f.t==="snapshotAnswer"){reason(f.reason);return {result:undefined}}});
+        }else{
+            // Read the exact root. An unreadable published snapshot must retain its ID.
+            const [prior]=await this.codec.readSnapshots(open=>this.readSnapshots(open,id));
+            if(prior){
+                if(prior.id!==id || JSON.stringify(prior.refs)!==JSON.stringify(request.refs) || JSON.stringify(prior.names)!==JSON.stringify(request.names))
+                    throw Error("Snapshot ID names a different manifest");
+            }else{
+                let root=request.root;
+                if(!root){
+                    const {epoch,names,chunks}=await this.codec.sealSnapshot(id,request.refs,request.names,p=>this.upload(p));
+                    const candidate={epoch,names,chunks};
+                    root=await this.db.update<SnapshotRequest,typeof candidate>(key,current=>{
+                        if(!current || "remove" in current || (current.id??keyId)!==id)throw Error("Snapshot request changed");
+                        if(current.root)return {result:current.root};
+                        return {put:{...current,root:candidate},result:candidate};
+                    });
+                }
+                let restart=root.epoch!==this.keys.epoch;
+                if(!restart){
+                    for(const page of snapshotPages({t:"snapshotPut",id,...root},request.refs,request.refs.length)){
+                        const send=()=>this.query("snapshot/"+id,page,f=>{
+                            if(f.t==="snapshotAnswer")return {result:f.reason};
+                        });
+                        let result=await send();
+                        if(result==="chunk" && page.part!==undefined && page.part>0)throw Error("Unexpected chunk refusal for a pointer page");
+                        if(result==="chunk" && root.chunks.length){
+                            // Unreferenced pieces may have expired before page zero ever arrived.
+                            // Refill them from durable names and resend the original sealed root.
+                            const filled=await this.codec.sealSnapshot(id,request.refs,request.names,p=>this.upload(p));
+                            if(filled.epoch!==root.epoch || JSON.stringify(filled.chunks)!==JSON.stringify(root.chunks))
+                                throw Error("Snapshot piece coordinates changed during retry");
+                            result=await send();
+                        }
+                        if(result==="part" || result==="id"){restart=true;break}
+                        reason(result);
+                    }
+                }
+                if(restart){
+                    if(restarted)throw Error("Snapshot staging changed again");
+                    // Last-close cleanup can reserve an abandoned ID. A new cut
+                    // revalidates all original pointers. It never deletes a published root.
+                    const [published]=await this.codec.readSnapshots(open=>this.readSnapshots(open,id));
+                    if(!published){
+                        await this.db.update<SnapshotRequest,void>(key,current=>{
+                            if(!current || "remove" in current || (current.id??keyId)!==id)throw Error("Snapshot request changed");
+                            return {put:{refs:current.refs,names:current.names,id:fresh()},result:undefined};
+                        });
+                    }
+                    return this.finishSnapshot(keyId,true);
+                }
+            }
+        }
+        await this.db.update<SnapshotRequest,void>(key,current=>{
+            if(!current || (current.id??keyId)!==id || ("remove" in current)!==("remove" in request))return {result:undefined};
+            return {remove:true,result:undefined};
+        });
+        return id;
+    }
+    async snapshotDelete(id:string){
+        return this.serialize("snapshot/"+itemPart(id),async()=>{
+            await this.db.update<SnapshotRequest,void>(this.prefix+"snapshot/"+id,old=>({put:{remove:true,id:old?.id},result:undefined}));
+            await this.finishSnapshot(id);
+        });
+    }
+    async relay(item:string,value:unknown){
+        const envelope={session:this.screen,order:++this.relayOrder,expires:Date.now()+LIVE_MS,value};
+        const sealed=await this.codec.sealRelay(item,envelope);
+        return this.connection.send({t:"relay",item,sealed});
+    }
+    private presence(item:string,ask:boolean) {
+        this.announced.set(item,Date.now());
+        return this.relay(item,{type:"presence",screen:this.screen,open:this.focused.has(item),ask});
+    }
+    async focusItems(items:Set<string>){
+        for(const item of this.focused)if(!items.has(item)){
+            await this.focus(item,false);await this.flush(item);
+        }
+        for(const item of items)if(!this.focused.has(item))await this.focus(item,true);
+    }
+    async focus(item:string,open:boolean){
+        if(open)this.focused.add(item);else this.focused.delete(item);
+        await this.presence(item,open);
+    }
+    private async incomingRelay(item:string,bytes:Uint8Array) {
+        const generation=this.generation,epoch=this.keys.epoch;
+        const frame=await this.codec.openRelay(item,bytes);
+        const now=Date.now();
+        if(generation!==this.generation || epoch!==this.keys.epoch || !frame ||
+            typeof frame.session!=="string" || !/^[a-f0-9]{32}$/.test(frame.session) ||
+            !Number.isSafeInteger(frame.order) || frame.order<=0 || !Number.isSafeInteger(frame.expires) ||
+            frame.expires<=now || frame.expires>now+LIVE_MS)return;
+        const value=frame.value;
+        if(frame.session===this.screen || value?.type==="presence" && value.screen!==frame.session)return;
+        // Every frame accepted by a previous receiver expires by this boundary.
+        if(frame.expires<=this.receiverStart+LIVE_MS || (this.live.get(frame.session)?.order??0)>=frame.order)return;
+        for(const [session,last] of this.live)if(last.expires<=now)this.live.delete(session);
+        this.live.set(frame.session,{order:frame.order,expires:now+LIVE_MS});
+        if(value?.type==="presence"){
+            if(typeof value.open!=="boolean" || typeof value.ask!=="boolean")throw Error("Invalid presence");
+            const peers=this.peers.get(item)??new Map<string,number>();
+            if(value.open)peers.set(value.screen,frame.expires);else peers.delete(value.screen);
+            this.peers.set(item,peers);
+            if(value.ask && this.focused.has(item))await this.presence(item,false);
+        }
+        this.adapter.relay?.(item,value,{session:frame.session,order:frame.order,expires:frame.expires});
+    }
+    dirty(item:string){
+        const clock=this.clocks.get(item)??new FlushClock(Date.now);
+        clock.dirty();this.clocks.set(item,clock);
+    }
+    async tick(item:string){
+        const now=Date.now(), peers=this.peers.get(item);
+        if(peers)for(const [screen,expires] of peers)if(expires<=now)peers.delete(screen);
+        if(this.focused.has(item) && now-(this.announced.get(item)??0)>=1200)await this.presence(item,false);
+        const active=new Set(peers?.keys());
+        if(this.focused.has(item))active.add(this.screen);
+        if(this.clocks.get(item)?.due(active))await this.flush(item);
+    }
+}
+type SnapshotRequest={id?:string;refs:{item:string;rev:number}[];names:unknown;root?:{epoch:number;chunks:string[];names:Uint8Array}}|{remove:true;id?:string};

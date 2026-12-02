@@ -57,5 +57,5 @@ export const noteUrl = (host: string, vaultId: string, noteId: string) => `${tri
  * `vault=`: Obsidian itself reads that one, as a vault name.) */
 export function parseOpenLink(params: Record<string, string | undefined>): { vaultId: string; noteId: string } | null {
 	const { vaultId = "", note = "" } = params;
-	return /^[0-9a-f]{32}$/.test(vaultId) && /^[0-9a-f]{16}$/.test(note) ? { vaultId, noteId: note } : null;
+	return /^[0-9a-f]{32}$/.test(vaultId) && /^[0-9a-f]{32}$/.test(note) ? { vaultId, noteId: note } : null;
 }

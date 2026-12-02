@@ -1,58 +1,36 @@
-# What your Worker can and can't see
+# What your Worker can see
 
-Every edit is encrypted on your device before it leaves. Only your devices hold the vault key, so your Worker, and anyone who controls your Cloudflare account, can't read your notes.
+Ownsync encrypts file content and paths on the device. The Worker stores sealed notes, attachment pieces, kept versions and snapshot names. Live typing messages are sealed too. Authorized devices hold the keys.
 
-## It can't see
+| The Worker sees | What it can learn |
+| --- | --- |
+| Vault identifiers, connections and network addresses | Which connections use the same vault and when they are active. |
+| Item IDs, revisions, times and deletion flags | Which edits belong to the same item, when it changed and when it was deleted. |
+| A keyed tag for a path | When two live claims want the same path, or a path is used again. |
+| Sealed lengths, chunk IDs and their order | How large saves and pieces are, and when a chunk ID repeats. |
+| Version requests, reasons and snapshot pointers | Which versions are kept, disputed or read, and which items a snapshot refers to. |
+| An item's relay traffic | Which item has live activity, when, and the size of the messages. |
 
-Note text, attachment content, file names, folders, or the vault key. Your vault's address on your Worker is a hash of its ID.
+New engine saves are unpadded. The sealed lengths expose size and timing. Older attachment pieces reused by a move keep their original format. The vault name, device names sent by Obsidian, and dashboard labels are stored in readable form.
 
-## It can see
+The path tag still uses the first epoch's key. A removed device with that key can still compute a tag for a guessed path. With access to the Worker's data it can test the guess.
 
-- How many notes and attachments a vault has, as meaningless IDs, and when and by how much each changes.
-- Attachments as encrypted pieces of up to 1 MB: how many, their sizes, and when two files hold the same content.
-- Encrypted copies from your note history, grouped by opaque note tags. Your Worker can see when each copy arrives and its padded size.
-- If you turn on vault snapshots, your Worker stores them as encrypted parts. It can see when you upload them, how many parts there are, and their padded sizes.
-- When a note is open in an editor and its cursor moves (not where, and not your device's name).
-- Whether an identified device was refused because its plugin needs an update. If the connection is refused before it identifies itself, the Worker stores only the time of the first such refusal on the latest UTC date.
-- When each device is online, its IP address, its random device ID, its Ownsync version, whether it's a phone or a computer, whether it syncs notes only, and how many conflict copies a vault has.
+## What authentication protects
 
-Names are stored on your Worker as they are: the vault's name and your device names as Obsidian has them (so the dashboard can show them), and any names you type on the dashboard. The dashboard has no key to encrypt them with. Everything else about your notes stays encrypted.
+An authenticated head binds its content to the vault and the coordinates of that save. The Worker can delay, hide or replay genuine data and can show different views to different devices. A newly paired or restored device does not have an independent record of the latest saved revision.
 
-- Since 0.2.6, each file keeps a permanent ID on your Worker, so it can tell one file's changes, renames and deletion apart from another's, and when a name is reused. Names themselves are keyed hashes, never readable.
+A member with the relevant key can make valid encrypted content. Shared-key authentication does not prove who wrote a file or sent a typing message.
 
-It can hold back or replay old edits, but it can't forge or change one: every edit is authenticated with the vault key.
+Removing a device changes the key and token used for new sync. The removed device still has what it previously saved. After a key change the current devices can publish a sealed list of exact old heads and unresolved copies that they will still accept. The list protects entries against substitution once a device has verified it. Before publication, someone with both removed keys and control of the Worker can influence which old data a remaining device sees and endorses. A hostile Worker can also conceal a list from a device with no trusted checkpoint. Removal assumes the device being removed does not also control the Cloudflare account.
 
-Once devices running 0.2.7 or later learn of a removal, they accept file names, versions and deletions sealed with the current key. Remaining upgraded devices re-seal the files they already knew when connected to an upgraded Worker. A device still running 0.2.6 does not perform this check or re-seal. A newly paired device may have to wait for one of them to connect. On upgrade from 0.2.6 an existing device also confirms whether each attachment it knew was deleted.
+## Pairing, local data and Leave
 
-**Upgrading a 0.2.6 device after a key rotation.** The upgrade trusts the file records that device had already saved. Version 0.2.6 did not record when it accepted them. A removed device working with a hostile Worker could have supplied an old-key record even after that device learned of the removal. When it upgrades, it can re-seal that record with the current key, and other devices can accept it. This limit applies only to vaults that have already rotated their key.
+The phone pairing page comes from your Worker. A Worker operator who changes that page could capture a pairing code as you use it. **Copy link** can open the pairing flow directly in Obsidian. Keep pairing links and recovery codes private.
 
-**Recovery limit.** Recovering with the recovery code accepts file records sealed with older keys. For 0.2.6 attachments, recovery also trusts the Worker's deletion flag. A removed device working with a hostile Worker could forge file changes during recovery. A Worker that hides a rotation from a device can also give it forged old-key changes before it learns of the removal.
+Ownsync reads its Worker address from its settings file in the vault's plugin folder. Don't apply settings from anyone else to Ownsync (some plugins can import settings for other plugins), and check the Worker address in Settings → Ownsync.
 
-## The setup key and the dashboard
+Your local vault files are readable. The local database can hold opened versions, pending edits, typing copies and staged bytes. Verified move backups can contain readable files and other private recovery data. Keep them somewhere you trust.
 
-- The setup key adds your first passkey, once, in the first 10 minutes after you deploy. Then it does nothing.
-- The browser sends a hash of it tied to your Worker's address, never the key itself.
-- Wrong keys are counted per internet connection: after 10 in an hour, that connection has to wait.
-- The page looks the same whether or not your Worker is set up.
+On Leave, Ownsync forgets the installed keys and can retain a limited authentication proof in secret storage until it reconnects. Remove the device from another device if you need to revoke access. See [Updating](updating.md#leave-before-or-after-the-move) for the old data that Leave can erase.
 
-## Adding a device
-
-The QR code opens your Worker's own page, which hands a one-time code to Obsidian. The code sits after the `#` in the address, which browsers never send to a server. But the page comes from your Worker: someone who had taken over your Cloudflare account could change it to catch a code while you add a device, and with it the vault key. On a computer, **Copy link** skips the page.
-
-## On your devices
-
-The vault key lives in Obsidian's secret storage (Obsidian 1.11.4 or later), never in the vault folder, so it doesn't end up in iCloud, Dropbox or git with your notes. A device that already syncs ignores pairing and connect links, so a link from a web page can't move it elsewhere.
-
-**Leaving offline.** Ownsync forgets this installation’s vault keys when it leaves. Until it can tell the Worker, secret storage keeps the Worker origin, vault and device identifiers, and a proof limited to marking that installation as having left. Leave does not rotate the vault key. Remove a device from another device to revoke access.
-
-## Network use and accounts
-
-- **Account:** a Cloudflare account (the free plan is enough) runs your Worker. I can't see it or sign in to it.
-- **Updates:** your Worker runs code I publish. Its updater installs only releases signed with my own release key, which never leaves my laptop, and only 3 days after it first sees one. You can turn it off ([updating](updating.md)).
-- **Plugin updates** come from Obsidian, which downloads them from this project's GitHub releases without checking a signature. So the plugin is only as safe as my GitHub account. Each release carries a build attestation, so you can check its files were built by GitHub from the signed release tag: `gh attestation verify main.js -R humanglitch191/ownsync`.
-- **Network:** the plugin connects only to your Worker.
-- **Your vault:** to sync it, the plugin lists and reads every file in it (except Obsidian's settings folder), and writes what arrives from your other devices.
-- **Clipboard:** written only when you press a Copy button (a pairing link, a code); never read.
-- **No telemetry, no ads, no payments.** Open source, MIT.
-
-The full threat model and every trade-off are in the [design notes](DESIGN.md).
+[Design and known limits](DESIGN.md) · [Protocol](PROTOCOL.md)

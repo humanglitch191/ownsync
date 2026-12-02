@@ -2,11 +2,10 @@
 // transaction, so it is stored whole or not at all.
 
 import type { KeyState } from "./keys";
-import type { Store } from "./core/ports";
 
 const KV = "kv";
 
-export class IdbStore implements Store {
+export class IdbStore {
 	private db: Promise<IDBDatabase>;
 
 	constructor(readonly name: string) {
@@ -24,13 +23,6 @@ export class IdbStore implements Store {
 
 	async get<T>(key: string): Promise<T | undefined> {
 		return request<T | undefined>((await this.db).transaction(KV).objectStore(KV).get(key));
-	}
-
-	async list<T>(prefix: string): Promise<[string, T][]> {
-		const store = (await this.db).transaction(KV).objectStore(KV);
-		const range = IDBKeyRange.bound(prefix, `${prefix}￿`);
-		const [keys, values] = await Promise.all([request<IDBValidKey[]>(store.getAllKeys(range)), request<T[]>(store.getAll(range))]);
-		return keys.map((k, i) => [String(k), values[i]!]);
 	}
 
 	replaceReplica(keys: KeyState) {

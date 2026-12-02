@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createJiti } from "jiti";
+import type { FakeEl as FakeElType } from "./ui-small-obsidian";
+import type { Result } from "../src/ui/flow";
+import type { ResolveChoice, ResolvePart } from "../src/ui/resolve";
+
+const stub = fileURLToPath(new URL("./ui-small-obsidian.ts", import.meta.url));
+const jiti = createJiti(import.meta.url, { alias: { obsidian: stub }, tryNative: false });
+const { FakeEl } = jiti("./ui-small-obsidian.ts") as typeof import("./ui-small-obsidian");
+const { CHANGED, FAILED, Flow, NO_ROOM, OFFLINE, UNKNOWN } = jiti("../src/ui/flow.ts") as typeof import("../src/ui/flow");
+const { mountResolveBanner, partHeading, resolveList, summaryText } = jiti("../src/ui/resolve.ts") as typeof import("../src/ui/resolve");
+
+const tick = () => new Promise(r => setImmediate(r));
+const deferred = <T>() => {
+	let resolve!: (v: T) => void;
+	let reject!: (e: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+};
+
+const sampleParts = (): ResolvePart[] => [
+	{ id: "p1", mine: "My first paragraph", theirs: "Their first paragraph", mineDevice: "Laptop", theirsDevice: "Phone", line: 12 },
+	{ id: "p2", mine: "Second local", theirs: "Second remote", mineDevice: "Desktop", theirsDevice: "iPad" },
+];
+
+const toggleBtnOf = (root: FakeElType) =>
+	root.all().find(e => e.tag === "button" && "aria-expanded" in e.attrs);
+
+const partElOf = (root: FakeElType, headingPrefix: string) =>
+	root.children[2]!.children.find(p =>
+		p.all().some(e => e.classes.includes("setting-item-heading") && e.all().some(c => c.text.startsWith(headingPrefix))));
+
+const partButtons = (root: FakeElType, headingPrefix: string) =>
+	partElOf(root, headingPrefix)?.all().filter(e => e.tag === "button") ?? [];
+
+test("resolveList words, partHeading, and Keep Both visibility on empty sides", () => {
+	assert.equal(summaryText(1), "1 part was changed on both devices");
+	assert.equal(summaryText(2), "2 parts were changed on both devices");
+	assert.equal(partHeading(0, 2, 12), "Part 1 of 2 · line 12");
+	assert.equal(partHeading(1, 2), "Part 2 of 2");
+	const list = resolveList({ parts: async () => [], resolve: async () => "done" });
+	assert.deepEqual(list.each.map(a => a.label([])), ["Keep Mine", "Keep Theirs", "Keep Both"]);
+	const bothWhen = list.each[2]!.when!;
+	assert.equal(bothWhen([{ id: "1", mine: "a", theirs: "b", mineDevice: "A", theirsDevice: "B" }]), true);
+	assert.equal(bothWhen([{ id: "1", mine: "", theirs: "b", mineDevice: "A", theirsDevice: "B" }]), false);
+	assert.equal(bothWhen([{ id: "1", mine: "a", theirs: "", mineDevice: "A", theirsDevice: "B" }]), false);
+	assert.equal(bothWhen([{ id: "1", mine: " ", theirs: "\n", mineDevice: "A", theirsDevice: "B" }]), true);
+});
+
+test("starts collapsed by default, touches nothing until clicked, uses Setting/setIcon, no style element", async () => {
+	let currentParts = sampleParts();
+	let resolveCalls = 0;
+	const flow = new Flow(resolveList({
+		parts: async () => currentParts,
+		resolve: async () => { resolveCalls++; return "done"; },
+	}), () => {});
+	const banner = mountResolveBanner(new FakeEl("div") as unknown as HTMLElement, flow);
+	await tick();
+	const root = banner.element as unknown as FakeElType;
+
+	assert.equal(resolveCalls, 0);
+	assert.equal(banner.isExpanded(), false);
+	assert.equal(root.all().some(e => e.tag === "style" || e.tag === "svg"), false);
+	assert.equal(toggleBtnOf(root)!.attrs["aria-expanded"], "false");
+	assert.equal(toggleBtnOf(root)!.all().some(e => e.attrs["data-icon"] === "chevron-right"), true);
+	assert.equal(toggleBtnOf(root)!.all().some(e => e.text === "2 parts were changed on both devices"), true);
+	assert.equal(root.all().some(e => e.classes.includes("setting-item")), false);
+
+	const toggle = toggleBtnOf(root)!;
+	toggle.focus();
+	toggle.onclick?.();
+	assert.equal(banner.isExpanded(), true);
+	assert.strictEqual(FakeEl.active, toggle);
+	assert.equal(toggle.attrs["aria-expanded"], "true");
+	assert.equal(toggle.all().some(e => e.attrs["data-icon"] === "chevron-down"), true);
+	assert.equal(root.all().filter(e => e.classes.includes("setting-item-heading")).length, 2);
+	assert.equal(partElOf(root, "Part 1 of 2 · line 12")!.all().find(e => e.classes.includes("setting-item-heading"))!.all().some(e => e.tag === "button"), false);
+	assert.deepEqual(partButtons(root, "Part 1 of 2 · line 12").map(b => b.text), ["Keep Mine", "Keep Theirs", "Keep Both"]);
+	assert.equal(partElOf(root, "Part 1 of 2 · line 12")!.all().filter(e => e.classes.includes("ownsync-side")).length, 2);
+	assert.equal(partElOf(root, "Part 1 of 2 · line 12")!.all().filter(e => e.classes.includes("ownsync-shown")).length, 2);
+	assert.equal(resolveCalls, 0);
+
+	currentParts = [];
+	await flow.refresh();
+	assert.equal(toggle.hidden, true);
+	assert.equal(banner.isExpanded(), false);
+
+	currentParts = [sampleParts()[1]!];
+	await flow.refresh();
+	assert.equal(toggle.hidden, false);
+	assert.equal(toggle.all().some(e => e.text === "1 part was changed on both devices"), true);
+	assert.equal(banner.isExpanded(), false);
+});
+
+test("empty side hides Keep Both and shows Deleted; untrusted text and BiDi overrides are safe", async () => {
+	const flow = new Flow(resolveList({
+		parts: async () => [
+			{
+				id: "both",
+				mine: "Mine <script>alert(1)</script>",
+				theirs: "مرحبا <img src=x>",
+				mineDevice: "\u202EMac\u202C",
+				theirsDevice: "هاتف <svg>",
+			},
+			{ id: "del-theirs", mine: "Kept", theirs: "", mineDevice: "Laptop", theirsDevice: "" },
+		],
+		resolve: async () => "done",
+	}), () => {});
+	const banner = mountResolveBanner(new FakeEl("div") as unknown as HTMLElement, flow);
+	await tick();
+	const root = banner.element as unknown as FakeElType;
+	toggleBtnOf(root)!.onclick?.();
+
+	assert.equal(root.all().some(e => e.tag === "script" || e.tag === "img" || e.tag === "svg"), false);
+	const allText = root.all().map(e => e.text).join("\n");
+	assert.equal(allText.includes("Mine <script>alert(1)</script>"), true);
+	assert.equal(allText.includes("\u202E"), false);
+	assert.equal(allText.includes("Deleted"), true);
+	assert.equal(root.all().some(e => e.attrs.dir === "auto" && e.text === "Mine <script>alert(1)</script>"), true);
+	assert.deepEqual(partButtons(root, "Part 1 of 2").map(b => b.text), ["Keep Mine", "Keep Theirs", "Keep Both"]);
+	assert.deepEqual(partButtons(root, "Part 2 of 2").map(b => b.text), ["Keep Mine", "Keep Theirs"]);
+});
+
+test("double-click ignored, Enter works, one request at a time, refresh while busy neither sends nor loses", async () => {
+	let hostParts = sampleParts();
+	let loadCalls = 0;
+	const sent: [string, ResolveChoice][] = [];
+	const gates: ReturnType<typeof deferred<Result>>[] = [];
+	const flow = new Flow(resolveList({
+		parts: async () => { loadCalls++; return hostParts; },
+		resolve: (p, choice) => {
+			sent.push([p.id, choice]);
+			const d = deferred<Result>();
+			gates.push(d);
+			return d.promise;
+		},
+	}), () => {});
+	const banner = mountResolveBanner(new FakeEl("div") as unknown as HTMLElement, flow);
+	await tick();
+	const root = banner.element as unknown as FakeElType;
+	toggleBtnOf(root)!.onclick?.();
+	assert.equal(loadCalls, 1);
+
+	// Double-click (detail 2) ignored; Enter (detail 0) starts request and keeps focus inside bodyEl.
+	const btn0 = partButtons(root, "Part 1 of 2")[0]!;
+	btn0.focus();
+	btn0.onclick?.({ detail: 2 });
+	await tick();
+	assert.equal(sent.length, 0);
+	btn0.onclick?.({ detail: 0 });
+	await tick();
+	assert.equal(sent.length, 1);
+	assert.equal(root.children[0]!.text, "Applying…");
+	assert.strictEqual(FakeEl.active, root.children[2]);
+	assert.equal(root.children[2]!.attrs.tabindex, "-1");
+
+	// All buttons disabled across the whole banner; clicking another part does nothing.
+	for (const b of [...partButtons(root, "Part 1 of 2"), ...partButtons(root, "Part 2 of 2")]) {
+		assert.equal(b.disabled, true);
+		b.onclick?.({ detail: 1 });
+	}
+	await tick();
+	assert.equal(sent.length, 1);
+
+	// refresh() during running action neither calls parts() nor loses host updates made meanwhile.
+	hostParts = [sampleParts()[1]!, { id: "p3", mine: "Third A", theirs: "Third B", mineDevice: "A", theirsDevice: "B" }];
+	assert.equal(flow.refresh(), undefined);
+	assert.equal(loadCalls, 1);
+
+	gates[0]!.resolve("done");
+	await tick();
+	await tick();
+	assert.equal(loadCalls, 2);
+	assert.deepEqual(flow.items.map(p => p.id), ["p2", "p3"]);
+	assert.equal(root.children[0]!.text, "Part resolved. 2 parts were changed on both devices.");
+
+	// Resolve remaining two parts -> All conflicted parts resolved.
+	hostParts = [flow.items[1]!];
+	partButtons(root, "Part 1 of 2")[1]!.onclick?.({ detail: 1 });
+	await tick();
+	gates[1]!.resolve("done");
+	await tick();
+	await tick();
+	assert.equal(root.children[0]!.text, "Part resolved. 1 part was changed on both devices.");
+
+	hostParts = [];
+	partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+	await tick();
+	gates[2]!.resolve("done");
+	await tick();
+	await tick();
+	assert.equal(root.children[0]!.text, "All conflicted parts resolved.");
+	assert.equal(toggleBtnOf(root)!.hidden, true);
+});
+
+test("changed answer reloads new text with working buttons; errors use formatResult; destroy tells without redraw", async () => {
+	let currentParts = [sampleParts()[0]!];
+	let mode: "res" | "throw-offline" | "throw-err" = "res";
+	let nextRes: unknown = "changed";
+	const seenMines: string[] = [];
+	const told: string[] = [];
+	const gate = deferred<Result>();
+	let holdGate = false;
+
+	const flow = new Flow(resolveList({
+		parts: async () => currentParts,
+		resolve: async (p) => {
+			seenMines.push(p.mine);
+			if (holdGate) return gate.promise;
+			if (mode === "throw-offline") throw Object.assign(new Error("net"), { offline: true });
+			if (mode === "throw-err") throw new Error("secret stack");
+			return nextRes as Result;
+		},
+	}), m => told.push(m));
+	const banner = mountResolveBanner(new FakeEl("div") as unknown as HTMLElement, flow);
+	await tick();
+	const root = banner.element as unknown as FakeElType;
+	toggleBtnOf(root)!.onclick?.();
+
+	// "changed" reloads new text and leaves buttons enabled and working.
+	currentParts = [{ ...sampleParts()[0]!, mine: "Updated paragraph" }];
+	partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+	await tick();
+	await tick();
+	assert.equal(root.children[0]!.text, CHANGED);
+	assert.equal(root.all().some(e => e.text === "Updated paragraph"), true);
+	assert.equal(partButtons(root, "Part 1 of 1").every(b => !b.disabled), true);
+
+	for (const [val, expected] of [
+		["failed", FAILED],
+		["no room", NO_ROOM],
+		["offline", OFFLINE],
+		["weird", UNKNOWN],
+	] as const) {
+		nextRes = val;
+		partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+		await tick();
+		await tick();
+		assert.equal(root.children[0]!.text, expected);
+	}
+	assert.equal(seenMines[1], "Updated paragraph");
+
+	mode = "throw-offline";
+	partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+	await tick();
+	await tick();
+	assert.equal(root.children[0]!.text, OFFLINE);
+
+	mode = "throw-err";
+	partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+	await tick();
+	await tick();
+	assert.equal(root.children[0]!.text, UNKNOWN);
+	assert.equal(root.all().some(e => e.text.includes("secret stack")), false);
+
+	// destroy() during a running action tells result via tell() and never redraws.
+	holdGate = true;
+	partButtons(root, "Part 1 of 1")[0]!.onclick?.({ detail: 1 });
+	banner.destroy();
+	assert.equal(root.children.length, 0);
+	assert.equal(flow.redraw, undefined);
+
+	gate.resolve("done");
+	await tick();
+	assert.deepEqual(told, ["Part resolved."]);
+	assert.equal(root.children.length, 0);
+});

@@ -137,3 +137,48 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 }
 .ownsync-brake-list { max-height: 45vh; overflow-y: auto; margin-bottom: var(--size-4-3); }
 .ownsync-brake-list p { margin: var(--size-2-2) 0 var(--size-2-1); }
+
+.ownsync-shown { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ownsync-side { margin: var(--size-4-2) var(--size-4-3); }
+
+.setting-item-control.ownsync-resolve-actions { flex-wrap: wrap; }
+.ownsync-resolve { padding-top: var(--view-top-spacing-markdown, 0); }
+.ownsync-resolve button[hidden] { display: none; }
+:is(.ownsync-resolve, :has(> .ownsync-resolve)) + .markdown-source-view { --view-top-spacing-markdown: 0px; }
+
+.ownsync-live-ghost {
+	color: var(--text-muted);
+	border-bottom: 1px solid var(--interactive-accent);
+	white-space: pre;
+	user-select: none;
+	pointer-events: none;
+}
+.ownsync-live-deleted { color: var(--text-faint); text-decoration: line-through; }
+.ownsync-live-paragraph {
+	box-shadow: inset 2px 0 var(--interactive-accent);
+}
+.ownsync-live-indicator:not([hidden]) {
+	position: absolute;
+	inset-block-end: var(--size-4-2);
+	inset-inline-start: var(--size-4-3);
+	max-width: calc(100% - 2 * var(--size-4-3));
+	overflow-wrap: anywhere;
+	pointer-events: none;
+	background: var(--background-primary);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	padding: var(--size-2-1) var(--size-4-2);
+}
+
+.status-bar-item button[data-status] {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--size-2-2);
+    height: auto;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+}

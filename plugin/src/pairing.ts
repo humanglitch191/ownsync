@@ -1,7 +1,6 @@
 // Pairing a new device: the existing device seals the vault key, with its newest membership record's hash and
 // its own ID, under a one-time 16-byte code, leaves it in the Worker's single-use mailbox (2 minutes), and shows
-// a QR code / link with the server, vault ID and code. While the screen stays open and visible (10 minutes at
-// most), a fresh code replaces each one as it runs out. The link never contains the vault key; the Worker never
+// a QR code / link with the server, vault ID and code. A button requests another code. The link never contains the vault key; the Worker never
 // sees the code. The new device then adds itself to the membership log (keys.ts).
 
 import { type App, Modal, Setting, requestUrl } from "obsidian";
@@ -41,7 +40,8 @@ const toArrayBuffer = (b: Uint8Array) => b.buffer.slice(b.byteOffset, b.byteOffs
 
 export async function createPairingLink(host: PairingHost, renewal = false): Promise<string | null> {
 	const server = trimHost(host.settings.host);
-	const payload = host.session?.keys.pairingPayload(renewal);
+	const vaultId = host.settings.vaultId, keys = host.session?.keys;
+	const payload = keys?.pairingPayload(renewal);
 	if (!server || !payload) return null;
 	const code = randomBytes(16);
 	const res = await requestUrl({
@@ -51,7 +51,8 @@ export async function createPairingLink(host: PairingHost, renewal = false): Pro
 		throw: false,
 	});
 	if (res.status !== 204) throw new Error(`pairing upload failed (${res.status})`);
-	return `obsidian://ownsync-pair?${new URLSearchParams({ host: server, vaultId: host.settings.vaultId, code: hex(code) })}`;
+	if (host.session?.keys !== keys || trimHost(host.settings.host) !== server || host.settings.vaultId !== vaultId) return null;
+	return `obsidian://ownsync-pair?${new URLSearchParams({ host: server, vaultId, code: hex(code) })}`;
 }
 
 export async function showPairingCode(host: PairingHost): Promise<void> {
@@ -100,7 +101,7 @@ export async function handlePairLink(host: PairingHost, params: Record<string, s
 		return false;
 	}
 	if (res.status !== 200) {
-		say("This pairing code has run out. Scan the code now shown on your other device (it shows a fresh one every 2 minutes).", 10000);
+		say("This pairing code has run out. Choose New code on your other device, then scan it.", 10000);
 		return false;
 	}
 	let p: ReturnType<typeof unpackPairing>;
@@ -145,40 +146,36 @@ function confirm(app: App, title: string, body: (el: HTMLElement) => void): Prom
 	});
 }
 
-const CODE_MS = 2 * 60 * 1000, SCREEN_MS = 10 * 60 * 1000;
-const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
+const CODE_MS = 2 * 60 * 1000;
 
-// Shows the one-time link as a QR code (scan with the phone's camera) and as text (for a computer). Each code
-// is replaced only once it has run out, so one is ever live; the screen stops after 10 minutes, or as soon as
-// it's hidden, and says which device joined so the user can check it on that device.
 class PairDeviceModal extends Modal {
-	private timer: number | null = null;
-	private readonly opened = Date.now();
+	private known: Set<string>;
 	private expires = Date.now() + CODE_MS;
-	private readonly known: Set<string>;
+	private readonly keys: VaultKeys;
 
 	constructor(private readonly host: PairingHost, private link: string) {
 		super(host.app);
+		this.keys = host.session!.keys;
 		this.known = new Set(this.members());
 		this.modalEl.addClass("ownsync-setup");
 	}
 
 	private members(): string[] {
-		return (this.host.session?.keys.state.head?.members ?? []).map((m) => hex(m.id));
+		return (this.keys.state.head?.members ?? []).filter(m => hex(m.pairedBy) === hex(this.keys.me.id)).map(m => hex(m.id));
 	}
 
 	onOpen(): void {
-		this.titleEl.setText("Add a device");
+		this.keys.addEventListener("membership", this.showJoin);
 		this.showCode();
-		this.timer = window.setInterval(() => void this.tick(), 1000);
 	}
 
 	onClose(): void {
-		if (this.timer !== null) window.clearInterval(this.timer);
+		this.keys.removeEventListener("membership", this.showJoin);
 		this.contentEl.empty();
 	}
 
 	private showCode(): void {
+		this.titleEl.setText("Add a device");
 		const el = this.contentEl;
 		el.empty();
 		el.createEl("p", { cls: "ownsync-lead", text: "Scan this code with the new device's camera, or copy the link and open it there." });
@@ -190,68 +187,44 @@ class PairDeviceModal extends Modal {
 		copy.addEventListener("click", () => {
 			void navigator.clipboard.writeText(this.link).then(() => {
 				copy.setText("Copied");
-				window.setTimeout(() => copy.setText("Copy link"), 2000);
 			}, () => say("Failed to copy the pairing link.", 6000));
 		});
-		el.createEl("p", { cls: "ownsync-quiet ownsync-center", attr: { "data-countdown": "" } });
+		this.newCodeButton(el);
 		el.createEl("p", { cls: "ownsync-quiet", text: "Ownsync not on the new device yet? Scanning shows how to install it." });
 		el.createEl("p", { cls: "ownsync-quiet", text: "Anyone who uses this code before your device does gets your notes. Don't share or screenshot it." });
-		this.countdown();
 	}
 
-	private countdown(): void {
-		this.contentEl.querySelector("[data-countdown]")?.setText(`A new code in ${clock(Math.max(0, this.expires - Date.now()))}`);
-	}
-
-	private async tick(): Promise<void> {
-		const joined = this.members().find((id) => !this.known.has(id));
-		if (joined) return void this.joined(joined);
-		if (Date.now() < this.expires) return this.countdown();
-		// Out of time, or nobody is looking: stop handing out codes until the user asks again.
-		if (Date.now() - this.opened >= SCREEN_MS || activeDocument.visibilityState !== "visible") return this.stopped();
-		this.expires = Infinity; // one renewal at a time
-		try {
-			const link = await createPairingLink(this.host, true);
-			if (!link) return this.stopped();
-			this.link = link;
-			this.expires = Date.now() + CODE_MS;
-			this.showCode();
-		} catch {
-			this.stopped();
-		}
-	}
-
-	private stopped(): void {
-		if (this.timer !== null) window.clearInterval(this.timer);
-		this.timer = null;
-		const el = this.contentEl;
-		el.empty();
-		el.createEl("p", { cls: "ownsync-lead", text: "The code ran out. Show a new one when the other device is ready." });
-		const buttons = el.createDiv({ cls: "modal-button-container" });
-		buttons.createEl("button", { text: "Close" }).addEventListener("click", () => this.close());
-		buttons.createEl("button", { text: "Show a new code", cls: "mod-cta" }).addEventListener("click", () => {
-			this.close();
-			void showPairingCode(this.host);
+	private newCodeButton(el: HTMLElement) {
+		const button = el.createEl("button", { text: "New code" });
+		button.addEventListener("click", async () => {
+			if (this.host.session?.keys !== this.keys) return this.close();
+			if (Date.now() < this.expires) return void say("This code is still valid. Use it before it expires.");
+			button.disabled = true;
+			try {
+				const link = await createPairingLink(this.host, true);
+				if (!link) throw Error("Wait until Ownsync shows synced.");
+				this.link = link;
+				this.expires = Date.now() + CODE_MS;
+				this.known = new Set(this.members());
+				this.showCode();
+			} catch (err) { say(String(err), 6000); }
+			finally { button.disabled = false; }
 		});
 	}
 
-	private async joined(id: string): Promise<void> {
-		if (this.timer !== null) window.clearInterval(this.timer);
-		this.timer = null;
-		const el = this.contentEl, short = shortId(unhex(id));
+	private showJoin = () => {
+		const joined = this.members().find(id => !this.known.has(id));
+		if (!joined) return;
+		const id = shortId(unhex(joined));
+		const el = this.contentEl;
+		this.expires = 0;
+		this.known.add(joined);
 		el.empty();
 		this.titleEl.setText("A new device joined");
-		el.createEl("p", { cls: "ownsync-lead", text: "Check that it shows the same ID:" });
-		el.createDiv({ cls: "ownsync-id", text: short });
-		el.createEl("p", { cls: "ownsync-quiet", text: "If it doesn't match, someone else used the code: remove that device in Settings → Ownsync → Devices." });
-		const buttons = el.createDiv({ cls: "modal-button-container" });
-		buttons.createEl("button", { text: "Done", cls: "mod-cta" }).addEventListener("click", () => this.close());
-		// The new device reports its name once it syncs, a moment after it joins: ask the Worker a few times.
-		for (let i = 0; i < 6 && this.containerEl.isConnected; i++) {
-			const name = this.host.deviceNames.get(short);
-			if (name) return void this.titleEl.setText(`${name} joined`);
-			await new Promise((r) => window.setTimeout(r, 1500));
-			await this.host.refreshNames();
-		}
-	}
+		el.createEl("p", { text: "This code was used. Check that the new device shows the same ID." });
+		el.createDiv({ cls: "ownsync-id", text: id });
+		el.createEl("p", { text: "If the ID differs, remove the unfamiliar device in Settings → Ownsync → Devices." });
+		this.newCodeButton(el);
+		el.createEl("button", { text: "Done", cls: "mod-cta" }).addEventListener("click", () => this.close());
+	};
 }

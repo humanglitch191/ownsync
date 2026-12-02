@@ -1,0 +1,891 @@
+{
+ "base": {
+  "$bytes": "AQEzAAQBAXQEUGxhbgA="
+ },
+ "cut": {
+  "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+ },
+ "deleteCut": {
+  "$bytes": "AQIzAAQBAXQDUGxhgTMCAQEzAQMB"
+ },
+ "incoming": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "intent": {
+     "kind": "write",
+     "id": "11111111111111111111111111111111",
+     "path": "Plan.md",
+     "text": "Plan plus paragraph",
+     "expectedHash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e",
+     "seq": 1
+    },
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "intended": {
+     "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+    },
+    "intendedHash": "431707087d8c7eacec901768f5d4ecb06f6a1a05fe455e7866609d52360c88fa",
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "typed": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "meta",
+   {
+    "cursor": 0,
+    "synced": false,
+    "nextOut": 2
+   }
+  ],
+  [
+   "out:1",
+   {
+    "doc": "11111111111111111111111111111111",
+    "kind": "update",
+    "data": {
+     "$bytes": "AQE2AEQzAANNeSAA"
+    }
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE2AEQzAANNeSABMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "open",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "diverged": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "meta",
+   {
+    "cursor": 0,
+    "synced": false,
+    "nextOut": 2
+   }
+  ],
+  [
+   "out:1",
+   {
+    "doc": "11111111111111111111111111111111",
+    "kind": "update",
+    "data": {
+     "$bytes": "AQE2AEQzAANNeSAA"
+    }
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE2AEQzAANNeSABMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "open",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "localDeleteSet": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "meta",
+   {
+    "cursor": 0,
+    "synced": false,
+    "nextOut": 2
+   }
+  ],
+  [
+   "out:1",
+   {
+    "doc": "11111111111111111111111111111111",
+    "kind": "update",
+    "data": {
+     "$bytes": "AAEzAQAB"
+    }
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AQIzAAEBAXQBhDMAA2xhbgEzAQAB"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "open",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "recordedDelete": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AQEzAAQBAXQEUGxhbgA="
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    },
+    "change": {
+     "t": "del",
+     "path": "Plan.md",
+     "snapshot": "AAEzBA=="
+    },
+    "inFlight": {
+     "req": "00000000000000650000000000000066",
+     "file": "22222222222222222222222222222222",
+     "base": 1,
+     "action": "del",
+     "path": "Plan.md",
+     "change": {
+      "t": "del",
+      "path": "Plan.md",
+      "snapshot": "AAEzBA=="
+     }
+    }
+   }
+  ]
+ ],
+ "startupMissing": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AQEzAAQBAXQEUGxhbgA="
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    },
+    "change": {
+     "t": "del",
+     "path": "Plan.md",
+     "snapshot": "AAEzBA=="
+    },
+    "inFlight": {
+     "req": "00000000000000650000000000000066",
+     "file": "22222222222222222222222222222222",
+     "base": 1,
+     "action": "del",
+     "path": "Plan.md",
+     "change": {
+      "t": "del",
+      "path": "Plan.md",
+      "snapshot": "AAEzBA=="
+     }
+    }
+   }
+  ]
+ ],
+ "rename": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AQEzAAQBAXQEUGxhbgA="
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "New.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    },
+    "change": {
+     "t": "set",
+     "path": "New.md",
+     "basePath": "Plan.md"
+    },
+    "inFlight": {
+     "req": "00000000000000650000000000000066",
+     "file": "22222222222222222222222222222222",
+     "base": 1,
+     "action": "set",
+     "path": "New.md",
+     "change": {
+      "t": "set",
+      "path": "New.md",
+      "basePath": "Plan.md"
+     }
+    }
+   }
+  ]
+ ],
+ "creation": [
+  [
+   "meta",
+   {
+    "cursor": 0,
+    "synced": false,
+    "nextOut": 2
+   }
+  ],
+  [
+   "out:1",
+   {
+    "doc": "00000000000000650000000000000066",
+    "data": {
+     "$bytes": "AQH/////AwAEAQF0B1ByaXZhdGUA"
+    },
+    "kind": "update"
+   }
+  ],
+  [
+   "state:00000000000000650000000000000066",
+   {
+    "$bytes": "AQH/////AwAEAQF0B1ByaXZhdGUA"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/00000000000000650000000000000066",
+   {
+    "id": "00000000000000650000000000000066",
+    "file": "00000000000000670000000000000068",
+    "diskPath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQH/////AwAEAQF0B1ByaXZhdGUA"
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 7,
+     "mtime": 1,
+     "hash": "c63eb6720c6e88493897548d3620d45e539d18574465f7b26fdddcbade044ee2"
+    },
+    "editor": "closed",
+    "firstTextPending": true,
+    "needsInitialPublish": false,
+    "change": {
+     "t": "set",
+     "path": "Plan.md"
+    }
+   }
+  ]
+ ],
+ "beforeIntent": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "landed": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AgE0AIQzAw8gcGx1cyBwYXJhZ3JhcGgBMwAEAQF0BFBsYW4A"
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 19,
+     "mtime": 1,
+     "hash": "431707087d8c7eacec901768f5d4ecb06f6a1a05fe455e7866609d52360c88fa"
+    }
+   }
+  ]
+ ],
+ "behind": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AQEzAAQBAXQEUGxhbgA="
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "unrelated": [
+  [
+   "index",
+   {
+    "$bytes": "AQH/////AwAoAQVub3RlcyAxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMQF2AQFwdwdQbGFuLm1kAA=="
+   }
+  ],
+  [
+   "state:11111111111111111111111111111111",
+   {
+    "$bytes": "AgE3AEQzAAx1bmFjY291bnRlZCABMwAEAQF0BFBsYW4A"
+   }
+  ],
+  [
+   "table/note-meta",
+   {
+    "firstSync": false,
+    "noteAuthority": true,
+    "intent": {
+     "kind": "write",
+     "id": "11111111111111111111111111111111",
+     "path": "Plan.md",
+     "text": "unaccounted Plan",
+     "expectedHash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e",
+     "seq": 1
+    },
+    "forget": [],
+    "blocked": []
+   }
+  ],
+  [
+   "table/note-state/11111111111111111111111111111111",
+   {
+    "id": "11111111111111111111111111111111",
+    "file": "22222222222222222222222222222222",
+    "editor": "closed",
+    "row": {
+     "kind": "note",
+     "id": "11111111111111111111111111111111",
+     "file": "22222222222222222222222222222222",
+     "path": "Plan.md",
+     "seq": 1,
+     "deleted": null
+    },
+    "intended": {
+     "$bytes": "AgE3AEQzAAx1bmFjY291bnRlZCABMwAEAQF0BFBsYW4A"
+    },
+    "intendedHash": "5fbafd6812fd33b18efbcb5901157904fc18c86eea5b2abbf8b73fa456ec81d0",
+    "diskPath": "Plan.md",
+    "held": false,
+    "basePath": "Plan.md",
+    "baseState": {
+     "$bytes": "AQEzAAQBAXQEUGxhbgA="
+    },
+    "baseStat": {
+     "path": "Plan.md",
+     "size": 4,
+     "mtime": 1,
+     "hash": "fa8ed0bdabdd6bcb1c0746f1d3e15212f7f3439d74339fbaaf16c60c0a80fb8e"
+    }
+   }
+  ]
+ ],
+ "attachment": [
+  [
+   "table/blob/f5f60a1a0d62af1c7cb3ac1b626ccf74",
+   {
+    "$bytes": "AP8RgA=="
+   }
+  ],
+  [
+   "table/local/0a3955e67b82edce7c9e0b52436cddc9",
+   {
+    "path": "Asset.bin",
+    "base": {}
+   }
+  ],
+  [
+   "table/observed/Asset.bin",
+   {
+    "path": "Asset.bin",
+    "mtime": 1,
+    "size": 4,
+    "hash": "bfcdd2429400514e53d6b8d9ca7c98921a6ae910d87d1fd5618ace4d6d2c92d7"
+   }
+  ],
+  [
+   "table/pending/0a3955e67b82edce7c9e0b52436cddc9",
+   {
+    "agreePath": true,
+    "agreeBytes": true,
+    "sourcePath": "Asset.bin",
+    "request": {
+     "t": "set",
+     "req": "8ae8a7eac94f441e5cdcea83cecbdda6",
+     "file": "0a3955e67b82edce7c9e0b52436cddc9",
+     "base": null,
+     "data": {
+      "path": "Asset.bin",
+      "bytes": {
+       "h": "bfcdd2429400514e53d6b8d9ca7c98921a6ae910d87d1fd5618ace4d6d2c92d7",
+       "n": 4,
+       "u": "f5f60a1a0d62af1c7cb3ac1b626ccf74",
+       "s": 1,
+       "c": [
+        "4028f51ed986459880e3b0421203e56c751d71e9ab98d205ddb44c0eeb72212c"
+       ]
+      },
+      "mtime": 1
+     }
+    },
+    "packet": {
+     "$bytes": "EAEAAYrop+rJT0QeXNzqg87L3aYKOVXme4LtznyeC1JDbN3JAAAAAAAAAAABSPd4X/rR5QZY7BuT2XBN/LMLv73RvYa8Ri6yQa5pSHLr9DAmy8Nt4llFYx3ZLgWEUjc8qEM5UjO4kGnGigzl0wEBCAAAAAAAAAAAAAAAAAAAAAAAAAAAu9wIrnWoCQkgszDMyw/6r2niG1iIGzyFZdj0xnD3+NLfo+duG7E3IBw7WmLVA8f5IlQutpFLD/LATDG4SwNmNt2voWfbhkjU71rSl9aannQv6Y82CSFDMP0ATHhQtQNWBN8Z0/rGYXMNdJ8HGxAb6hCrd4/5FWw8ngHVOZcI/lvfhyQmk7UasCFZqGRrD9xh0kpzcoOIvK742jly6fSdq+Hx12gytZEUhuOvmAVWRJVpRXy/mwNLwjhJGRR2x8dEU6f/J0HYnJCDb4+E6M/BzRy2pgC3LL7ZXZQBuv997gv+upCYgqLbjIm7K7oOX9c8c0hpsNt9kDftk7nH7pHEa1xP2vwfSc4="
+    }
+   }
+  ],
+  [
+   "table/stage/f5f60a1a0d62af1c7cb3ac1b626ccf74",
+   true
+  ]
+ ],
+ "attachmentAccepted": [
+  [
+   "table/blob/f5f60a1a0d62af1c7cb3ac1b626ccf74",
+   {
+    "$bytes": "AP8RgA=="
+   }
+  ],
+  [
+   "table/forget/8ae8a7eac94f441e5cdcea83cecbdda6",
+   true
+  ],
+  [
+   "table/latest/0a3955e67b82edce7c9e0b52436cddc9",
+   {
+    "path": "Asset.bin",
+    "bytes": {
+     "h": "bfcdd2429400514e53d6b8d9ca7c98921a6ae910d87d1fd5618ace4d6d2c92d7",
+     "n": 4,
+     "u": "f5f60a1a0d62af1c7cb3ac1b626ccf74",
+     "s": 1,
+     "c": [
+      "4028f51ed986459880e3b0421203e56c751d71e9ab98d205ddb44c0eeb72212c"
+     ]
+    },
+    "mtime": 1,
+    "file": "0a3955e67b82edce7c9e0b52436cddc9",
+    "deleted": null,
+    "seq": 1
+   }
+  ],
+  [
+   "table/local/0a3955e67b82edce7c9e0b52436cddc9",
+   {
+    "path": "Asset.bin",
+    "base": {
+     "path": "Asset.bin",
+     "bytes": {
+      "h": "bfcdd2429400514e53d6b8d9ca7c98921a6ae910d87d1fd5618ace4d6d2c92d7",
+      "n": 4,
+      "u": "f5f60a1a0d62af1c7cb3ac1b626ccf74",
+      "s": 1,
+      "c": [
+       "4028f51ed986459880e3b0421203e56c751d71e9ab98d205ddb44c0eeb72212c"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "table/observed/Asset.bin",
+   {
+    "path": "Asset.bin",
+    "mtime": 1,
+    "size": 4,
+    "hash": "bfcdd2429400514e53d6b8d9ca7c98921a6ae910d87d1fd5618ace4d6d2c92d7"
+   }
+  ],
+  [
+   "table/stage/f5f60a1a0d62af1c7cb3ac1b626ccf74",
+   true
+  ]
+ ],
+ "history": [
+  [
+   {
+    "id": "3ba3dac8-4cc4-442a-8ebd-ed5606f44039",
+    "path": "Plan.md",
+    "time": 1796128181057,
+    "mtime": 1,
+    "size": 172,
+    "noteId": "11111111111111111111111111111111"
+   },
+   "private history"
+  ]
+ ]
+}

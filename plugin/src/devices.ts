@@ -2,17 +2,21 @@
 // with a recovery kit, removing a device, replacing the recovery key, recovering a vault on a new device, and
 // choosing between two competing device lists.
 
-import { type App, Modal, Platform, Setting } from "obsidian";
+import { type App, MarkdownView, Modal, Platform, Setting } from "obsidian";
 import { say } from "./notice";
 import { decodeRecoveryCode, hex, openRecoveryPrivate, randomBytes } from "../../protocol/ownsync";
 import { type Candidate, type KeyState, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
 import { isAllowedHost, trimHost } from "./links";
-import { type Transport, fetchRecords } from "./transport";
+import type { Status } from "./engine/client/connection";
+import type { ClientDatabase } from "./engine/client/database";
+import type { State } from "./engine/item";
+import type { Opened, Value } from "./engine/client/seal";
+import { fetchRecords } from "./engine/client/membership";
 
 export interface DevicesHost {
 	app: App;
 	settings: { host: string; vaultId: string };
-	session: { keys: VaultKeys; transport: Transport } | null;
+	session: { keys: VaultKeys; transport: { status: Status; offer(): void; connect(): void } } | null;
 	setUp(host: string, vaultId: string, ring: Map<number, Uint8Array>, init?: (keys: VaultKeys) => Promise<void>, pin?: KeyState["pin"], ownerCode?: string): Promise<void>;
 }
 
@@ -87,22 +91,25 @@ export const createVault = guarded(async (host: DevicesHost, server: string, own
 	await host.setUp(server, vaultId, new Map([[0, randomBytes(32)]]), (keys) => keys.genesis(saved === true ? recovery : undefined), undefined, ownerCode);
 });
 
-export const removeDevice = guarded(async (host: DevicesHost, id: Uint8Array) => {
-	const s = synced(host);
-	if (!s) return;
-	const answer = await ask(host.app, `Remove device ${shortId(id)}?`, "It stops syncing: the vault gets a new key that device won't have, and every note is sent again under it. Notes already on it stay there. Was it lost or stolen?", ["Lost or stolen", "I still have it", "Cancel"]);
-	if (answer < 0 || answer === 2) return;
-	const hasRecovery = !!s.keys.state.head?.recoveryPub;
-	let recovery: Recovery | undefined;
-	if (answer === 0 && hasRecovery) {
-		// It knows the current recovery public key: with the server's help it could plant a fake history that a recovery would trust.
-		recovery = await newRecovery(s.keys.vaultId);
-		const why = "A lost or stolen device knows your current recovery key, so it is replaced as well.";
-		if (!(await showRecoveryKit(host.app, why, host.settings.host, host.settings.vaultId, recovery.code))) return void say("Nothing was removed.");
+/** Step 6 supplies the current engine session and its connection through DevicesHost. */
+export const removeEngineDevice = guarded(async (host: DevicesHost, id: Uint8Array) => {
+	const session = synced(host);
+	if (!session) return;
+	const hasKit = !!session.keys.state.head?.recoveryPub;
+	const keep = hasKit ? "Keep the current kit" : "Remove without a kit";
+	const warning = hasKit ? " Whoever holds the current code can recover the vault and remove every other device if you keep that kit." : "";
+	const choice = await ask(host.app, `Remove device ${shortId(id)}?`, "Its local notes stay on it. It will stop sending and receiving changes." + warning,
+		["Save a new recovery kit", keep, "Cancel"]);
+	if (choice !== 0 && choice !== 1) return;
+	let kit: Recovery | undefined;
+	if (choice === 0) {
+		kit = await newRecovery(session.keys.vaultId);
+		if (await showRecoveryKit(host.app, "Keep your current kit until Ownsync confirms removal.", host.settings.host, host.settings.vaultId, kit.code) !== true) return;
 	}
-	await s.keys.remove(id, recovery);
-	s.transport.offer();
-	say(recovery ? "Removing the device, then replacing the recovery key." : answer === 1 && hasRecovery ? "Removing the device. Consider replacing the recovery key too." : "Removing the device.", 8000);
+	if (host.session?.keys !== session.keys) throw Error("The vault changed. Open Devices again.");
+	await session.keys.removeFromEngine(id, kit);
+	session.transport.offer();
+	say("Removal pending. Ownsync is checking the device list.", 8000);
 });
 
 export const replaceRecovery = guarded(async (host: DevicesHost) => {
@@ -165,4 +172,46 @@ export const chooseFork = guarded(async (host: DevicesHost) => {
 	if (i < 0) return;
 	await s.keys.choose(fork[i]!);
 	await s.transport.connect();
+});
+
+/** The external writer creates a fresh file for every call, including versions sharing a path. */
+export async function exportRemovedNotes(app: App, keys: VaultKeys, db: ClientDatabase,
+		write: (path: string, text: string) => Promise<void>) {
+	if (!keys.state.removed) throw Error("This device is still a member.");
+	const remaining = new Map(app.vault.getMarkdownFiles().map(file => [file.path, file]));
+	const editors = app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view).filter((view): view is MarkdownView => view instanceof MarkdownView);
+	const prefix = "item/" + JSON.stringify([hex(keys.vaultId)]).slice(0, -1) + ",";
+	for (const key of await db.keys(prefix)) {
+		const [row] = await db.entries<State<Opened, Value>>(IDBKeyRange.only(key));
+		if (!row || row.base.kind !== "note") continue;
+		const path = row.placement?.path ?? row.base.path ?? row.previousPath ?? row.base.item + ".md";
+		const candidates = [
+			row.mine, row.disk, row.placement?.shown, row.intent?.sample.value, row.textBeforeDelete,
+			...(row.attempts ?? []).flatMap(a => [a.mine, ...a.put.keep.map(h => h.content)]),
+			...row.pins.map(h => h.content),
+		];
+		const file = remaining.get(path);
+		if (file) {
+			candidates.push(await app.vault.read(file));
+			remaining.delete(path);
+		}
+		for (const view of editors) if (view.file?.path === path) candidates.push(view.editor.getValue());
+		for (const text of new Set(candidates)) {
+			if (typeof text === "string" && (row.placement || text !== row.base.content)) await write(path, text);
+		}
+	}
+	for (const [path, file] of remaining) {
+		const texts = new Set([await app.vault.read(file)]);
+		for (const view of editors) if (view.file?.path === path) texts.add(view.editor.getValue());
+		for (const text of texts) await write(path, text);
+	}
+}
+
+/** The settings action can be used again after cancelling or saving elsewhere. */
+export const showRemovedDevice = guarded(async (app: App, keys: VaultKeys, saveOutsideVault: () => Promise<void>) => {
+	if (!keys.state.removed) return;
+	const choice = await ask(app, "This device was removed", keys.state.removed +
+		" You can save unsent notes as plain files outside this vault. To sync again, leave this vault and pair from a remaining device.",
+		["Save unsent notes", "Close"]);
+	if (choice === 0) await saveOutsideVault();
 });

@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createJiti } from "jiti";
+import type { FakeEl as FakeElType } from "./ui-small-obsidian";
+import type { Result } from "../src/ui/flow";
+import type { Unsaved } from "../src/ui/unsaved";
+
+const stub = fileURLToPath(new URL("./ui-small-obsidian.ts", import.meta.url));
+const jiti = createJiti(import.meta.url, { alias: { obsidian: stub }, tryNative: false });
+const { FakeEl } = jiti("./ui-small-obsidian.ts") as typeof import("./ui-small-obsidian");
+const { Flow } = jiti("../src/ui/flow.ts") as typeof import("../src/ui/flow");
+const { ListModal } = jiti("../src/ui/listModal.ts") as typeof import("../src/ui/listModal");
+const { unsavedList } = jiti("../src/ui/unsaved.ts") as typeof import("../src/ui/unsaved");
+
+const tick = () => new Promise(r => setImmediate(r));
+
+test("ListModal: buttons disabled while busy, confirm focused on Cancel, text only as text nodes, damaged hides Restore", async () => {
+	let finish!: (r: Result) => void;
+	const offers: Unsaved[] = [
+		{
+			session: "s1", change: 1,
+			name: "<b>\u202E\u061CEvil</b>",
+			path: "Folder/\u202BNote.md",
+			saved: "today",
+			text: "full",
+			missing: "<script>x</script>",
+		},
+		{
+			session: "s2", change: 1,
+			name: "Broken", path: null, saved: "yesterday", text: "damaged <raw>", damaged: true,
+		},
+	];
+	const flow = new Flow(unsavedList({
+		offers: () => offers,
+		restore: () => new Promise<Result>(r => { finish = r; }),
+		copy: async () => "done",
+		discard: async () => "done",
+	}), () => {});
+
+	const modal = new ListModal({} as never, flow);
+	modal.open();
+	await tick();
+	const content = modal.contentEl as unknown as FakeElType;
+	const statusEl = content.all().find(e => e.attrs.role === "status");
+	assert.ok(statusEl);
+	const buttons = () => content.all().filter(e => e.tag === "button");
+
+	// Row 1 has Copy, Discard, Restore; Row 2 (damaged) has only Copy, Discard.
+	assert.deepEqual(buttons().map(b => b.text), ["Copy", "Discard", "Restore", "Copy", "Discard"]);
+	// Untrusted text kept as text only, BiDi stripped on name/detail, preserved on lazy preview.
+	const names = content.all().filter(e => e.classes.includes("setting-item-name")).map(e => e.text);
+	assert.equal(names[0], "<b>Evil</b>");
+	const descs = content.all().filter(e => e.classes.includes("setting-item-description")).map(e => e.text);
+	assert.equal(descs[0], "Folder/Note.md · today");
+	const details = content.all().filter(e => e.tag === "details");
+	for (const d of details) { d.open = true; d.ontoggle!(); }
+	await tick();
+	const preEls = content.all().filter(e => e.tag === "pre");
+	assert.ok(preEls.every(p => p.classes.includes("ownsync-shown")));
+	assert.deepEqual(preEls.map(e => e.text), ["<script>x</script>", "damaged <raw>"]);
+
+	// Double-click (detail > 1) is ignored; keyboard Enter (detail === 0) opens confirm and keeps focus on Cancel.
+	buttons()[1]!.focus();
+	buttons()[1]!.onclick!({ detail: 2 });
+	assert.equal(flow.asking, undefined);
+	buttons()[1]!.onclick!({ detail: 0 });
+	await tick();
+	const confirmButtons = buttons();
+	assert.deepEqual(confirmButtons.map(b => b.text), ["Cancel", "Discard"]);
+	assert.equal(confirmButtons[0]!.focused, true);
+	assert.strictEqual(FakeEl.active, confirmButtons[0]);
+	confirmButtons[1]!.onclick!({ detail: 2 });
+	assert.equal(flow.busy, false);
+	confirmButtons[0]!.onclick!({ detail: 0 });
+	await tick();
+	assert.strictEqual(FakeEl.active, content.children[1]);
+	assert.equal(content.children[1]!.attrs.tabindex, "-1");
+
+	// Clicking Restore puts modal in busy state with every button disabled and bodyEl focused.
+	buttons()[2]!.focus();
+	buttons()[2]!.onclick!();
+	assert.strictEqual(FakeEl.active, content.children[1]);
+	assert.equal(flow.busy, true);
+	assert.ok(buttons().length > 0);
+	assert.ok(buttons().every(b => b.disabled));
+	await tick();
+
+	finish("done");
+	await tick();
+	assert.equal(flow.busy, false);
+	assert.ok(buttons().every(b => !b.disabled));
+	assert.strictEqual(content.all().find(e => e.attrs.role === "status"), statusEl);
+	modal.close();
+});

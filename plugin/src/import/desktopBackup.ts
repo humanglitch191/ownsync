@@ -1,0 +1,74 @@
+// The desktop caller supplies Obsidian's Node modules when it opens the import artifact.
+import {moveFolder} from './backupFolder';
+import type { BackupDestination, BackupDirectory } from './writer';
+
+type FS = Pick<typeof import('fs/promises'), 'lstat' | 'mkdir' | 'mkdtemp' | 'readFile' | 'readdir' | 'realpath' | 'rename' | 'rm' | 'statfs' | 'open'>;
+type Paths = Pick<typeof import('path'), 'join' | 'dirname' | 'relative' | 'isAbsolute' | 'sep'>;
+
+export function desktopBackupDirectory(fs: FS, path: Paths, root: string): BackupDirectory {
+    async function* files(folder: string): AsyncGenerator<string> {
+        for (const entry of await fs.readdir(path.join(root, folder), { withFileTypes: true })) {
+            const relative = folder ? folder + '/' + entry.name : entry.name;
+            if (entry.isDirectory()) yield* files(relative);
+            else if (entry.isFile()) yield relative;
+            else throw Error('Unexpected entry in backup ' + relative);
+        }
+    }
+    return {
+        async list() {
+            const paths: string[] = [];
+            for await (const file of files('')) paths.push(file);
+            return paths;
+        },
+        read: relative => fs.readFile(path.join(root, relative)),
+    };
+}
+
+export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: string): Promise<BackupDestination> {
+    const [vaultRoot, outside] = await Promise.all([fs.realpath(vault), fs.realpath(parent)]);
+    const relative = path.relative(vaultRoot, outside);
+    if (!relative || !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+        throw Error('Choose a backup folder outside the vault');
+    // Also refuse a case alias on a case-insensitive volume.
+    for (let dir = outside; ; dir = path.dirname(dir)) {
+        const [a, b] = await Promise.all([fs.lstat(vaultRoot), fs.lstat(dir)]);
+        if (a.ino && a.ino === b.ino && a.dev === b.dev) throw Error('Choose a backup folder outside the vault');
+        if (dir === path.dirname(dir)) break;
+    }
+    const available=async()=>{
+        const {bavail,bsize}=await fs.statfs(outside);
+        return Math.min(Number.MAX_SAFE_INTEGER,bavail*bsize);
+    };
+    function output(root:string,publish:()=>Promise<string>,discard:()=>Promise<void|string>){
+        return {
+            ...desktopBackupDirectory(fs, path, root),
+            location: root,
+            async write(relative:string, bytes:Uint8Array) {
+                const file = path.join(root, relative);
+                await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+                const handle = await fs.open(file, 'wx', 0o600);
+                try { await handle.writeFile(bytes); await handle.sync(); }
+                finally { await handle.close(); }
+            },
+            publish,discard,
+        };
+    }
+    return {available,
+        forMove:(key,delta)=>moveFolder(key,delta,'Ownsync backup ',{
+            containers:async()=>(await fs.readdir(outside,{withFileTypes:true})).filter(e=>e.isDirectory()).map(e=>path.join(outside,e.name)),
+            createContainer:async name=>{const p=path.join(outside,name);await fs.mkdir(p,{mode:0o700});return p},
+            async exists(p){
+                try{if(!(await fs.lstat(p)).isDirectory())throw Error('Unexpected backup entry '+p);return true}
+                catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e}
+            },
+            mkdir:p=>fs.mkdir(p,{mode:0o700}),rename:(a,b)=>fs.rename(a,b),remove:p=>fs.rm(p,{recursive:true}),
+            directory:p=>desktopBackupDirectory(fs,path,p),output:(p,publish)=>output(p,publish,async()=>p),
+        },available),
+        async begin(){
+            const container=await fs.mkdtemp(path.join(outside,'Ownsync backup ')),root=path.join(container,'unverified');
+            await fs.mkdir(root,{mode:0o700});
+            return output(root,async()=>{const final=path.join(container,'verified');await fs.rename(root,final);return final},
+                ()=>fs.rm(container,{recursive:true}));
+        },
+    };
+}

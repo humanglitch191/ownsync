@@ -1,0 +1,133 @@
+import { Modal, Setting, type App } from "obsidian";
+import { LOAD_FAILED, OFFLINE, isOfflineError, shown, type Action, type Flow, type List } from "./flow";
+export { shown };
+
+export interface Tab<T = unknown> {
+	label: string;
+	list: () => List<T>;
+}
+
+export function emptyBody(bodyEl: HTMLElement, draw: () => void) {
+	const doc = bodyEl.ownerDocument;
+	const had = !!doc && bodyEl.contains(doc.activeElement);
+	bodyEl.empty();
+	draw();
+	if (had && doc && !bodyEl.contains(doc.activeElement)) {
+		bodyEl.setAttribute("tabindex", "-1");
+		bodyEl.focus();
+	}
+}
+
+export function actionButton<T>(
+	setting: Setting,
+	flow: Flow<T>,
+	action: Action<T>,
+	items: readonly T[],
+) {
+	if (action.when && !action.when(items)) return;
+	setting.addButton(b => {
+		b.setButtonText(action.label(items)).setDisabled(flow.busy).onClick(e => {
+			if ((e?.detail ?? 0) > 1) return;
+			void flow.press(action, items);
+		});
+		if (action.kind === "primary") b.setCta();
+		if (action.kind === "danger") b.setWarning();
+	});
+}
+
+export class ListModal<T> extends Modal {
+	private statusEl!: HTMLElement;
+	private bodyEl!: HTMLElement;
+
+	constructor(app: App, private readonly flow: Flow<T>, private readonly tabs?: readonly Tab<T>[]) {
+		super(app);
+	}
+
+	onOpen() {
+		this.flow.redraw = () => this.draw();
+		this.contentEl.empty();
+		this.contentEl.addClass("ownsync-list");
+		this.statusEl = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
+		this.bodyEl = this.contentEl.createEl("div");
+		if (this.flow.busy) this.draw();
+		else void this.flow.refresh();
+	}
+
+	onClose() {
+		this.flow.close();
+	}
+
+	private draw() {
+		const { flow, bodyEl, tabs } = this, { list, items, asking } = flow;
+		this.titleEl.setText(list.title);
+		this.statusEl.setText(flow.busy ? "Working…" : flow.loading ? "Loading…" : flow.message);
+		emptyBody(bodyEl, () => {
+			if (tabs?.length && !asking) {
+				const bar = new Setting(bodyEl);
+				for (const t of tabs) {
+					bar.addButton(b => b
+						.setButtonText(t.label)
+						.setDisabled(flow.busy)
+						.onClick(() => void flow.setList(t.list())));
+				}
+			}
+			if (list.back && !asking) {
+				new Setting(bodyEl).addButton(b => b
+					.setButtonText("Back")
+					.setDisabled(flow.busy)
+					.onClick(() => void flow.setList(list.back!() as List<T>)));
+			}
+			if (asking) {
+				const setting = new Setting(bodyEl).setName(shown(asking.action.ask!(asking.items)));
+				setting.addButton(b => {
+					b.setButtonText("Cancel").setDisabled(flow.busy).onClick(() => flow.cancel());
+					b.buttonEl.focus();
+				});
+				actionButton(setting, flow, asking.action, asking.items);
+				return;
+			}
+			if (!items.length && !flow.loading && !flow.loadFailed) {
+				bodyEl.createEl("p", { text: list.empty, cls: "setting-item-description" });
+			} else if (items.length && list.all) {
+				const setting = new Setting(bodyEl);
+				for (const action of list.all) actionButton(setting, flow, action, items);
+			}
+			for (const item of items) {
+				const setting = new Setting(bodyEl)
+					.setName(shown(list.name(item)))
+					.setDesc(shown(list.detail(item)));
+				setting.settingEl.addClass("ownsync-row");
+				if (list.open) {
+					setting.addButton(b => b
+						.setButtonText(list.open!.label)
+						.setDisabled(flow.busy)
+						.onClick(() => void flow.setList(list.open!.list(item) as List<T>)));
+				}
+				for (const action of list.each) actionButton(setting, flow, action, [item]);
+				if (list.preview) {
+					const d = bodyEl.createEl("details");
+					d.createEl("summary", { text: "Show the text" });
+					const pre = d.createEl("pre", { cls: "ownsync-shown", attr: { dir: "auto" } });
+					d.addEventListener("toggle", () => {
+						if (!(d as HTMLDetailsElement).open) return;
+						pre.setText("Loading…");
+						void list.preview!(item).then(
+							txt => { if ((d as HTMLDetailsElement).open) pre.setText(txt ?? "No text preview."); },
+							e => {
+								if ((d as HTMLDetailsElement).open) {
+									pre.setText(isOfflineError(e) ? OFFLINE : LOAD_FAILED);
+								}
+							},
+						);
+					});
+				}
+			}
+			if (flow.next !== undefined && !flow.loading) {
+				new Setting(bodyEl).addButton(b => b
+					.setButtonText("Load more")
+					.setDisabled(flow.busy)
+					.onClick(() => void flow.refresh(flow.next)));
+			}
+		});
+	}
+}

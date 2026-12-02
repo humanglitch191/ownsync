@@ -4,10 +4,16 @@
 // chunks are kept apart, once per name.
 
 import { DurableObject } from "cloudflare:workers";
+import { VaultMove, MoveError, type MoveRequest } from "./move";
+import { MAX_ENVELOPE } from "./wire";
 import { leaveProof } from "./leaveProof";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
+
+import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
+import { decodeRotation, encodeRotationAnswer, isRotation } from "./itemsCodec";
+import { dispatchItemFrame, encodeItemServer, isItemClientFrame, itemEngineOffered, sendToOtherDevices } from "./itemsWire";
 
 interface Env {
 	VAULT: DurableObjectNamespace<Vault>;
@@ -20,10 +26,12 @@ interface Env {
 }
 
 const MIN_SETUP_KEY = 12;
+// Four hours on 0.2.6 used 15,169 writes for typing and 23,329 with attachments.
+const MOVE_RESERVED_WRITES = 25_000;
 
 // token: hex hash of the token this socket said hello with; null before hello. device: the short ID its status gave.
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
-type Session = { multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
+type Session = { moveReader?: boolean; engine?: boolean; engineLive?: boolean; epoch?: number; multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16));
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
@@ -38,10 +46,6 @@ type Row = { seq: number; doc: ArrayBuffer; snapshot: number; envelope: ArrayBuf
 // NULL in versions means upload started, count unknown. Only genesis may install this legacy marker.
 const LEGACY_CHUNKS = -1;
 class IncompleteGenesis extends Error {}
-function dailyWriteLimit(error: unknown) {
-	const text = String(error);
-	return /\b(?:daily|today)\b|per[- ]day|for (?:the |this )?day/i.test(text) && /writes?|rows written/i.test(text) && /limit|quota|exceed/i.test(text);
-}
 
 // One catch-up page. Small enough to stay well inside a Worker's time and memory for one event.
 const PAGE_ROWS = 400;
@@ -90,7 +94,7 @@ export default {
 		}
 		// The owner dashboard's API; its pages are static assets.
 		if (path.startsWith("/api/")) return owner(env).fetch(req);
-		const vault = path.match(/^\/vault\/([0-9a-f]{32})(?:\/delete|\/leave|\/names|\/history(?:\/list|\/clear)?|\/snapshot(?:\/list|\/get|\/delete)?)?$/);
+		const vault = path.match(/^\/vault\/([0-9a-f]{32})(?:\/move|\/delete|\/leave|\/names|\/history(?:\/list|\/clear)?|\/snapshot(?:\/list|\/get|\/delete)?)?$/);
 		if (vault) return env.VAULT.get(env.VAULT.idFromName(vault[1]!)).fetch(req);
 		// The room is a hash of the pairing code, so the server can't open what it holds.
 		const pair = path.match(/^\/pair\/([0-9a-f]{32})$/);
@@ -105,6 +109,11 @@ export class Vault extends DurableObject<Env> {
 	private token: string | null; // hex hash of the vault's current auth token; null until the first hello
 	private name: string | null = null; // this vault's ID (32 hex), from the first request's URL
 	private deleted: boolean;
+	private items?: ItemStore;
+	private move = new VaultMove(this.ctx.storage);
+	private frozen = false;
+	private moved = false;
+	private engineEpoch = 0;
 	private migrated = false;
 	private multipart = false;
 	private migrationNeedsWrites?: number;
@@ -118,9 +127,18 @@ export class Vault extends DurableObject<Env> {
 		super(ctx, env);
 		// No tables until a vault is created (or an older Worker made them): a request for a random ID must not
 		// leave storage behind, or anyone could make objects that never go away.
-		const exists = this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'auth'").toArray().length > 0;
+		const tables = this.sql.exec<{name: string}>("SELECT name FROM sqlite_master WHERE name IN ('auth', 'settings')").toArray();
+		const exists = tables.some(table => table.name === "auth");
 		if (exists) {
-			this.schema();
+			const engine = tables.some(table => table.name === "settings")
+				? this.sql.exec<{value: number}>("SELECT value FROM settings WHERE key='engineEpoch'").toArray()[0]
+				: undefined;
+			// An engine epoch is only installed after the shared and legacy tables exist.
+			if (!engine) this.schema();
+			const phase = this.move.state().phase;
+			this.frozen = phase === "frozen";
+			this.moved = phase === "waiting" || phase === "finished";
+			if (engine) this.openEngine(engine.value);
 			this.multipart = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'multipart'").toArray().length;
 			this.migrated = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'attachmentTable'").toArray().length;
 		}
@@ -134,7 +152,22 @@ export class Vault extends DurableObject<Env> {
 		// (2 rows each: most of a vault's rows when a device wakes it every few seconds). Counts between writes can be
 		// lost when it sleeps again; the dashboard's figures are near enough.
 		this.flushedAt = u?.flushed_at ?? 0;
+		this.items?.init();
 	}
+
+	private openEngine(epoch: number) {
+		this.engineEpoch = epoch;
+		this.items = new ItemStore(this.ctx.storage, Date.now, (_, rows) => { this.usage.rows += rows; }, this.moved);
+	}
+
+	private engineRecovery() {
+		return this.sql.exec<{value: number}>("SELECT value FROM settings WHERE key='historyBackup'").toArray()[0]?.value === 1;
+	}
+
+	private engineFence = (ws: WebSocket) => {
+		const s = ws.deserializeAttachment() as Session;
+		return this.items && !this.deleted && s.engine && s.token && s.token === this.token && s.epoch === this.engineEpoch ? this.engineEpoch : null;
+	};
 
 	private schema(): void {
 		// seq is assigned here, not by AUTOINCREMENT (which costs a second row write per entry). It only ever
@@ -203,11 +236,17 @@ export class Vault extends DurableObject<Env> {
 		const url = new URL(req.url);
 		const [, , id, action, operation] = url.pathname.split("/");
 		this.name ??= id ?? null;
-		this.count(1);
+		const moveReader = this.frozen && url.searchParams.get("move") === "read" && itemEngineOffered(req);
+		if (this.frozen && !action && !moveReader) return new Response("Move in progress", { status: 503 });
+		if (this.items && !action && req.headers.get("Upgrade") === "websocket" && !itemEngineOffered(req))
+			return new Response("Update needed", {status: 426});
+		// A move poll or a refused batch must not flush the meter into the reserved rows.
+		if (action === "move") this.count(1, 0, false);
+		else this.count(1);
 		if (action) {
 			if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
 			if (this.deleted) return Response.json({ error: "deleted" }, { status: 410 });
-			const limit = action === "history" ? DOC_TAG_BYTES + (operation ? 0 : MAX_HISTORY_ENVELOPE)
+			const limit = action === "move" ? MAX_ENVELOPE : action === "history" ? DOC_TAG_BYTES + (operation ? 0 : MAX_HISTORY_ENVELOPE)
 				: action === "snapshot" ? (operation === "list" ? 0 : operation ? SNAPSHOT_ID_BYTES : SNAPSHOT_PART_HEADER + MAX_SNAPSHOT_ENVELOPE)
 				: action === "names" ? 1024
 				: action === "leave" ? SHORT_ID_BYTES
@@ -219,12 +258,16 @@ export class Vault extends DurableObject<Env> {
 			if (this.deleted) return Response.json({ error: "deleted" }, { status: 410 });
 			const stored = this.token === null ? undefined : this.sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM auth").toArray()[0]?.token_hash;
 			if (!stored || token.length !== 32 || !crypto.subtle.timingSafeEqual(hash, stored)) return Response.json({ error: "unauthorized" }, { status: 401 });
+			if (action === "move") return this.moveRequest(body.subarray(32), hex(hash));
+			if (this.frozen && action !== "names" && !((action === "history" && operation === "list") || (action === "snapshot" && (operation === "list" || operation === "get")))) return new Response("Move in progress", { status: 409 });
+			if (this.items && (action === "history" || action === "snapshot")) return new Response("use engine protocol", {status: 409});
 			if (action === "history") return this.history(operation, body.subarray(32));
 			if (action === "snapshot") return this.snapshot(operation, body.subarray(32));
 			if (action === "names") {
 				if (body.length > 32 + 1024) return Response.json({ error: "too large" }, { status: 413 });
 				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown; removedDevice?: unknown };
 				try { n = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
+				if (this.frozen && (!n || typeof n !== "object" || Object.keys(n).length)) return new Response("Move in progress", { status: 409 });
 				// No control characters: kept to printable text.
 				const clean = (x: unknown) => (typeof x === "string" ? Array.from(x).filter((c) => c >= " " && c !== "\u007f").join("").trim().slice(0, 40) : "");
 				const device = typeof n.device === "string" && /^[0-9A-F]{8}$/.test(n.device) ? n.device : null;
@@ -260,8 +303,100 @@ export class Vault extends DurableObject<Env> {
 		if (req.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426, headers: { "X-Ownsync-Table": "1" } });
 		const { 0: client, 1: server } = new WebSocketPair();
 		this.ctx.acceptWebSocket(server);
-		server.serializeAttachment({ token: null, live: false, multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
+		server.serializeAttachment({ token: null, live: false, moveReader, engine: !moveReader && itemEngineOffered(req), multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
 		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	private position() {
+		return {
+			docs: this.head, files: this.sql.exec<{ n: number }>("SELECT coalesce(max(seq),0) n FROM attachments").one().n,
+			membership: this.sql.exec<{ n: number }>("SELECT coalesce(max(number)+1,0) n FROM records").one().n
+		};
+	}
+	private async moveRequest(body: Uint8Array, auth: string): Promise<Response> {
+		if (body.length > MAX_ENVELOPE) return Response.json({ error: "size" }, { status: 413 });
+		let r: MoveRequest;
+		try { r = JSON.parse(new TextDecoder().decode(body)); if (!r || typeof r.op !== "string") throw Error(); }
+		catch { return Response.json({ error: "request" }, { status: 400 }); }
+		try {
+			if (r.op === "status") return Response.json({ ...this.move.status(r.holder), hasBackedHistory: !!this.sql.exec("SELECT 1 FROM history LIMIT 1").toArray().length, ...this.position(), engine: !!this.items });
+			if (["cut", "part", "keys"].includes(r.op)) {
+				const value = this.move.read(r);
+				if (Array.isArray(value)) return Response.json(value);
+				return new Response(value, { status: value ? 200 : 404, headers: { "content-type": "application/octet-stream" } });
+			}
+			if (r.op === "cancel" || r.op === "gone") throw new MoveError("owner required");
+			if (this.items && !this.moved) throw new MoveError("engine vault");
+			if (r.op === "done") r.proof = hex(await digest(r.proof));
+			if (r.op === "stage") r.digest = hex(await digest(body));
+			if (r.op === "stage" || r.op === "claim" || r.op === "freeze" || r.op === "publish" || r.op === "reclaim") {
+				const result = await owner(this.env).stageMove(this.name!, auth, r);
+				return Response.json(result, { status: "error" in result ? 409 : 200 });
+			}
+			return Response.json(this.applyMove(r, auth, Infinity));
+		} catch (e) { return this.moveFailure(e); }
+	}
+	private moveFailure(e: unknown) {
+		return Response.json({ error: e instanceof MoveError ? e.message : storageRefusal(e) }, { status: e instanceof MoveError ? 409 : 503 });
+	}
+	private applyMove(r: MoveRequest, auth: string, available: number) {
+		if (this.deleted || auth !== this.token) throw new MoveError("unauthorized");
+		const usage = { ...this.usage }, flushed = this.flushedAt;
+		try {
+			return this.move.run(r, this.position(), available, rows => {
+				this.usage.rows += rows;
+				if (r.op === "stage" || r.op === "claim" || r.op === "reclaim") this.flushUsage(false);
+			});
+		} catch (e) { this.usage = usage; this.flushedAt = flushed; throw e; }
+	}
+	async stageMove(r: MoveRequest, auth: string, other: number) {
+		try {
+			this.count(0, 0, false);
+			const available = LIMITS.rowsWrittenPerDay - other - this.rowsWrittenToday() - MOVE_RESERVED_WRITES;
+			if (r.op === "publish") {
+				return await this.ctx.blockConcurrencyWhile(async () => {
+					try {
+						const epoch = this.move.state().epoch;
+						const result = await this.ctx.storage.transaction(async txn => {
+							const result = this.applyMove(r, auth, available);
+							await txn.deleteAlarm();
+							return result;
+						});
+						this.moved = true;
+						this.openEngine(epoch);
+						this.frozen = false;
+						for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE.updateNeeded, "Vault moved");
+						return result;
+					} catch (e) { return this.moveBudgetFailure(r, e); }
+				});
+			}
+			const result = this.applyMove(r, auth, available);
+			if (r.op === "freeze") {
+				this.frozen = true;
+				for (const ws of this.ctx.getWebSockets()) ws.close(1013, "Move in progress");
+			}
+			return result;
+		} catch (e) {
+			return this.moveBudgetFailure(r, e);
+		}
+	}
+	private moveBudgetFailure(r: MoveRequest, e: unknown) {
+		if ((r.op === "stage" || r.op === "publish") && this.frozen && e instanceof MoveError && e.message === "daily reserve") {
+			this.usage.rows += this.move.resumePreparation();
+			this.frozen = false;
+		}
+		return { error: e instanceof MoveError ? e.message : storageRefusal(e) };
+	}
+	async moveOwner(op: string, generation: number, id: string, vault: string) {
+		this.name ??= vault;
+		if (!this.token || !["gone", "cancel", "reclaim"].includes(op)) return { error: "operation" };
+		try {
+			const request = { op, generation, id } as MoveRequest;
+			if (op === "reclaim") return await owner(this.env).stageMove(this.name!, this.token, request);
+			const result = this.applyMove(request, this.token, Infinity);
+			if (op === "cancel") this.frozen = false;
+			return result;
+		} catch (e) { return { error: e instanceof MoveError ? e.message : storageRefusal(e) }; }
 	}
 
 	private async reportLeave(origin: string, vault: string, body: Uint8Array): Promise<Response> {
@@ -272,6 +407,7 @@ export class Vault extends DurableObject<Env> {
 		if (!expected || tokenHash !== this.token || !crypto.subtle.timingSafeEqual(body.subarray(0, 32), expected)) {
 			return Response.json({ error: "unauthorized" }, { status: 401 });
 		}
+		if (this.frozen) return new Response("Move in progress", { status: 409 });
 		const id = hex(device).toUpperCase();
 		const wasStopped = this.sql.exec("SELECT 1 FROM devices WHERE id = ? AND update_needed = 1 AND left_vault = 0", id).toArray().length > 0;
 		this.ctx.storage.transactionSync(() => {
@@ -319,7 +455,7 @@ export class Vault extends DurableObject<Env> {
 
 		const now = Date.now();
 		if (operation === "list") {
-			this.dropHistory("WHERE at < ?", now - HISTORY_RETENTION_MS);
+			if (!this.frozen) this.dropHistory("WHERE at < ?", now - HISTORY_RETENTION_MS);
 			// One copy in memory at a time: the IDs first, then each envelope as the reader asks for it.
 			const ids = this.sql.exec<{ id: number }>("SELECT id FROM history WHERE doc = ? ORDER BY at DESC, id DESC LIMIT 200", doc).toArray();
 			return new Response(new ReadableStream<Uint8Array>({
@@ -387,7 +523,7 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	private snapshot(operation: string | undefined, body: Uint8Array, now = Date.now()): Response {
-		this.expireSnapshots(now);
+		if (!this.frozen) this.expireSnapshots(now);
 		if (!operation) return this.settings().snapshots === false ? Response.json({ error: "off" }, { status: 403 }) : this.uploadSnapshot(body, now);
 		if (operation === "list") {
 			if (body.length) return Response.json({ error: "bad body" }, { status: 400 });
@@ -492,29 +628,92 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	async webSocketMessage(ws: WebSocket, msg: ArrayBuffer | string): Promise<void> {
-		if (typeof msg === "string" || !validClientSize(new Uint8Array(msg))) return ws.close(CLOSE.badMessage, "bad frame");
+		if (typeof msg === "string") return ws.close(CLOSE.badMessage, "bad frame");
 		const session = ws.deserializeAttachment() as Session;
-		this.count(1 / 20); // Cloudflare bills incoming WebSocket messages at 20 to one request
 		// Not asked for an owner code: the vault must not be created again.
 		if (this.deleted) return ws.close(CLOSE.deleted, "this vault was deleted");
 		try {
-			const f = decodeClient(new Uint8Array(msg));
+			if (!!this.frozen !== !!session.moveReader) return ws.close(1013, "Move in progress");
+			const bytes = new Uint8Array(msg);
+			this.count(1 / 20);
+			if (isRotation(bytes)) {
+				if (this.engineFence(ws) === null) return ws.close(CLOSE.unauthorized, "engine session required");
+				if (!validClientSize(bytes)) return ws.close(CLOSE.badMessage, "rotation frame too large");
+				const request = decodeRotation(bytes);
+				try {
+					const answer = this.ctx.storage.transactionSync(() => {
+						const activeEpoch = this.engineFence(ws);
+						if (activeEpoch === null || (request.t === "installList" && (request.epoch !== activeEpoch || !activeEpoch)))
+							return { t: "rotationRefused", reason: "epoch" } as const;
+						if (request.t === "installList") {
+							const { epoch, opening, seq, chunks } = request;
+							const reason = this.items!.installRotationList({ epoch, opening, seq, chunks });
+							if (reason !== "ok") return { t: "rotationRefused", reason } as const;
+						}
+						const winner = this.items!.rotationList();
+						return winner ? { t: "rotationList", activeEpoch, ...winner } as const : { t: "noList", activeEpoch } as const;
+					});
+					return ws.send(encodeRotationAnswer(answer));
+				} catch (error) {
+					// A lost publication answer is settled by looking up the winning reference.
+					return ws.close(1013, storageRefusal(error));
+				}
+			}
+			if (isItemClientFrame(bytes)) {
+				if (this.engineFence(ws) === null) return ws.close(CLOSE.unauthorized, "engine session required");
+				try {
+					dispatchItemFrame(this.items!, bytes, {
+						epoch: () => this.engineEpoch,
+						recovery: () => this.engineRecovery(),
+						send: f => {
+							if (f.t === "done") {
+								const current = ws.deserializeAttachment() as Session;
+								if (!current.engineLive) ws.serializeAttachment({ ...current, engineLive: true });
+							}
+							ws.send(encodeItemServer(f));
+							if (f.t === "ok") this.usage.lastActivity = Date.now();
+						},
+						others: f => sendToOtherDevices(ws, this.ctx.getWebSockets().filter(peer => peer === ws ||
+							f.t === "relay" || (peer.deserializeAttachment() as Session).engineLive), this.engineFence, f),
+					});
+				} catch (error) {
+					// Reads can fail after part of a page. Never send a completion checkpoint.
+					if (error instanceof RangeError) throw error;
+					ws.close(1013, storageRefusal(error));
+				}
+				return;
+			}
+			if (!validClientSize(bytes)) return ws.close(CLOSE.badMessage, "bad frame");
+			const f = decodeClient(bytes);
 			// Records are sealed, and a device whose token a rotation replaced, or a recovering device with no
 			// token at all, needs them to find the new key.
+			if (this.frozen && !["hello", "fetch", "table", "since", "get", "subscribe"].includes(f.t)) return ws.close(1013, "Move in progress");
 			if (f.t === "fetch") return this.sendRecords(ws, f.from);
 			// Not said hello yet, or said it with a token that a rotation has replaced since.
 			if (session.token === null || session.token !== this.token) {
 				if (f.t !== "hello" || f.token.length !== 32) return ws.close(CLOSE.unauthorized, "unauthorized");
 				// Held while it awaits the owner object, or the device's next frames would arrive before it is let in.
-				const refused = await this.ctx.blockConcurrencyWhile(() => this.admit(f.token, f.owner));
+				const refused = await this.ctx.blockConcurrencyWhile(async () => {
+					if (this.deleted) return CLOSE.deleted;
+					return this.admit(ws, f.token, f.owner, !!session.engine);
+				});
 				if (refused) return ws.close(refused, refused === CLOSE.notOwner ? "owner code needed" : "unauthorized");
-				ws.serializeAttachment({ ...session, token: this.token });
+				if (!!session.engine !== !!this.items) return ws.close(CLOSE.updateNeeded, this.items ? "Update needed" : "Vault requires migration");
+				if (this.items || this.frozen || session.moveReader) return;
 				if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 				this.cleanAbandonedParts();
 				// History copies expire after 30 days even in a vault where nobody opens history.
 				this.dropHistory("WHERE at < ?", Date.now() - HISTORY_RETENTION_MS);
 				this.expireSnapshots(Date.now());
 				return;
+			}
+			if (this.items) {
+				if (this.engineFence(ws) === null) return ws.close(CLOSE.rekeyed, "epoch changed");
+				if (f.t === "append" || f.t === "rotate") {
+					try { return this.append(ws, f); }
+					catch (e) { return ws.close(1013, storageRefusal(e)); }
+				}
+				return ws.close(CLOSE.badMessage, "engine protocol required");
 			}
 			if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 			if (f.t === "table") {
@@ -541,16 +740,18 @@ export class Vault extends DurableObject<Env> {
 			if (f.t === "migrationEstimate") {
 				if (!session.table) return ws.close(CLOSE.badMessage, "table handshake required");
 				if (this.migrated) return ws.send(encodeServer({ t: "format", table: true }));
-				let otherWrites: number;
+				let otherWrites: number | undefined;
 				try { otherWrites = await owner(this.env).otherVaultWritesToday(this.name!); }
-				catch { return ws.send(encodeServer({ t: "migrationFailed", reason: USAGE_READ_FAILED })); }
+				catch { /* A failed reading cannot grant a budget. */ }
 				// The free allowance is shared by the Worker's vaults. Use the same
 				// counters as the dashboard, exposing only this request's decision.
-				if (session.token !== this.token) return ws.close(CLOSE.unauthorized,"unauthorized");
+				const current = ws.deserializeAttachment() as Session;
+				if (this.frozen || this.items || this.deleted || current.token !== this.token) return ws.close(CLOSE.unauthorized, "unauthorized");
+				if (otherWrites === undefined) return ws.send(encodeServer({ t: "migrationFailed", reason: USAGE_READ_FAILED }));
 				if (this.migrated) return ws.send(encodeServer({ t: "format", table: true }));
 				const remaining = Math.max(0, LIMITS.rowsWrittenPerDay - otherWrites - this.rowsWrittenToday());
 				const allowed = f.writes <= remaining;
-				ws.serializeAttachment({ ...session, migrationWrites: allowed ? f.writes : undefined });
+				ws.serializeAttachment({ ...current, migrationWrites: allowed ? f.writes : undefined });
 				if (!allowed && this.migrationNeedsWrites !== f.writes) {
 					this.migrationNeedsWrites = f.writes;
 					try { this.write("INSERT OR REPLACE INTO settings(key,value) VALUES ('migrationNeedsWrites',?)",f.writes); }
@@ -582,13 +783,13 @@ export class Vault extends DurableObject<Env> {
 					let available: number | null = null;
 					try { available = LIMITS.rowsWrittenPerDay - await owner(this.env).otherVaultWritesToday(this.name!); }
 					catch { /* No usage reading: defer background writes. Replays still get their answer. */ }
-					if (this.deleted || session.token !== this.token) return ws.close(CLOSE.unauthorized, "unauthorized");
+					if (this.frozen || this.items || this.deleted || (ws.deserializeAttachment() as Session).token !== this.token) return ws.close(CLOSE.unauthorized, "unauthorized");
 					return this.changeAttachment(ws, f, available);
 				}
 				return this.changeAttachment(ws, f);
 			}
 			if (f.t === "subscribe") return this.subscribe(ws, session, f.after);
-			if (f.t === "hello") return this.expireSnapshots(Date.now());
+			if (f.t === "hello") return this.frozen ? undefined : this.expireSnapshots(Date.now());
 			if (f.t === "append" || f.t === "rotate") return this.append(ws, f);
 			if (f.t === "status") return this.status(ws, session, f);
 			if (f.t === "mark") {
@@ -867,27 +1068,39 @@ export class Vault extends DurableObject<Env> {
 	async webSocketClose(ws: WebSocket, code: number): Promise<void> {
 		// Last online is the Worker's own record of the connection, never the device's word.
 		const { device, table, stagingUpdate } = ws.deserializeAttachment() as Session;
-		if (table && stagingUpdate && !this.deleted) this.discardParts(table, "update_parts");
-		if (table && !this.deleted && !this.migrated) this.discardParts(table, "genesis_parts");
+		if (!this.frozen && !this.items && table && stagingUpdate && !this.deleted) this.discardParts(table, "update_parts");
+		if (!this.frozen && !this.items && table && !this.deleted && !this.migrated) this.discardParts(table, "genesis_parts");
 		if (device && !this.deleted) this.write("UPDATE devices SET last_online = ? WHERE id = ? AND left_vault = 0", Date.now(), device);
 		// The last device going: write the counts now, as the object may sleep before the next minute is up.
 		if (!this.deleted && this.ctx.getWebSockets().length <= 1) this.flush();
 		try { ws.close(code === 1000 || code >= 3000 ? code : 1000, "closing"); } catch { /* already closed */ }
-		if (!this.deleted) this.refreshMultipart();
+		if (!this.deleted && !this.items) this.refreshMultipart();
 	}
 
 	// The first hello sets the vault's token, and only with the Worker's owner code. Returns a close code, or 0.
-	private async admit(token: Uint8Array, ownerCode: Uint8Array | undefined): Promise<number> {
+	private async admit(ws: WebSocket, token: Uint8Array, ownerCode: Uint8Array | undefined, engine: boolean): Promise<number> {
 		const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", token));
 		if (this.token === null) {
 			if (!ownerCode || !(await owner(this.env).create(ownerCode).catch(() => false))) return CLOSE.notOwner;
 			this.schema();
-			this.write("INSERT OR IGNORE INTO auth (id, token_hash) VALUES (0, ?)", hash);
+			this.ctx.storage.transactionSync(() => {
+				this.write("INSERT OR IGNORE INTO auth (id, token_hash) VALUES (0, ?)", hash);
+				if (engine) {
+					new ItemStore(this.ctx.storage).init();
+					this.write("INSERT INTO settings VALUES('engineEpoch',0)");
+				}
+			});
+			if (engine) this.openEngine(0);
 			if (this.name) await owner(this.env).vaultCreated(this.name);
 		}
 		const stored = this.sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM auth").one().token_hash;
 		this.token = toHex(stored);
-		return crypto.subtle.timingSafeEqual(hash, stored) ? 0 : CLOSE.unauthorized;
+		if (!crypto.subtle.timingSafeEqual(hash, stored)) return CLOSE.unauthorized;
+		if (engine === !!this.items) {
+			const current = ws.deserializeAttachment() as Session;
+			ws.serializeAttachment({ ...current, token: this.token, epoch: this.engineEpoch });
+		}
+		return 0;
 	}
 
 	private others(from: WebSocket, frame: ServerFrame): void {
@@ -904,14 +1117,20 @@ export class Vault extends DurableObject<Env> {
 	private append(ws: WebSocket, f: Extract<ClientFrame, { t: "append" | "rotate" }>): void {
 		const next = this.sql.exec<{ n: number }>("SELECT COALESCE(MAX(number) + 1, 0) AS n FROM records").one().n;
 		if (f.number === next && f.blob.length > 0 && f.blob.length <= MAX_RECORD && (f.recovery.length === 0 || f.recovery.length === RECOVERY_SEALED)) {
-			this.write("INSERT INTO records (number, blob) VALUES (?, ?)", f.number, f.blob);
-			if (f.recovery.length) this.write("INSERT OR REPLACE INTO recovery (id, sealed) VALUES (0, ?)", f.recovery);
+			this.ctx.storage.transactionSync(() => {
+				this.write("INSERT INTO records (number, blob) VALUES (?, ?)", f.number, f.blob);
+				if (f.recovery.length) this.write("INSERT OR REPLACE INTO recovery (id, sealed) VALUES (0, ?)", f.recovery);
+				if (f.t === "rotate") {
+					this.write("UPDATE auth SET token_hash = ?", f.tokenHash);
+					if (this.items) this.write("UPDATE settings SET value=value+1 WHERE key='engineEpoch'");
+				}
+			});
 			if (f.t === "rotate") {
 				// Authorised by the current token (this socket's hello). Every other socket, the removed device's
 				// included, has to come back with the new one.
-				this.write("UPDATE auth SET token_hash = ?", f.tokenHash);
+				if (this.items) this.engineEpoch++;
 				this.token = toHex(f.tokenHash);
-				ws.serializeAttachment({ ...(ws.deserializeAttachment() as Session), token: this.token });
+				ws.serializeAttachment({ ...(ws.deserializeAttachment() as Session), token: this.token, epoch: this.engineEpoch });
 				for (const other of this.ctx.getWebSockets()) if (other !== ws) other.close(CLOSE.rekeyed, "the vault key changed");
 			} else {
 				for (const other of this.ctx.getWebSockets()) {
@@ -960,7 +1179,7 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	private refreshMultipart() {
-		if (this.multipart || this.deleted) return;
+		if (this.frozen || this.items || this.multipart || this.deleted) return;
 		const open = this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN)
 			.map(ws => ({ws, s:ws.deserializeAttachment() as Session})).filter(p => p.s.token && p.s.token === this.token);
 		const waiting = open.filter(p => p.s.waitingMultipart !== undefined);
@@ -1149,6 +1368,7 @@ export class Vault extends DurableObject<Env> {
 	 */
 	async cleanUp(ranges: unknown, zone: unknown, months: unknown, now = Date.now(), limit = CLEANUP_PER_REQUEST): Promise<{ removed: number; more: boolean } | { error: string }> {
 		if (this.token === null || this.deleted) return { error: "no such vault" };
+		if (this.frozen || this.moved) return { error: "vault moved or frozen" };
 		if (months !== 1 && months !== 3 && months !== 6 && months !== 12) return { error: "bad period" };
 		let start: number;
 		try { start = periodStart(now, String(zone), months); } catch { return { error: "bad time zone" }; }
@@ -1176,12 +1396,13 @@ export class Vault extends DurableObject<Env> {
 	 * chosen yet, so uploads are taken as before 0.2.2 and each device follows its own earlier setting.
 	 */
 	private settings(): VaultSettings {
-		const set = new Map(this.sql.exec<{ key: string; value: number }>("SELECT key, value FROM settings").toArray().map((r) => [r.key, !!r.value]));
+		const set = new Map(this.sql.exec<{ key: string; value: number }>("SELECT key, value FROM settings WHERE key IN ('historyBackup','snapshots')").toArray().map((r) => [r.key, !!r.value]));
 		return { snapshots: set.get("snapshots") ?? null, historyBackup: set.get("historyBackup") ?? null };
 	}
 
 	async setSettings(given: unknown): Promise<{ ok: true } | { error: string }> {
 		if (this.token === null || this.deleted) return { error: "no such vault" };
+		if (this.frozen) return { error: "move in progress" };
 		const changes = settingsIn(given);
 		if (!changes.length) return { error: "bad settings" };
 		for (const [key, value] of changes) this.write("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", key, Number(value));
@@ -1191,6 +1412,7 @@ export class Vault extends DurableObject<Env> {
 	/** Delete history backups on the dashboard (an RPC from the Owner object, which checked the session and Origin). */
 	async clearHistory(): Promise<{ ok: true } | { error: string }> {
 		if (this.token === null || this.deleted) return { error: "no such vault" };
+		if (this.frozen || this.moved) return { error: "vault moved or frozen" };
 		this.dropHistory("");
 		return { ok: true };
 	}
@@ -1198,6 +1420,7 @@ export class Vault extends DurableObject<Env> {
 	/** Delete all vault snapshots on the dashboard, as a device's snapshot/delete with no ID does. */
 	async clearSnapshots(): Promise<{ ok: true } | { error: string }> {
 		if (this.token === null || this.deleted) return { error: "no such vault" };
+		if (this.frozen || this.moved) return { error: "vault moved or frozen" };
 		this.dropSnapshots(Date.now(), "");
 		return { ok: true };
 	}
@@ -1213,6 +1436,10 @@ export class Vault extends DurableObject<Env> {
 		const days = new Map(this.sql.exec<{ day: number; requests: number; rows: number }>("SELECT day, requests, rows FROM usage_days WHERE day > ?", today() - HISTORY_DAYS).toArray().map((d) => [d.day, d]));
 		if (fresh && !this.deleted) days.set(this.usage.day, { day: this.usage.day, requests: this.usage.requests, rows: this.usage.rows });
 		return {
+			move: (() => {
+				const s = this.move.state();
+				return s.phase === "idle" || s.phase === "finished" ? undefined : { phase: s.phase, generation: s.generation, waiting: s.members.map(m => m.id) };
+			})(),
 			bytes: this.sql.databaseSize,
 			requestsToday: fresh ? this.usage.requests : 0,
 			rowsWrittenToday: this.rowsWrittenToday(),
@@ -1239,6 +1466,7 @@ export class Vault extends DurableObject<Env> {
 	// Everything goes but a tombstone, so the vault can't be created again with an owner code and its devices
 	// are told it was deleted instead of being asked for one.
 	private async erase(): Promise<void> {
+		if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='engine_heads'").toArray().length) for (const table of ["engine_versions", "engine_heads", "engine_snapshots", "engine_chunks"]) this.sql.exec(`DELETE FROM ${table}`);
 		for (const table of ["update_parts", "entries", "auth", "records", "recovery", "chunks", "history", "snapshot_parts", "snapshots", "removed_snapshots", "devices", "usage", "usage_days", "vault_name", "versions", "version_chunks", "lists", "settings", "attachments", "attachment_answers", "genesis_parts"]) this.sql.exec(`DELETE FROM ${table}`);
 		this.sql.exec("INSERT OR REPLACE INTO tombstone (id, at) VALUES (0, ?)", Date.now());
 		this.deleted = true;
@@ -1255,17 +1483,23 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	// A pending timer keeps the object from hibernating, so the counts reach storage before it leaves memory.
-	private count(requests: number, rows = 0): void {
+	private count(requests: number, rows = 0, flush = true): void {
 		if (this.deleted) return;
 		if (this.usage.day !== today()) this.usage = { ...this.usage, day: today(), requests: 0, rows: 0 };
 		this.usage.requests += requests;
 		this.usage.rows += rows;
 		// Written along with the activity, at most once a minute: a timer would keep the object awake, and
 		// awake time counts against the free plan. Counts since the last write can be lost if it's evicted.
-		if (Date.now() - this.flushedAt >= FLUSH_MS) this.flush();
+		if (flush && Date.now() - this.flushedAt >= FLUSH_MS) this.flush();
 	}
 
 	private flush(): void {
+		if (!this.items) return this.flushUsage();
+		try { this.ctx.storage.transactionSync(() => this.flushUsage()); }
+		catch { /* Engine usage is approximate. The next flush includes the in-memory counters. */ }
+	}
+
+	private flushUsage(expire = true): void {
 		if (this.token === null) return; // no vault here (or deleted): write nothing
 		this.flushedAt = Date.now();
 		const u = this.usage;
@@ -1273,7 +1507,7 @@ export class Vault extends DurableObject<Env> {
 		this.sql.exec("INSERT OR REPLACE INTO usage (id, day, requests, rows, last_activity, flushed_at) VALUES (0, ?, ?, ?, ?, ?)", u.day, u.requests, u.rows, u.lastActivity, this.flushedAt);
 		// The last two weeks, day by day, for the dashboard's activity bars.
 		this.sql.exec("INSERT OR REPLACE INTO usage_days (day, requests, rows) VALUES (?, ?, ?)", u.day, u.requests, u.rows);
-		this.sql.exec("DELETE FROM usage_days WHERE day <= ?", u.day - HISTORY_DAYS);
+		if (expire) this.sql.exec("DELETE FROM usage_days WHERE day <= ?", u.day - HISTORY_DAYS);
 	}
 
 	private sendRecords(ws: WebSocket, from: number): void {
@@ -1397,6 +1631,17 @@ export class Owner extends DurableObject<Env> {
 
 	listVaults(): { id: string; created: number; label: string }[] {
 		return this.sql.exec<{ id: string; created: number; label: string }>("SELECT id, created, label FROM vaults ORDER BY created").toArray();
+	}
+
+	// Two vaults staging together must not both spend the same remaining rows.
+	private staging: Promise<unknown> = Promise.resolve();
+	stageMove(vault: string, auth: string, r: MoveRequest) {
+		const batch = this.staging.then(async () => {
+			const other = await this.otherVaultWritesToday(vault);
+			return this.env.VAULT.get(this.env.VAULT.idFromName(vault)).stageMove(r, auth, other);
+		});
+		this.staging = batch.catch(() => { });
+		return batch;
 	}
 
 	async otherVaultWritesToday(caller: string) {

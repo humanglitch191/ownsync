@@ -8,6 +8,7 @@
 // new; the rules below just keep such a record from doing anything but add its sender.
 
 import * as P from "../../protocol/ownsync";
+import { SHORT_ID_BYTES } from "../../server/src/wire";
 
 const { hex } = P;
 const same = (a?: Uint8Array, b?: Uint8Array) => (a && b ? hex(a) === hex(b) : a === b);
@@ -80,10 +81,11 @@ type Got = { number: number; blob: Uint8Array; stored: P.Stored; hash: Uint8Arra
 type Checked = { g: Got; rec: P.MemberRecord; vmk?: Uint8Array };
 type Signer = P.Party & { priv: CryptoKey };
 
-export class VaultKeys {
+export class VaultKeys extends EventTarget {
 	private codes: number[] = []; // when this device showed pairing codes
 
-	private constructor(readonly vaultId: Uint8Array, private ring: Map<number, Uint8Array>, private s: KeyState, private readonly ports: KeyPorts, private readonly opts: KeyOptions) {}
+	private savedPending?: Pending;
+	private constructor(readonly vaultId: Uint8Array, private ring: Map<number, Uint8Array>, private s: KeyState, private readonly ports: KeyPorts, private readonly opts: KeyOptions) { super(); this.savedPending = s.pending; }
 
 	/** This device's keys for a vault it is already in (or was in before the membership log existed). */
 	static async open(vaultIdSetting: string, ports: KeyPorts, opts: KeyOptions = {}): Promise<VaultKeys> {
@@ -116,6 +118,7 @@ export class VaultKeys {
 		return { state: keys.s, ring: encoded };
 	}
 
+	get pendingOffer(): Pending | undefined { return this.savedPending === this.s.pending ? this.savedPending : undefined; }
 	get state(): Readonly<KeyState> { return this.s; }
 	/** Our own pending membership record also identifies a recovery started on 0.2.6. */
 	get recovering(): boolean {
@@ -127,7 +130,6 @@ export class VaultKeys {
 	get epoch(): number { return Math.max(...this.ring.keys()); }
 	get vmk(): Uint8Array { return this.ring.get(this.epoch)!; }
 	/** Every epoch's vault key this device holds. */
-	get vmks(): Uint8Array[] { return [...this.ring.values()]; }
 	/**
 	 * Any epoch this device holds. Note updates of an older epoch are refused before this is asked (transport.ts,
 	 * PROTOCOL.md "After a rotation"); attachment chunks keep the epoch they were uploaded in, and need the old key.
@@ -155,7 +157,34 @@ export class VaultKeys {
 		}
 		if (learned) this.saveRing();
 	}
+	/** Follow authenticated predecessor hashes from the accepted head, including across a pairing anchor. */
+	async openingHash(epoch:number, records:Stored[]):Promise<string|undefined> {
+		const head=this.s.head;
+		if (!head || epoch<1 || epoch>head.epoch || this.s.fork || this.s.removed) return;
+		const chain=new Map((await parse(records)).map(g=>[hex(g.hash),g.stored.record]));
+		let hash=hex(head.hash), child:{epoch:number;hash:string}|undefined;
+		while (chain.has(hash)) {
+			const bytes=chain.get(hash)!;
+			chain.delete(hash);
+			let record:P.MemberRecord;
+			try { record=await P.decodeRecord(bytes,this.vaultId,this.keyFor); } catch { return; }
+			if (child?.epoch===epoch && record.epoch<epoch)
+				return this.s.seen[head.number]===hex(head.hash) && !this.s.fork && !this.s.removed ? child.hash : undefined;
+			if (record.epoch<epoch) return;
+			child={epoch:record.epoch,hash};
+			hash=hex(record.prevHash);
+		}
+	}
 	token(): Promise<Uint8Array> { return P.authToken(this.vmk, this.vaultId); }
+	/** Save this report before erasing the identity. The dashboard identifies devices by short ID. */
+	async leaveReport(address: string) {
+		const host = new URL(address).origin;
+		const id = this.me.id;
+		if (this.state.head?.members.some(m => shortId(m.id) === shortId(id) && !same(m.id, id))) return;
+		const device = id.subarray(0, SHORT_ID_BYTES);
+		const proof = await P.leaveProof(await P.sha256(await this.token()), host, this.vaultId, device);
+		return {host, vaultId: hex(this.vaultId), device: hex(device), proof: hex(proof)};
+	}
 	/** The first record number to ask the Worker for: the head again, to notice if the server's copy changed. */
 	fetchFrom(): number { return this.s.head?.number ?? this.s.pin?.number ?? 0; }
 
@@ -170,8 +199,10 @@ export class VaultKeys {
 	}
 
 	/** Takes in records from the Worker and accepts every one that follows the head by the rules. */
-	async receive(records: Stored[]): Promise<void> {
+	async receive(records: Stored[], confirmRemoval = false): Promise<void> {
 		const got = await parse(records);
+		const before = this.s.head;
+		const pending = confirmRemoval ? this.s.pending : undefined;
 		const pendingReports = this.s.dashboardRemovals?.length ?? 0;
 		try {
 			if (!this.s.head) await this.anchor(got);
@@ -182,7 +213,18 @@ export class VaultKeys {
 			this.opts.onProblem?.("reading the vault's device list", err);
 		}
 		await this.save();
-		if ((this.s.dashboardRemovals?.length ?? 0) > pendingReports) this.opts.onDashboardRemoval?.();
+		if (before !== this.s.head) this.dispatchEvent(new Event("membership"));
+		if ((this.s.dashboardRemovals?.length ?? 0) > pendingReports) {
+			if (pending && this.s.seen[pending.number] === hex(pending.hash)) {
+				const removal = await P.decodeRecord(P.unpackStored(pending.blob).record, this.vaultId, this.keyFor);
+				const active = this.s.head?.recoveryPub;
+				if (!same(removal.recoveryPub, active)) this.alert("Device removed. A newer recovery kit is in force.");
+				else if (pending.recovery.length) this.alert("Device removed. Your newly saved recovery kit is now in force.");
+				else if (active) this.alert("Device removed. Your existing recovery kit remains in force.");
+				else this.alert("Device removed. This vault has no recovery kit.");
+			}
+			this.opts.onDashboardRemoval?.();
+		}
 	}
 
 	async reportedDashboardRemoval(id: string): Promise<void> {
@@ -196,12 +238,6 @@ export class VaultKeys {
 	async choose(candidate: Candidate): Promise<void> {
 		this.s.fork = undefined;
 		await this.receive([candidate]);
-	}
-
-	/** This device has sent all its documents under the current epoch. */
-	async snapshotted(): Promise<void> {
-		this.s.resnapshot = false;
-		await this.save();
 	}
 
 	/**
@@ -220,23 +256,32 @@ export class VaultKeys {
 	/** The first record of a new vault, listing only this device, with the recovery key if the user set one up. */
 	genesis(recovery?: Recovery): Promise<void> {
 		const me = this.s.me;
-		return this.queue({ epoch: 0, senderId: me.id, members: [this.self(me.id)], removed: [], recoveryPub: recovery?.pub }, recovery && { vmk: this.vmk, sender: me }, recovery?.sealed);
+		return this.queue(this.s.head, { epoch: 0, senderId: me.id, members: [this.self(me.id)], removed: [], recoveryPub: recovery?.pub }, recovery && { vmk: this.vmk, sender: me }, recovery?.sealed);
 	}
 
 	/**
 	 * Removes a device: a new epoch whose key goes to every other device. A new recovery key, if given, follows in
 	 * a second rotation once this one has landed, under a key the removed device doesn't have.
 	 */
-	async remove(id: Uint8Array, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
+	remove(id: Uint8Array, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
+		return this.queueRemoval(id, undefined, recovery);
+	}
+
+	/** Engine removal includes the already-confirmed kit in the one pending record. */
+	removeFromEngine(id: Uint8Array, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
+		return this.queueRemoval(id, recovery);
+	}
+
+	private async queueRemoval(id: Uint8Array, kit?: Pick<Recovery, "pub" | "sealed">, legacyNext?: Pick<Recovery, "pub" | "sealed">) {
 		const h = this.ready();
-		if (same(id, this.s.me.id) || !h.members.some((m) => same(m.id, id))) throw new Error("not a device that can be removed");
-		if (recovery) this.s.nextRecovery = { pub: recovery.pub, sealed: recovery.sealed };
-		await this.rotate(h.members.filter((m) => !same(m.id, id)), [id], this.s.me);
+		if (same(id, this.s.me.id) || !h.members.some(m => same(m.id, id))) throw new Error("not a device that can be removed");
+		await this.rotate(h, h.members.filter(m => !same(m.id, id)), [id], this.s.me, kit, legacyNext);
 	}
 
 	/** Sets up or replaces the recovery key. It rotates the epoch, so the old recovery key opens nothing new. */
 	replaceRecovery(recovery: Pick<Recovery, "pub" | "sealed">): Promise<void> {
-		return this.rotate(this.ready().members, [], this.s.me, recovery);
+		const h = this.ready();
+		return this.rotate(h, h.members, [], this.s.me, recovery);
 	}
 
 	/**
@@ -267,7 +312,7 @@ export class VaultKeys {
 		await this.advance(got);
 		const h = this.s.head!;
 		if (this.s.fork) throw new Error("the Worker holds two competing device lists; recover again later");
-		await this.rotate([this.self(P.RECOVERY_ID)], h.members.map((m) => m.id), rk, next);
+		await this.rotate(h, [this.self(P.RECOVERY_ID)], h.members.map((m) => m.id), rk, next);
 	}
 
 	// --- the log ---
@@ -437,20 +482,19 @@ export class VaultKeys {
 	// A device holding the VMK but missing from the member list adds itself.
 	private enroll(): Promise<void> {
 		const h = this.s.head!;
-		return this.queue({ epoch: h.epoch, senderId: this.s.me.id, members: [...h.members, this.self(this.s.pin?.pairedBy ?? this.s.me.id)], removed: [], recoveryPub: h.recoveryPub });
+		return this.queue(h, { epoch: h.epoch, senderId: this.s.me.id, members: [...h.members, this.self(this.s.pin?.pairedBy ?? this.s.me.id)], removed: [], recoveryPub: h.recoveryPub });
 	}
 
-	private async rotate(members: P.Member[], removed: Uint8Array[], sender: Signer, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
-		const h = this.s.head!, vmk = P.randomBytes(32), epoch = h.epoch + 1;
+	private async rotate(h: Head, members: P.Member[], removed: Uint8Array[], sender: Signer, recovery?: Pick<Recovery, "pub" | "sealed">, legacyNext?: KeyState["nextRecovery"]): Promise<void> {
+		const vmk = P.randomBytes(32), epoch = h.epoch + 1;
 		const prevVmkSealed = await P.sealPrevVmk(vmk, this.vaultId, epoch, this.ring.get(h.epoch)!);
 		const tokenHash = await P.sha256(await P.authToken(vmk, this.vaultId));
-		await this.queue({ epoch, senderId: sender.id, members, removed, recoveryPub: recovery?.pub ?? h.recoveryPub, prevVmkSealed }, { vmk, sender }, recovery?.sealed, tokenHash);
+		await this.queue(h, { epoch, senderId: sender.id, members, removed, recoveryPub: recovery?.pub ?? h.recoveryPub, prevVmkSealed }, { vmk, sender, legacyNext }, recovery?.sealed, tokenHash);
 	}
 
 	// The record after the head, with the VMK wrapped to every member (this device too, so a crash before the
 	// Worker answers loses nothing) and to the recovery key.
-	private async queue(r: Omit<P.MemberRecord, "vaultId" | "number" | "prevHash">, wrap?: { vmk: Uint8Array; sender: Signer }, recovery = new Uint8Array(0), tokenHash?: Uint8Array): Promise<void> {
-		const h = this.s.head;
+	private async queue(h: Head | undefined, r: Omit<P.MemberRecord, "vaultId" | "number" | "prevHash">, wrap?: { vmk: Uint8Array; sender: Signer; legacyNext?: KeyState["nextRecovery"] }, recovery = new Uint8Array(0), tokenHash?: Uint8Array): Promise<void> {
 		const rec: P.MemberRecord = { ...r, vaultId: this.vaultId, number: h ? h.number + 1 : 0, prevHash: h?.hash ?? new Uint8Array(32) };
 		const record = await P.encodeRecord(rec, (e) => this.ring.get(e)!);
 		const hash = await P.recordHash(record);
@@ -459,6 +503,8 @@ export class VaultKeys {
 			recipientId: m.id,
 			wrapped: await P.wrapVmk({ vmk: wrap.vmk, vaultId: this.vaultId, epoch: rec.epoch, recordHash: hash, sender: wrap.sender, recipient: m }),
 		}))) : [];
+		if (this.s.head !== h) throw new Error("the device list changed, try again");
+		if (wrap?.legacyNext) this.s.nextRecovery = { pub: wrap.legacyNext.pub, sealed: wrap.legacyNext.sealed };
 		this.s.mine.push(hex(hash));
 		this.s.pending = { number: rec.number, hash, blob: P.packStored({ record, wraps, sender: wrap?.sender }), recovery, tokenHash };
 		await this.save();
@@ -488,7 +534,10 @@ export class VaultKeys {
 	}
 
 	private save(): Promise<void> {
-		return this.ports.save(this.s);
+		const pending = this.s.pending;
+		return this.ports.save(this.s).then(() => {
+			if (pending === this.s.pending) this.savedPending = pending;
+		});
 	}
 }
 

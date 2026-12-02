@@ -1,0 +1,500 @@
+import "fake-indexeddb/auto";
+import assert from "node:assert/strict";
+import test from "node:test";
+import {randomBytes} from "node:crypto";
+import {DatabaseSync, type SQLInputValue} from "node:sqlite";
+import {createJiti} from "jiti";
+import {EditorState} from "@codemirror/state";
+import {TypingCopy,TypingStore} from "../../src/adapter/typingCopy.ts";
+import type {Value} from "../../src/engine/client/seal.ts";
+import type {Put,VersionInfo} from "../../../server/src/itemsCodec.ts";
+import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
+import {ClientDatabase} from "../../src/engine/client/database.ts";
+import {LocalItem} from "../../src/engine/client/localItem.ts";
+import {listEntry,sealHeadList} from "../../src/engine/client/headList.ts";
+import {MissingOpening} from '../../src/engine/client/inventory.ts';
+import {InventorySocket} from "../../src/engine/client/inventorySocket.ts";
+import {ItemSeal,OpenBudget,InvalidPath,type Opened} from "../../src/engine/client/seal.ts";
+import {SNAPSHOT_PAGE_REFS,type Head} from "../../../server/src/itemsCodec.ts";
+import type {VaultKeys} from "../../src/keys";
+
+const id=()=>randomBytes(16).toString("hex");
+function rig(){
+    const key=randomBytes(32),keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new ClientDatabase(id()),shown:unknown[]=[],states:string[]=[],problems:string[]=[];
+    const adapter:VaultAdapter={
+        async attach(){throw Error("Unexpected adapter attachment")},
+        status(){},problem(_,e){problems.push(String(e))},relay(_,v){shown.push(v)},itemStatus(_,s){states.push(s)}
+    };
+    const client=(bytes:number)=>new VaultClient("",keys,db,adapter,"host",new OpenBudget(bytes));
+    return {db,shown,states,problems,keys,client};
+}
+for(const scenario of ['pinned','unpublished','publication','supersession','supersession beside a paused item'] as const)
+test('list wait on restart: '+scenario,async t=>{
+    const {keys,db,client}=rig(),writer=client(10000),item=id(),inc=id(),opening='11'.repeat(32);
+    t.after(()=>db.close());
+    const base={...writer['initial'](item,inc,'note'),deleted:false,path:'note.md',content:'old',rev:1,op:id()};
+    const frame=async(head:Opened)=>({t:'item' as const,rev:head.rev,seq:head.rev,at:0,...await writer.codec.put({
+        head,inc,item,op:head.op,epoch:head.epoch,expect:head.rev-1,path:head.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline text'))});
+    const old=await frame(base);
+    const waiting=scenario!=='pinned' && scenario!=='unpublished';
+    if(waiting)await writer['receive'](old);
+    const paused=scenario==='supersession beside a paused item'?{...old,item:id()}:undefined;
+    if(paused){await writer['receive'](paused);await writer['pauseSize'](paused.item)}
+    Object.assign(keys,{epoch:1});
+    const pages=new Map<string,Uint8Array>();
+    const ref=await sealHeadList(keys.vaultId,keys.keyFor(1)!,{epoch:1,opening,seq:1},[await listEntry(old,0)],
+        async(n,p)=>{pages.set(n,p)},async n=>pages.get(n)!);
+    if(scenario==='pinned')await db.cacheInventory(writer['prefix']+'inventory/',ref,pages);
+    const statuses:string[]=[];
+    let text='',published=false;
+    const reader=new VaultClient('',keys,db,{status:s=>statuses.push(s),problem:(_,e)=>assert.fail(String(e)),
+        async attach(){return {disk:undefined,adapter:{sample:()=>({value:text,generation:0,diskGeneration:0}),
+            prepare(){},alternatePath:()=>base.path,install(q){text=String(q.target);return 'installed'}},
+            merge:()=>assert.fail('unexpected local edit')}}},'reader',new OpenBudget(10000));
+    const inventory=t.mock.method(reader as unknown as {inventory(epoch:number):Promise<unknown>},'inventory');
+    t.mock.method(reader.connection,'verifiedOpening',async()=>opening);
+    t.mock.method(InventorySocket,'use',async(_h:string,_k:VaultKeys,_b:OpenBudget,act:(s:unknown)=>Promise<unknown>)=>
+        act({reference:async()=>{if(!published)throw new MissingOpening();return ref},chunk:async(n:string)=>pages.get(n)!}));
+    const recover=t.mock.method(reader as unknown as {recover():Promise<void>},'recover');
+    for(const status of ['connecting','catching up','synced'] as const)reader['changeStatus'](status);
+    await recover.mock.calls[0]!.result;
+    await Promise.all(reader['tasks'].values());
+    if(!waiting){
+        assert.equal(statuses[statuses.length-1],'synced');
+        await reader.flush(item);
+        assert.equal(inventory.mock.callCount(),0);
+        return;
+    }
+    assert.equal(statuses[statuses.length-1],'catching up');
+    assert.equal(text,'');
+    if(scenario==='publication'){
+        published=true;
+        await reader.flush(id()); // An ordinary pass can discover the list for another item.
+        assert.equal(statuses[statuses.length-1],'synced');
+        await reader.flush(item);
+        assert.equal(text,'old');
+    }else{
+        await reader['receive'](await frame({...base,epoch:1,rev:2,op:id(),content:'current'}));
+        await Promise.all(reader['tasks'].values());
+        assert.equal(text,'current');
+    }
+    assert.deepEqual(await db.keys(reader['prefix']+'in/'),paused?[reader['inbox'](paused)]:[]);
+    assert.equal(statuses[statuses.length-1],'synced');
+    const reads=inventory.mock.callCount();
+    await reader.flush(item);
+    assert.equal(inventory.mock.callCount(),reads);
+});
+
+test("relay order and expiry survive a new receiver and cannot re-enable fast saves",async()=>{
+    const {client,db,shown}=rig(),v=client(100000),session=id(),item=id();
+    let now=Date.now()+1;
+    const clock=Date.now;
+    const receive=(c:VaultClient,b:Uint8Array)=>c["incomingRelay"](item,b);
+    const presence=(order:number,open:boolean)=>v.codec.sealRelay(item,{session,order,expires:now+5000,
+        value:{type:"presence",screen:session,open,ask:false}});
+    try{
+        Date.now=()=>now;
+        const first=await presence(1,true),second=await presence(2,false);
+        await receive(v,first);await receive(v,second);
+        await receive(v,first);await receive(v,second);
+        assert.equal(shown.length,2);assert.equal(v["peers"].get(item)?.size,0);
+        const other=id();
+        const earlierElsewhere=await v.codec.sealRelay(other,{session,order:1,expires:now+5000,value:"preview"});
+        await v["incomingRelay"](other,earlierElsewhere);assert.equal(shown.length,2);
+        const next=client(100000);
+        await receive(next,first);assert.equal(shown.length,2);
+        const expired=await presence(3,true);
+        now+=5001;await receive(next,expired);assert.equal(shown.length,2);
+        assert.equal(next["peers"].has(item),false);
+    }finally{Date.now=clock;await db.close()}
+});
+test("a large item pauses durably without fetching chunks or projecting a missing note",async()=>{
+    const {keys,db,client,states,problems}=rig();
+    const writer=new ItemSeal(keys,{async read(){return undefined},async write(){}},new OpenBudget(16000000));
+    const h:Opened={vault:writer.vault,item:id(),incarnation:id(),op:id(),version:1,epoch:0,rev:1,
+        kind:"note",deleted:false,path:"large.md",content:"text".repeat(300000),last:{}};
+    const saved=await writer.put({head:h,inc:h.incarnation,item:h.item,op:h.op,epoch:0,expect:0,
+        path:h.path,deleted:false,hold:false,keep:[],release:[],chunks:[]},async()=>{});
+    const wire:Head={...saved,rev:1,seq:1,at:0},v=client(3000);
+    assert.ok(wire.chunks.length);
+    await v["receive"]({t:"item",...wire});
+    await v["drain"](h.item);
+    assert.deepEqual(states,["too large for this device"]);
+    const restarted=client(3000);
+    assert.equal(await restarted.itemStatus(h.item),"too large for this device");
+    let opens=0;
+    const open=restarted.codec.openLive.bind(restarted.codec);
+    restarted.codec.openLive=(...args)=>{opens++;return open(...args)};
+    await restarted["drain"](h.item);
+    assert.equal(opens,0);assert.equal((await db.keys("item/")).length,0);
+    await restarted.retryItem(h.item);assert.equal(opens,1);
+    assert.deepEqual(problems,[]);assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    await db.close();
+});
+test("a listing with a missing pointer page offers no snapshot",async()=>{
+    const {client,db,problems}=rig(),c=client(32000000);
+    const refs=Array.from({length:SNAPSHOT_PAGE_REFS},(_,n)=>({item:n.toString(16).padStart(32,"0"),rev:1}));
+    const root={t:"snapshot" as const,at:0,id:id(),part:0,count:2,refs,names:new Uint8Array(),epoch:0,chunks:[]};
+    c["snapshotRows"]=async(req)=>req.part===undefined?[root]:[];
+    assert.deepEqual(await c.snapshots(),[]);assert.match(problems[0]!,/Incomplete snapshot/);
+    await db.close();
+});
+
+test("a path admission failure preserves the sealed delivery and never attaches it",async()=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),head=Uint8Array.of(1,2,3);
+    const frame={t:"item" as const,item,inc:id(),op:id(),path:"0".repeat(64),rev:1,seq:2,at:0,
+        epoch:0,deleted:false,chunks:[],head};
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);await v["drain"](item);
+    const kept=await db.entries<Head>(v["prefix"]+"unreadable/"+item+"/");
+    assert.equal(kept.length,1);assert.deepEqual(kept[0]!.head,head);
+    assert.deepEqual(problems,["Error: Invalid vault path"]);
+    assert.equal((await db.keys("item/")).length,0);
+    await db.close();
+});
+
+test("an abandoned snapshot ID restarts the same pointer list under a fresh ID",async()=>{
+    const {client,db}=rig(),c=client(100000),old=id(),item=id(),attempts:string[]=[];
+    c["snapshotRows"]=async()=>[];
+    c.connection.send=f=>{
+        if(f.t!=="snapshotPut")return false;
+        attempts.push(f.id);
+        queueMicrotask(()=>void c["receive"]({t:"snapshotAnswer",id:f.id,reason:f.id===old?"id":"ok"}));
+        return true;
+    };
+    const published=await c.snapshotPut([{item,rev:1}],["kept.md"],old);
+    assert.notEqual(published,old);assert.deepEqual(attempts,[old,published]);
+    assert.equal((await db.keys(c["prefix"]+"snapshot/")).length,0);
+    await db.close();
+});
+
+test("a snapshot restores expired name chunks without changing its frozen manifest",async()=>{
+    const {client,db}=rig(),c=client(16000000),refs=[],names=[];
+    for(let i=0;i<280;i++){refs.push({item:id(),rev:1});names.push(("x".repeat(240)+"/").repeat(16)+i)}
+    c["snapshotRows"]=async()=>[];
+    const pieces=new Set<string>(),heads:Uint8Array[]=[];
+    c["upload"]=async p=>{pieces.add(p.id)};
+    c.connection.send=f=>{
+        if(f.t!=="snapshotPut")return false;
+        heads.push(f.names);assert.ok(f.chunks.length);
+        if(heads.length===1)pieces.clear();
+        const reason=f.chunks.every(n=>pieces.has(n))?"ok":"chunk";
+        queueMicrotask(()=>void c["receive"]({t:"snapshotAnswer",id:f.id,reason}));
+        return true;
+    };
+    await c.snapshotPut(refs,names);
+    assert.equal(heads.length,2);assert.deepEqual(heads[0],heads[1]);
+    await db.close();
+});
+
+test("a durable item epoch protects a clash before a new client has attached the item",async()=>{
+    const {client,db}=rig(),c=client(3000),item=id(),inc=id();
+    const row="item/"+JSON.stringify([c.codec.vault,item,inc]);
+    await db.update(row,()=>({put:{base:{epoch:1,rev:2}},result:undefined}));
+    const wire={item,inc,epoch:0,rev:4,seq:1,at:0,deleted:false,head:Uint8Array.of(0),
+        chunks:[],path:"0".repeat(64),op:id()};
+    let opened=false;c.codec.openLive=async()=>{opened=true;throw Error("unexpected open")};
+    await assert.rejects(c["openCurrent"](wire,1,async()=>new Uint8Array()),/predates item epoch/);
+    assert.equal(opened,false);await db.close();
+});
+
+test('confirmed local attachment pieces retire only after exact file readback',async()=>{
+    const {db,keys}=rig();let disk:Uint8Array|undefined;
+    const item=id(),inc=id(),c=new VaultClient('',keys,db,{
+        readAttachment:async()=>disk,status(){},problem(){},async attach(){throw Error('unexpected')}
+    },'writer',new OpenBudget(100000));
+    try{
+        const bytes=Uint8Array.of(1,2,3),ref=await c.codec.stageAttachment(bytes);
+        const oldKey=keys.keyFor(0),newKey=randomBytes(32);
+        Object.assign(keys,{epoch:1,keyFor:(epoch:number)=>epoch===0?oldKey:newKey});
+        const base:Opened={vault:c.codec.vault,item,incarnation:inc,kind:'attachment',rev:1,epoch:1,
+            op:id(),path:'file.bin',version:1,deleted:false,last:{},content:ref};
+        const local=await LocalItem.open(db,{device:'writer',initialBase:base,link:c['link'],
+            adapter:{sample:()=>({value:ref,generation:0,diskGeneration:0}),install:()=>'installed',prepare(){},alternatePath:()=>''},
+            merge:(_,a)=>({value:a,hunks:[]})},ref);
+        c['sessions'].set(item,Promise.resolve(local));
+        const pieces=()=>db.keys(c['prefix']+'chunk/');
+        assert.equal((await pieces()).length,1);
+        disk=Uint8Array.of(3,2,1);assert.equal(await c.attachmentWritten(item,ref),false);
+        disk=undefined;assert.equal(await c.attachmentWritten(item,ref),false);
+        assert.equal((await pieces()).length,1);
+        const remote=new Map<string,Uint8Array>();
+        const published=await c.codec.put({head:base,op:base.op,expect:0,epoch:1,path:base.path,item,inc,deleted:false,keep:[],release:[],hold:false,chunks:ref.chunks},
+            async p=>{remote.set(p.id,p.sealed)});
+        c['chunk']=async n=>{const bytes=remote.get(n);assert.ok(bytes);return bytes};
+        assert.notEqual(published.chunks[0],ref.chunks[0]);
+        const received=c['prefix']+'received/'+ref.hash+'/'+published.chunks[0];
+        await db.update(received,()=>({put:bytes,result:undefined}));
+        const [confirmedPiece]=await pieces();
+        const privateCopy=await c.codec.stageAttachment(bytes);
+        disk=bytes;assert.equal(await c.attachmentWritten(item,ref),true);
+        assert.ok(!(await pieces()).includes(confirmedPiece!), 'confirmed staging bytes must be retired');
+        assert.deepEqual(await db.keys(received),[]);
+        assert.equal((await pieces()).length,1,'a second private upload owns its own staging bytes');
+        disk=undefined;assert.deepEqual(await c.codec.attachment(ref),bytes);
+        remote.clear();assert.deepEqual(await c.codec.attachment(privateCopy),bytes);
+    }finally{await db.close()}
+});
+test('receiving live frames performs no per-frame database write',async()=>{
+    const {client,db,shown}=rig(),v=client(100000),item=id(),session=id();
+    const now=Date.now;
+    try{
+        const issued=now()+1;Date.now=()=>issued;
+        for(let order=1;order<=3;order++)await v['incomingRelay'](item,await v.codec.sealRelay(item,{session,order,expires:issued+5000,value:'preview'}));
+        assert.equal(shown.length,3);
+        assert.deepEqual(await db.keys(v['prefix']+'live'),[]);
+    }finally{Date.now=now;await db.close()}
+});
+
+test('packed rotation pages fit the supplied budget and are reused after restart',async t=>{
+    const {keys,db,client}=rig(),epoch=1;
+    Object.assign(keys,{epoch});
+    const candidate={item:id(),rev:1,epoch:0,head:Uint8Array.of(1)};
+    const probe=await listEntry(candidate,0);
+    const rows=Array.from({length:99},(_,i)=>({...probe,item:i.toString(16).padStart(32,'0')})).concat(probe);
+    const pages=new Map<string,Uint8Array>();
+    const ref=await sealHeadList(keys.vaultId,keys.keyFor(epoch)!,{epoch,opening:"11".repeat(32),seq:1},rows,async(n,p)=>{pages.set(n,p)},async n=>pages.get(n)!);
+    let reads=0;
+    const mock={reference:async()=>ref,chunk:async(n:string)=>{reads++;return pages.get(n)!}};
+    t.mock.method(InventorySocket,'use',async(_h:string,_k:VaultKeys,_b:OpenBudget,act:(s:typeof mock)=>Promise<unknown>)=>act(mock));
+    try{
+        for(const c of [client(30000),client(30000)])
+            { t.mock.method(c.connection,'verifiedOpening',async()=> '11'.repeat(32));
+                assert.equal(await c['permits'](epoch,candidate as Head,0),true); }
+        assert.equal(reads,1);
+    }finally{await db.close()}
+});
+
+test('a screen can open a quiet missing item offline and answer through the vault client',async()=>{
+    const {keys,db}=rig(),item=id(),states:string[]=[];
+    let file:string|undefined;
+    const adapter={
+        sample:()=>({value:file??'',generation:0,diskGeneration:0}),
+        install(q:{target:unknown}){file=String(q.target);return 'installed' as const},
+        prepare(){},alternatePath:()=>{throw Error('unexpected rename')}
+    };
+    const c=new VaultClient('',keys,db,{status(){},problem(){},itemStatus(_,s){states.push(s)},
+        async attach(){return {disk:file,adapter,merge:(_,mine)=>({value:mine,hunks:[]})}}
+    },'device',new OpenBudget(100000));
+    try{
+        const head:Opened={...c['initial'](item,id(),'note'),deleted:false,path:'n.md',rev:1,op:id(),content:'saved'};
+        file='saved';
+        await LocalItem.open(db,{device:'device',initialBase:head,link:c['link'],adapter,merge:(_,m)=>({value:m,hunks:[]})},'saved');
+        file=undefined;
+        const local=await c.item(item);
+        assert.equal(local.missing,true);assert.equal(await c.itemStatus(item),'missing on this device');
+        await c.answerMissing(item,'bring back');
+        assert.equal(file,'saved');assert.equal(await local.enqueue(),undefined);
+        assert.deepEqual(states,['missing on this device','ready']);
+    }finally{await db.close()}
+});
+
+test('inventory caches verified pages and retires previous epochs even across late fetches',async t=>{
+    const {readInventory}=await import('../../src/engine/client/inventory.ts');
+    const {keys,db}=rig();t.after(()=>db.close());
+    const prefix='review/',key=keys.keyFor(0)!,pages=new Map<string,Uint8Array>();
+    const make=(epoch:number)=>sealHeadList(keys.vaultId,key,{epoch,opening:"11".repeat(32),seq:1},[],async(n,p)=>{pages.set(n,p)},async n=>pages.get(n)!);
+    const load=(ref:Awaited<ReturnType<typeof make>>,bytes=key,chunk=async(n:string)=>pages.get(n)!)=>
+        readInventory(db,prefix,keys.vaultId,bytes,ref.epoch,new OpenBudget(4096),async()=>ref.opening,read=>read({reference:async()=>ref,chunk}),()=>{});
+    const old=await make(1),next=await make(2);
+    await assert.rejects(load(old,new Uint8Array(32).fill(37)));
+    assert.deepEqual(await db.keys(prefix+'inventory/'),[]);
+    let fetched!:()=>void,resume!:()=>void;
+    const paused=new Promise<void>(r=>fetched=r),gate=new Promise<void>(r=>resume=r);
+    const late=load(old,key,async n=>{fetched();await gate;return pages.get(n)!});
+    await paused;
+    try{
+        await load(old);assert.equal((await db.keys(prefix+'inventory/1')).length,2);
+        await load(next);
+    }finally{resume()}
+    await assert.rejects(late);
+    assert.deepEqual(await db.keys(prefix+'inventory/1'),[]);
+    await assert.rejects(load(old),/superseded/);
+    assert.equal((await db.keys(prefix+'inventory/2')).length,2);
+    await db.update(prefix+'inventory/2/'+next.chunks[0],()=>({remove:true,result:undefined}));
+    await readInventory(db,prefix,keys.vaultId,key,2,new OpenBudget(4096),
+        ()=>assert.fail('the durable pin supplies its opening'),read=>read({
+            reference:()=>assert.fail('a missing page cannot replace the pin'),
+            chunk:async n=>{assert.equal(n,next.chunks[0]);return pages.get(n)!}
+        }),()=>{});
+    assert.equal((await db.keys(prefix+'inventory/2')).length,2);
+});
+
+test("a malformed pin survives first adoption, including a competing commit", async t=>{
+    const {readInventory}=await import('../../src/engine/client/inventory.ts');
+    const {keys,db}=rig();t.after(()=>db.close());
+    const key=keys.keyFor(0)!,pages=new Map<string,Uint8Array>();
+    const ref=await sealHeadList(keys.vaultId,key,{epoch:1,opening:"11".repeat(32),seq:1},[],
+        async(n,p)=>{pages.set(n,p)},async n=>pages.get(n)!);
+    for(const invalid of [undefined,null,{epoch:1,chunks:ref.chunks,seq:1}])for(const race of [false,true]){
+        const prefix=id()+'/',pin=prefix+'inventory/1';
+        const write=()=>db.update(pin,()=>({put:invalid,result:undefined}));
+        if(!race)await write();
+        let fetched=false;
+        await assert.rejects(readInventory(db,prefix,keys.vaultId,key,1,new OpenBudget(4096),async()=>ref.opening,
+            read=>read({reference:async()=>ref,chunk:async n=>{
+                fetched=true;if(race)await write();return pages.get(n)!;
+            }}),()=>{}));
+        assert.equal(fetched,race);
+        assert.deepEqual(await db.keys(prefix),[pin]);
+        assert.deepEqual(await db.entries(IDBKeyRange.only(pin)),[invalid]);
+    }
+});
+
+test("incomplete shared membership reads reconnect only their owning socket",async t=>{
+    const {client,keys,db,problems}=rig(),link=client(4096).connection;
+    const sockets:object[]=[];
+    const WebSocket=globalThis.WebSocket;
+    Object.assign(globalThis,{WebSocket:class {constructor(){sockets.push(this)}close(){}}});
+    t.after(()=>Object.assign(globalThis,{WebSocket}));
+    t.after(async()=>{link.disconnect();await db.close()});
+    let release!:()=>void;
+    let fail!:(error:Error)=>void;
+    const opening=t.mock.fn(()=>new Promise<undefined>((resolve,reject)=>{release=()=>resolve(undefined);fail=reject}));
+    Object.assign(keys,{openingHash:opening});
+    link.connect();
+    const a=link.verifiedOpening(0,[]),b=link.verifiedOpening(0,[]);
+    await Promise.resolve();
+    assert.equal(opening.mock.callCount(),1);
+    release();assert.deepEqual(await Promise.all([a,b]),[undefined,undefined]);
+    assert.deepEqual(problems,["Error: Missing verified epoch opening"]);
+    await new Promise<void>(resolve=>{
+        const connect=link.connect.bind(link);
+        t.mock.method(link,'connect',()=>{connect();resolve()});
+    });
+    assert.equal(sockets.length,2);
+    const obsolete=link.verifiedOpening(0,[]);
+    await Promise.resolve();link.disconnect();link.connect();
+    fail(Error('obsolete membership read'));await obsolete;
+    assert.equal(link['socket'],sockets[2]);assert.equal(problems.length,1);
+});
+
+for (const dirty of [false, true]) test("typing Restore holds the replaced head in History; dirty editor " + dirty, async t => {
+    const {db,client} = rig(), c = client(100000), drafts = new TypingStore(id(),indexedDB,e => { throw e; });
+    const sql = new DatabaseSync(":memory:");
+    t.after(async () => { sql.close(); await drafts.close(); await db.close(); });
+    // Run the production Worker store on SQLite with its clock inside one History window.
+    const {ItemStore} = createJiti(import.meta.url)("../../../server/src/items.ts");
+    let now = Date.UTC(2026,0,1);
+    const store = new ItemStore({
+        sql:{exec(query:string,...args:SQLInputValue[]) {
+            const rows = sql.prepare(query).all(...args);
+            return Object.assign(rows,{toArray:()=>rows});
+        }},
+        transactionSync(run:()=>unknown) {
+            sql.exec("BEGIN");
+            try { const result = run(); sql.exec("COMMIT"); return result; }
+            catch (e) { sql.exec("ROLLBACK"); throw e; }
+        }
+    },()=>now);
+    store.init();
+    const item = id(), inc = id(), noChunk = () => assert.fail("short notes fit inline");
+    function accept(p:Put) {
+        now += 2000;
+        assert.deepEqual(store.put(p,0,false).answer,{t:"ok",rev:p.expect+1,op:p.op});
+    }
+    async function read(rev:number,n=0) {
+        const version:Head|undefined = store.version(item,rev,n,false);
+        assert.ok(version);
+        const {content} = await c.codec.open(version,n,noChunk);
+        assert.equal(typeof content,"string");
+        return content as string;
+    }
+    const copy = new TypingCopy(drafts,item,inc);
+    await copy.track(EditorState.create({doc:"Mon"}).update({changes:{from:0,to:3,insert:"Tue"}}));
+    // The dirty editor will match an independently openable History version.
+    const seed = dirty ? ["Mon","Fri!","Fri"] : ["Mon","Fri"];
+    let head = c["initial"](item,inc,"note");
+    for (const [i,content] of seed.entries()) {
+        head = {...head,op:id(),rev:i+1,path:"note.md",deleted:false,content};
+        accept(await c.codec.put({head,op:head.op,inc,item,epoch:0,path:head.path,deleted:false,expect:i,
+            hold:dirty && content==="Fri",keep:[],release:[],chunks:[]},noChunk));
+    }
+    const disk = await read(head.rev);
+    assert.equal(disk,"Fri");
+    let editor = disk, generation = 0;
+    const port = {sample:()=>({value:editor,generation,diskGeneration:0}),prepare(){},
+        install(q:{target:Value}) { assert.ok(typeof q.target==="string"); editor=q.target; generation++; return "installed" as const; },
+        alternatePath:()=>assert.fail("unexpected rename")};
+    const local = await LocalItem.open(db,{device:"writer",initialBase:head,link:c["link"],adapter:port,
+        merge:()=>assert.fail("guarded replacement must not merge")},disk);
+    c["sessions"].set(item,Promise.resolve(local));
+    if (dirty) { editor += "!"; generation++; }
+    const reviewed = port.sample(), source = dirty ? head.rev-1 : head.rev;
+    const [offer] = await drafts.offers(async()=>[{open:()=>read(source)}]);
+    assert.ok(offer);
+    assert.equal(await read(source),reviewed.value);
+    if (!dirty) assert.deepEqual(offer.missing,[{start:0,removed:"Fri",inserted:"Tue"}]);
+    let target = reviewed.value;
+    for (const {start,removed,inserted} of offer.missing.slice().reverse()) {
+        assert.equal(target.slice(start,start+removed.length),removed);
+        target = target.slice(0,start) + inserted + target.slice(start+removed.length);
+    }
+    assert.ok(target.includes("Tue"));
+    assert.equal(await c.replace(item,target,reviewed,head.op),true);
+    const put = await local.enqueue();
+    assert.ok(put?.hold);
+    assert.deepEqual(put.keep.map(p=>p.content),dirty ? [reviewed.value] : []);
+    accept(await c.codec.put(put,noChunk));
+    const history:VersionInfo[] = store.versions(item,false);
+    assert.ok(history.some(v=>v.rev===head.rev && v.n===0 && v.reason==="hold"));
+    assert.equal(await read(head.rev),"Fri");
+    assert.equal(await read(head.rev+1),target);
+    if (dirty) {
+        assert.ok(history.some(v=>v.rev===head.rev+1 && v.n===1 && v.reason==="clash"));
+        assert.equal(await read(head.rev+1,1),reviewed.value);
+    }
+});
+
+test('initial enrolment waits for the final catch-up, a settled install, and a current connection',async t=>{
+    const {db,keys,client}=rig();
+    t.after(()=>db.close());
+    const sender=client(100000),item=id(),inc=id();
+    const h={...sender['initial'](item,inc,'note'),rev:1,op:id(),deleted:false,path:'preexisting.md',content:'same'};
+    const wire={...await sender.codec.put({head:h,item,inc,op:h.op,expect:0,epoch:0,path:h.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail('small inline note')),t:'item' as const,rev:1,seq:1,at:0};
+    let releaseRead!:()=>void, enteredAttach!:()=>void;
+    const held=new Promise<void>(resolve=>{releaseRead=resolve});
+    const attaching=new Promise<void>(resolve=>{enteredAttach=resolve});
+    let released=0,joins=0;
+    const writer=new VaultClient('',keys,db,{
+        status(){},problem:(_,error)=>assert.fail(String(error)),
+        async attach(_head,_read,stored){
+            enteredAttach();
+            await held;
+            return {disk:stored?'same':undefined,join:stored?undefined:()=>{joins++;return 'same'},
+                adapter:{sample:()=>({value:'same',generation:0,diskGeneration:0}),prepare(){},
+                    alternatePath:()=>assert.fail('unexpected conflict path'),install:()=>assert.fail('joined file was written')},
+                merge:()=>assert.fail('matching file was merged')};
+        }
+    },'reader',new OpenBudget(100000));
+    writer.afterCatchUp=async()=>{released++;writer.afterCatchUp=undefined};
+    const passes=t.mock.method(writer,'syncPass');
+    writer['changeStatus']('catching up');
+    await writer['receive'](wire);
+    assert.equal(released,0);
+    assert.equal(passes.mock.callCount(),0);
+    writer['changeStatus']('synced'); // Connection emits this after the final checkpoint.
+    await attaching;
+    assert.equal(released,0);
+    writer['changeStatus']('offline');
+    releaseRead();
+    await passes.mock.calls[0]!.result;
+    assert.equal(released,0);
+    writer['changeStatus']('connecting');
+    writer['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    assert.equal(released,1);
+    assert.equal(joins,1);
+    assert.equal((await (await writer.item(item)).state()).base.op,h.op);
+    assert.equal(await (await writer.item(item)).enqueue(),undefined);
+    await writer.syncPass();
+    await writer.settled();
+    assert.equal(released,1);
+    const reopened=new VaultClient('',keys,db,writer['adapter'],'restart',new OpenBudget(100000));
+    await reopened.openKnown();
+    assert.equal((await (await reopened.item(item)).state()).base.op,h.op);
+    assert.equal(joins,1);
+});

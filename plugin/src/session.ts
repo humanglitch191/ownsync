@@ -1,0 +1,511 @@
+import {Component,TFile,TFolder,editorInfoField,type App,type TAbstractFile} from 'obsidian';
+import {FILE_BYTES} from '../../server/src/itemsHistory';
+import {hex,sha256} from '../../protocol/ownsync';
+import {Transaction,Text} from '@codemirror/state';
+import {EditorView,ViewPlugin} from '@codemirror/view';
+import {VaultClient,type VaultAdapter} from './engine/client/vault';
+import {publishInventory} from './engine/client/inventory';
+import {ClientDatabase} from './engine/client/database';
+import {OpenBudget,TooLarge,checkPath,type Opened,type Value,type Attachment} from './engine/client/seal';
+import type {Projection,State} from './engine/item';
+import type {VaultKeys} from './keys';
+import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
+import {noteEditors,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
+import {TypingCopy,TypingStore} from './adapter/typingCopy';
+import {markdownStrategy} from './merge/markdown';
+import {createLiveLetters,createLiveSession} from './ui/live';
+import {keepBoth} from './merge/attachments';
+import {visiblePath} from './core/table/path';
+import {conflictName} from './core/places';
+
+const equal=(a:Value,b:Value)=>typeof a==='string'||typeof b==='string'?a===b:a.hash===b.hash&&a.size===b.size;
+type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
+    notice(n:NonNullable<State<Opened,Value>['notices']>[number]):Promise<void>;
+    changed?(item:string,state:State<Opened,Value>):void;
+    durability(error:unknown|null):void;
+};
+class EnrollmentDeferred extends Error {}
+type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView};
+export class VaultSession extends Component {
+    readonly client:VaultClient;
+    readonly live:ReturnType<typeof createLiveLetters>;
+    private paths=new Map<string,Location>();
+    private files:Files;
+    private buffered:(()=>Promise<void>)[]|undefined=[];
+    private closed=false;
+    private joining=false;
+    private undurable=new Set<string|TypingCopy>();
+    private writes=new Set<Promise<void>>();
+    private copies=new WeakMap<EditorView,{location:Location;copy:TypingCopy}>();
+    constructor(private app:App,host:string,keys:VaultKeys,private db:ClientDatabase,private typing:TypingStore,
+        device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number}){
+        super();
+        this.files=new Files(app);
+        this.client=new VaultClient(host,keys,db,{
+            publishInventory:(prefix,signal)=>publishInventory(db,prefix,host,keys,this.client.connection,budget,signal),
+            status:s=>ui.status(s),problem:(i,e)=>ui.problem(i,e),itemStatus:(i,s)=>ui.itemStatus?.(i,s),
+            accept:head=>this.checkAttachment(head.kind,typeof head.content==='object' && head.content?head.content.size:0),
+            relay:(id,value,delivery)=>{
+                const path=this.pathOf(id);if(!path||!value||typeof value!=='object')return;
+                for(const view of noteEditors(this.app,path)){
+                    if(!view.state.field(this.live.field,false))continue;
+                    this.live.setPresent(view,this.client.present(id));
+                    if('baseRev' in value && 'n' in value && 'session' in value && value.session===delivery.session){
+                        if('insert' in value)this.live.receiveEdit(view,value as import('./ui/live').LiveEditFrame);
+                        else if('block' in value)this.live.receiveParagraph(view,value as import('./ui/live').ParagraphFrame);
+                    }
+                }
+            },
+            attach:(head,_read,stored,lock)=>this.attach(head,stored,lock),
+            readAttachment:async ref=>{
+                for(const loc of this.paths.values()){
+                    if(!loc.path||!loc.disk||!equal(loc.disk,ref))continue;
+                    if((await this.app.vault.adapter.stat(loc.path))?.size!==ref.size)continue;
+                    this.budget.check(ref.size);
+                    return this.files.read(loc.path);
+                }
+            },
+            committed:(item,error)=>{
+                this.committed(item,error);
+            },
+            presented:async(_item,local)=>{
+                const state=await local.state(),notices=state.notices??[];
+                this.syncViews(state);ui.changed?.(_item,state);
+                for(const notice of notices)await ui.notice(notice);
+                for(const op of new Set(notices.map(n=>n.op)))if(!this.closed)await local.acknowledgeNotice(op);
+            }
+        },device,budget,owner);
+        const send=(frame:unknown,view:EditorView)=>{
+            const loc=this.copies.get(view)?.location;
+            if(loc && !this.closed && view.state.field(editorInfoField,false)?.file?.path===loc.path)
+                this.event(async()=>{await this.client.relay(loc.item,frame)});
+        };
+        this.live=createLiveLetters({baseRev:'',session:createLiveSession(this.client.sessionId),onSendEdit:send,onSendParagraph:send});
+    }
+    private syncViews(state:State<Opened,Value>){
+        const h=state.base,path=this.pathOf(h.item);
+        if(!path || typeof h.content!=='string' || state.intent && !state.intent.installed)return;
+        for(const view of noteEditors(this.app,path)){
+            const shown=view.state.field(this.live.field,false);
+            if(shown && shown.rev!==h.op){
+                this.live.setBase(view,{baseRev:h.op,baseText:h.content});
+                this.live.setPresent(view,this.client.present(h.item));
+            }
+        }
+    }
+    async ids(){
+        const ids:string[]=[];
+        for(const id of await this.client.itemIds())
+            if(await this.client.itemStatus(id)!=='too large for this device')ids.push(id);
+        return ids;
+    }
+    async review(item:string){
+        const local=await this.client.item(item),state=await local.state();
+        return {state,screen:local.sample(),missing:local.missing};
+    }
+    displayedNotes(){return [...this.paths.values()].filter(loc=>loc.kind==='note'&&loc.path).map(loc=>loc.path!)}
+    savedTypingCopies(){return this.typing.savedCopies()}
+    discardTyping(offer:Parameters<TypingStore['discard']>[0]){return this.typing.discard(offer)}
+    absent(path:string){return inspectPath(this.app.vault.adapter,path).then(condition=>condition==='missing')}
+    itemAt(path:string){return this.paths.get(path)?.item}
+    pathOf(item:string){for(const loc of this.paths.values())if(loc.item===item)return loc.path}
+    private localLimit(f:TFile){
+        if(f.extension.toLowerCase()==='md')return;
+        if(this.limits?.attachments===false)return 'Attachments are switched off on this device. It stays here.';
+        const limit=Math.min(FILE_BYTES,this.limits?.maxBytes??Infinity,Math.floor(this.budget.bytes/2));
+        if(f.stat.size>limit)return `Too large to sync from this device (${f.stat.size.toLocaleString()} bytes; this device's limit is ${limit.toLocaleString()} bytes). It stays here.`;
+    }
+    localWaiting(){
+        if(this.limits?.attachments===false)return [];
+        return this.app.vault.getFiles().flatMap(f=>{
+            const detail=!this.itemAt(f.path) && this.included(f.path) && this.localLimit(f);
+            return detail?[{id:f.path,name:f.path,sinceLabel:'',reason:'too large' as const,detail}]:[];
+        });
+    }
+    private checkAttachment(kind:string,size:number){
+        if(kind==='attachment' && this.limits && (!this.limits.attachments || size>this.limits.maxBytes))throw new TooLarge();
+    }
+    private included(path:string){
+        const config=this.app.vault.configDir;
+        return visiblePath(path)&&path!==config&&!path.startsWith(config+'/');
+    }
+    private move(loc:Location,path:string|null){
+        if(loc.path && this.paths.get(loc.path)===loc)this.paths.delete(loc.path);
+        if(path)this.paths.set(path,loc);
+        loc.path=path;
+    }
+    private sample(loc:Location){
+        const views=loc.path && loc.kind==='note'?noteEditors(this.app,loc.path):undefined;
+        const cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
+        return {value:cm?.state.doc.toString()??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
+            generation:loc.generation,diskGeneration:loc.diskGeneration};
+    }
+    private read(path:string,kind:string,owner?:symbol,expected?:Value|null,matchOnly=false):Promise<Value|undefined>{
+        checkPath(path);
+        if(!this.included(path))throw Error('Unavailable vault path');
+        return this.budget.delivery(async lock=>{
+            const stat=await this.app.vault.adapter.stat(path);
+            if(!stat)return;
+            if(stat.type!=='file')throw Error('Occupied by a folder: '+path);
+            if(matchOnly && expected && typeof expected!=='string' && stat.size!==expected.size)return;
+            this.checkAttachment(kind,stat.size);
+            this.budget.check(stat.size*(kind==='note'?3:2));
+            const bytes=await this.files.read(path);
+            if(kind==='note')return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+            if(expected && typeof expected!=='string' && expected.size===bytes.length &&
+                hex(await sha256(bytes))===expected.hash)return expected;
+            if(!matchOnly)return this.client.codec.stageAttachment(bytes,lock);
+        },owner);
+    }
+    private async parent(path:string){
+        const split=path.lastIndexOf('/');
+        if(split<0)return;
+        const folder=path.slice(0,split);
+        if(!this.app.vault.getFolderByPath(folder))await this.app.vault.createFolder(folder);
+    }
+    private async joinCandidate(h:Opened,loc:Location,owner?:symbol){
+        const {path,content}=h,{vault}=this.app;
+        if(!this.joining || !h.rev || h.deleted || !path || content===null || !this.included(path) || this.paths.has(path))return;
+        const file=vault.getFileByPath(path);
+        if(!file || (file.extension.toLowerCase()==='md')!==(h.kind==='note'))return;
+        const {mtime,size}=file.stat;
+        const before=await vault.adapter.stat(path);
+        if(before?.type!=='file')return;
+        const disk=await this.read(path,h.kind,owner,content,true);
+        const after=await vault.adapter.stat(path);
+        if(!after || after.type!=='file' || before.mtime!==after.mtime || before.size!==after.size ||
+            disk===undefined || !equal(disk,content))return;
+        return ()=>{
+            if(!this.joining || this.closed || this.paths.has(path) || vault.getFileByPath(path)!==file ||
+                file.stat.mtime!==mtime || file.stat.size!==size)return;
+            if(typeof disk==='string' && [...noteEditors(this.app,path)].some(view=>view.state.doc.toString()!==disk))return;
+            this.move(loc,path);loc.disk=disk;
+            return disk;
+        };
+    }
+    private async attach(h:Opened,stored?:State<Opened,Value>,owner?:symbol){
+        this.checkAttachment(h.kind,typeof h.content==='object' && h.content?h.content.size:0);
+        const q=stored?.intent;
+        let path=stored ? (stored.placement?.path??(q&&!q.installed?stored.previousPath:stored.base.path)) : h.rev===0?h.path:null;
+        if(stored && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
+            const dest=await this.read(q.base.path,h.kind,owner,q.target);
+            if(dest!==undefined && equal(dest,q.target))path=q.base.path;
+        }
+        if(path && !this.included(path))throw Error('Unavailable vault path');
+        const loc:Location={item:h.item,inc:h.incarnation,kind:h.kind,path:null,disk:undefined,generation:0,diskGeneration:0};
+        // A reopened port replaces its previous path binding.
+        for(const old of this.paths.values())if(old.item===h.item)this.move(old,null);
+        if(path && this.paths.has(path))throw Error('Occupied path: '+path);
+        if(stored)this.move(loc,path??null);
+        const localNote=!stored && !h.rev && h.kind==='note' ? path : null;
+        const file=localNote && this.app.vault.getFileByPath(localNote);
+        const disk=path?await this.read(path,h.kind,owner,stored?.disk??stored?.base.content):undefined;
+        loc.disk=disk;
+        // A native save retries enrollment. Bind only when startup can see that same text.
+        const bind=localNote ? ()=>{
+            if(this.closed || this.paths.has(localNote) || !file || this.app.vault.getFileByPath(localNote)!==file ||
+                disk===undefined || [...noteEditors(this.app,localNote)].some(view=>view.state.doc.toString()!==disk))
+                throw new EnrollmentDeferred();
+            this.move(loc,localNote);
+        }:undefined;
+        if(!bind)this.move(loc,path??null);
+        const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
+            conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal);
+        const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
+        return {disk,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
+            typeof b==='string'&&typeof m==='string'&&typeof r==='string'?markdownStrategy(b,m,r):keepBoth(b,m,r)};
+    }
+    private async write(loc:Location,q:Projection<Opened,Value>):Promise<Install>{
+        const {vault}=this.app,from=loc.path,to=q.base.path;
+        if(to){checkPath(to);if(!this.included(to))return {kind:'blocked',reason:'Excluded target'}}
+        if(from && loc.kind==='note' && hasReadingView(this.app,from))return {kind:'blocked',reason:'Open reading view'};
+        const current=from?vault.getFileByPath(from):null;
+        const same=()=>{
+            if(!equal(this.sample(loc).value,q.sample.value))return false;
+            if(!from||loc.kind!=='note'||!hasOpenNote(this.app,from))return true;
+            const views=noteEditors(this.app,from);
+            return views.size>0 && [...views].every(view=>view.state.doc.toString()===q.sample.value);
+        };
+        if(current && from && (q.base.deleted || from!==to)){
+            const disk=await this.read(from,loc.kind,undefined,q.sample.value);
+            if(disk===undefined||!equal(disk,q.sample.value)||!same()||current.path!==from){
+                loc.disk=disk;loc.diskGeneration++;return {kind:'changed'};
+            }
+            if(q.base.deleted){
+                try{await vault.delete(current)}catch(error){return failed(error,true)}
+                if(await inspectPath(vault.adapter,from)!=='missing')return {kind:'unfinished',reopen:true,reason:'Delete incomplete'};
+                this.move(loc,null);loc.disk=undefined;loc.generation++;return {kind:'installed'};
+            }
+            if(!to||await vault.adapter.exists(to))return {kind:'blocked',reason:'Occupied destination'};
+            await this.parent(to);
+            if(!same()||current.path!==from)return {kind:'changed'};
+            try{await vault.rename(current,to)}catch(error){return failed(error,true)}
+            this.move(loc,to);
+            this.event(()=>this.client.resumePending());
+        }
+        if(q.base.deleted){
+            if(from && await inspectPath(vault.adapter,from)!=='missing')return {kind:'blocked',reason:'Unconfirmed deletion'};
+            this.move(loc,null);loc.disk=undefined;return {kind:'installed'};
+        }
+        if(!to)throw Error('Missing target path');
+        let file=vault.getFileByPath(to);
+        if(!file){
+            await this.parent(to);
+            if(await vault.adapter.exists(to)||!same())return {kind:'changed'};
+            const previous=loc.path;
+            try{
+                if(typeof q.target==='string'){
+                    this.move(loc,to);file=await vault.create(to,q.target);
+                }else{
+                    const target=q.target;
+                    file=await this.budget.delivery(async owner=>{
+                        const bytes=await this.client.codec.attachment(target,owner);
+                        if(await vault.adapter.exists(to)||!same())return null;
+                        this.move(loc,to);
+                        const data=bytes.buffer instanceof ArrayBuffer && !bytes.byteOffset && bytes.byteLength===bytes.buffer.byteLength
+                            ?bytes.buffer:Uint8Array.from(bytes).buffer;
+                        return vault.createBinary(to,data);
+                    });
+                    if(!file)return {kind:'changed'};
+                }
+            }catch(error){
+                this.move(loc,previous);
+                if((error as NodeJS.ErrnoException)?.code==='EEXIST' || error instanceof Error && error.message==='File already exists.')
+                    return {kind:'blocked',reason:'Occupied destination'};
+                return failed(error,true);
+            }
+        }else if(loc.path!==to)return {kind:'blocked',reason:'Occupied destination'};
+        else if(loc.disk===undefined){
+            const actual=await this.read(to,loc.kind,undefined,q.target);
+            if(actual!==undefined&&!equal(actual,q.target)){
+                this.move(loc,null);
+                await this.enroll(file);
+                return {kind:'blocked',reason:'Occupied destination'};
+            }
+        }
+        let result:Install;
+        if(typeof q.target==='string' && typeof q.sample.value==='string'){
+            if(hasOpenNote(this.app,to)){
+                const views=noteEditors(this.app,to);
+                if(!views.size)return {kind:'blocked',reason:'No open source editor'};
+                for(const view of views){
+                    const text=view.state.doc.toString();
+                    if(text!==q.sample.value && text!==q.target)return {kind:'changed'};
+                }
+                for(const view of views){
+                    if(view.state.doc.toString()===q.target)continue;
+                    const edit=editNote(()=>noteEditors(this.app,to).has(view)?view:undefined,q.sample.value,q.target);
+                    if(edit.kind!=='installed')return edit;
+                }
+                return {kind:'installed'};
+            }
+            result=await this.files.note(file,q.sample.value,q.target);
+        }else if(typeof q.target!=='string' && typeof q.sample.value!=='string'){
+            result=await this.budget.delivery(async owner=>{
+                const a=q.sample.value as Attachment,b=q.target as Attachment;
+                const before=await this.client.codec.attachment(a,owner);this.budget.retain(owner,before.length);
+                const after=await this.client.codec.attachment(b,owner);this.budget.retain(owner,after.length);
+                const size=(await vault.adapter.stat(to))?.size??0;
+                this.budget.check(Math.max(size,after.length));
+                return this.files.attachment(file!,before,after);
+            });
+        }else throw Error('Item kind changed');
+        if(result.kind==='installed'){loc.disk=q.target;loc.diskGeneration++}
+        if(result.kind==='changed'){loc.disk=await this.read(to,loc.kind);loc.diskGeneration++}
+        return result;
+    }
+    private async enroll(file:TFile){
+        const path=file.path;
+        if(this.closed||this.joining||this.paths.has(path)||!this.included(path)||this.localLimit(file)||this.app.vault.getFileByPath(path)!==file)return;
+        await this.client.serialize('path/'+path,async()=>{
+            if(!this.closed&&!this.paths.has(path)&&this.app.vault.getFileByPath(path)===file)
+                await this.client.create(path,file.extension.toLowerCase()==='md'?'note':'attachment').catch(error=>{
+                    if(!(error instanceof EnrollmentDeferred))throw error;
+                });
+        });
+    }
+    private event(action:()=>Promise<void>){
+        if(this.closed)return;
+        if(this.buffered){this.buffered.push(action);return}
+        action().catch(e=>this.ui.problem(undefined,e));
+    }
+    private async observe(file:TFile,path:string,kind:'create'|'modify'|'delete'){
+        if(kind!=='delete'&&this.app.vault.getFileByPath(path)!==file)return;
+        const loc=this.paths.get(path);
+        if(!loc){if(kind!=='delete')await this.enroll(file);return}
+        await this.client.serialize(loc.item,async()=>{
+            if(this.paths.get(path)!==loc||this.closed||this.client.pausedForDisk(loc.item))return;
+            const local=await this.client.item(loc.item);
+            const condition=await inspectPath(this.app.vault.adapter,path);
+            if(condition==='missing' && kind==='delete'){
+                const sample=this.sample(loc);await local.diskRemoved(sample);
+                this.move(loc,null);loc.disk=undefined;
+            }else if(condition==='present'){
+                const editorOpen=loc.kind==='note' && noteEditors(this.app,path).size>0;
+                const sample=this.sample(loc),stamp=local.captureDiskSave(),value=await this.read(path,loc.kind,undefined,loc.disk);
+                if(value===undefined)return;
+                const previous=loc.disk;
+                if(previous===undefined){
+                    const intent=(await local.state()).intent;
+                    if(intent && !intent.installed && intent.base.path===path && !equal(value,intent.target)){
+                        this.move(loc,null);
+                        await this.enroll(file);
+                        return;
+                    }
+                }
+                loc.disk=value;loc.diskGeneration++;
+                if(loc.path && loc.kind==='note' && noteEditors(this.app,path).size &&
+                    !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
+                    await local.outsideSave(value);
+                else {
+                    const diskOnly=!editorOpen && (loc.kind!=='note' || !noteEditors(this.app,path).size);
+                    await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
+                }
+            }else return;
+        });
+        await this.client.flush(loc.item);
+    }
+    async start(online=true){
+        this.load();
+        const vault=this.app.vault;
+        for(const kind of ['create','modify','delete'] as const){
+            const listener=(file:TAbstractFile)=>{const path=file.path;if(file instanceof TFile && this.included(path))this.event(()=>this.observe(file,path,kind))};
+            this.registerEvent(kind==='create'?vault.on('create',listener):kind==='modify'?vault.on('modify',listener):vault.on('delete',listener));
+        }
+        this.registerEvent(vault.on('rename',(file,from)=>{
+            const to=file.path;
+            this.event(async()=>{
+                for(const [path,loc] of [...this.paths]){
+                    if(path!==from && (!(file instanceof TFolder)||!path.startsWith(from+'/')))continue;
+                    const target=to+path.slice(from.length);
+                    await this.client.serialize(loc.item,async()=>{
+                        if(loc.path!==path)return;
+                        await (await this.client.item(loc.item)).retry(this.included(target)?{path:target,deleted:false}:{path:null,deleted:true});
+                        this.move(loc,this.included(target)?target:null);
+                    });
+                    await this.client.flush(loc.item);
+                }
+                if(file instanceof TFile)await this.enroll(file);
+            });
+        }));
+        const enrollFiles=async()=>{
+            for(const file of vault.getFiles()){
+                try{await this.enroll(file)}catch(error){this.ui.problem(undefined,error)}
+            }
+        };
+        this.joining=!(await this.client.itemIds()).length;
+        if(this.joining)this.client.afterCatchUp=async()=>{
+            if(this.closed)return;
+            this.client.afterCatchUp=undefined;this.joining=false;
+            await enrollFiles();
+        };
+        await this.client.openKnown();
+        if(!this.joining)await enrollFiles();
+        while(this.buffered?.length)await this.buffered.shift()!();
+        this.buffered=undefined;
+        for(const loc of this.paths.values())if(loc.path && loc.kind==='note')for(const view of noteEditors(this.app,loc.path))this.watch(view,view.state.doc);
+        const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
+        const focused=async()=>{
+            const ids=new Set<string>();
+            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&hasOpenNote(this.app,loc.path))ids.add(loc.item);
+            await this.client.focusItems(ids);
+        };
+        this.registerEvent(workspace.on('layout-change',()=>this.event(focused)));
+        this.registerEvent(workspace.on('active-leaf-change',()=>this.event(focused)));
+        if(win){
+            this.registerDomEvent(win,'offline',()=>this.client.disconnect());
+            this.registerDomEvent(win,'online',()=>{if(!doc.hidden)this.client.connect()});
+            this.registerDomEvent(doc,'visibilitychange',()=>{
+                const docs=new Set<Document>([doc]);workspace.iterateAllLeaves(leaf=>docs.add(leaf.view.containerEl.ownerDocument));
+                if([...docs].every(d=>d.hidden)){
+                    this.client.disconnect();this.event(()=>this.client.focusItems(new Set()));
+                }else if(win.navigator.onLine){this.client.connect();this.event(()=>this.client.syncPass());this.event(focused)}
+            });
+        }
+        if(online&&!this.closed)this.client.connect();
+        await focused();
+    }
+    private committed(key:string|TypingCopy,error?:unknown){
+        if(error instanceof EnrollmentDeferred)return;
+        if(error!==undefined){this.undurable.add(key);this.ui.durability(error)}
+        else if(this.undurable.delete(key)&&!this.undurable.size)this.ui.durability(null);
+    }
+    async drainWrites(){
+        await this.client.settled();
+        await Promise.all(this.writes);
+        if(this.undurable.size)throw Error('Save the pending changes before leaving.');
+    }
+    private track(promise:Promise<void>){
+        this.writes.add(promise);
+        void promise.catch(()=>{}).finally(()=>this.writes.delete(promise));
+    }
+    private watch(view:EditorView,doc:Text){
+        const info=view.state.field(editorInfoField,false);
+        const loc=info?.app===this.app && info.file && this.app.vault.getFileByPath(info.file.path)===info.file?this.paths.get(info.file.path):undefined;
+        if(!loc||loc.kind!=='note'||this.closed){this.copies.delete(view);return}
+        const current=this.copies.get(view);
+        if(current?.location===loc)return current;
+        const copy=new TypingCopy({write:async(...args)=>{
+            try{await this.typing.write(...args);this.committed(copy)}
+            catch(error){this.committed(copy,error);throw error}
+        }},loc.item,loc.inc),watch={copy,location:loc};
+        this.copies.set(view,watch);
+        this.event(async()=>{const state=await (await this.client.item(loc.item)).state();if(!this.closed && this.copies.get(view)===watch)this.syncViews(state)});
+        this.track(copy.attach(typeof loc.disk==='string'?Text.of(loc.disk.split('\n')):doc,doc));
+        return watch;
+    }
+    readonly extension=ViewPlugin.define(view=>{
+        this.watch(view,view.state.doc);
+        return {update:update=>{
+            const watch=this.watch(view,update.startState.doc);
+            if(!watch||!update.docChanged)return;
+            const loc=watch.location;
+            loc.generation++;loc.view=view;
+            for(const tr of update.transactions){
+                this.track(watch.copy.track(tr));
+                if(tr.docChanged&&!tr.annotation(Transaction.remote)){
+                    this.client.dirty(loc.item);this.event(()=>this.client.tick(loc.item));
+                }
+            }
+        },destroy:()=>{
+            const loc=this.copies.get(view)?.location;
+            this.copies.delete(view);
+            if(loc)this.event(()=>this.client.flush(loc.item));
+        }};
+    });
+    async typingOffers(onlyPath?:string){
+        const versions=new Map<string,{screen:ReturnType<VaultSession['sample']>;op:string;path:string}>();
+        const rows=await this.typing.offers(async(item,inc)=>{
+            const path=this.pathOf(item),loc=path && this.paths.get(path);
+            if(!loc || !path || loc.kind!=='note' || loc.inc!==inc || onlyPath && path!==onlyPath)return [];
+            return [{open:async()=>{
+                const {screen,state}=await this.review(item),text=screen.value;
+                if(typeof text!=='string')return;
+                if(state.base.content!==text && await this.read(path,loc.kind)!==text)return;
+                versions.set(item,{screen,op:state.base.op,path});return text;
+            }}];
+        });
+        return rows.flatMap(offer=>{
+            const evidence=offer.item && versions.get(offer.item);
+            if(evidence)return [{offer,...evidence}];
+            if(offer.damaged && !onlyPath)return [{offer,screen:{value:'',generation:0,diskGeneration:0},op:'',path:''}];
+            return [];
+        });
+    }
+    async restoreTyping(review:Awaited<ReturnType<VaultSession['typingOffers']>>[number]){
+        const {offer,screen,op}=review;
+        if(!offer.item || offer.damaged || typeof screen.value!=='string')return false;
+        let target=screen.value;
+        for(const {start,removed,inserted} of offer.missing.slice().reverse()){
+            if(target.slice(start,start+removed.length)!==removed)return false;
+            target=target.slice(0,start)+inserted+target.slice(start+removed.length);
+        }
+        if(!await this.client.replace(offer.item,target,screen,op))return false;
+        await this.typing.discard(offer);
+        return true;
+    }
+    async stop(){
+        this.closed=true;this.unload();this.client.disconnect();
+        await this.client.settled();await Promise.allSettled(this.writes);await this.typing.close();await this.db.close();
+    }
+}

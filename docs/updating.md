@@ -1,33 +1,49 @@
-# Updating
+# Updating and moving a vault
 
-## The plugin
+## Update the Worker first
 
-Obsidian updates it: Settings → Community plugins → **Check for updates**.
+Sign in to your Worker's dashboard. If it offers **Update**, open the workflow it links to and choose **Run workflow**. You can also open **Actions → Update Ownsync** in the repository created when you deployed your Worker.
 
-## Your Worker
+The scheduled updater checks that a release is signed, newer and has waited since it was first seen unchanged. Changes flagged by its storage check require a manual run. **Run workflow** skips the wait and still checks the signature. Disable the workflow if you want to decide when to update.
 
-It updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
+Once the Worker is updated, use Obsidian's **Settings → Community plugins → Check for updates**. Updating the Worker alone leaves a 0.2.6 vault in its old format.
 
-- it's signed with my release key, which never leaves my laptop. A release from anyone else, or one changed after I signed it, installs nothing, and the run fails so GitHub emails you.
-- it's newer than yours. It never goes back to an older one.
-- it has been out for 3 days. The wait starts when your updater first sees the release, and starts again if the release changes. A newer release doesn't hold up an older one: each waits its own 3 days.
+## Start on a device that is caught up
 
-Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, devices and passkeys stay as they are.
+1. With the old plugin still running, let a device finish syncing. Choose one with room for a backup. If the move needs an attachment the phone cannot open, start on a computer. Update the chosen device’s plugin to 0.2.7 and reopen the vault if needed.
+2. In **Move this vault**, press **Move this vault**. On desktop, choose a folder outside the vault. Ownsync makes a backup folder inside the location you choose. On a phone or tablet, look for the hidden `.ownsync-backup-<date>` folder at the root of the vault. Ownsync excludes it from sync. Keep the backup.
+3. Wait until Ownsync says **Vault moved.** Keep the vault open while the backup and final checks run. Avoid adding or removing devices while the move is being prepared. If the connection drops or you need to close Obsidian, reopen the vault and continue on the same device.
 
-**Don't want to wait?** Press **Update** on your dashboard. It opens the updater on GitHub; press **Run workflow** there. (Or go there yourself: in your repository, **Actions → Update Ownsync → Run workflow**.) That skips the 3 days, never the signature.
+Ownsync reads back what it copies and checks it against the inventory. On any device, a vault file above the device’s opening allowance stays in the vault, uncopied. The move screen names it. The backup records its path, size and modification time, and Ownsync checks those details again at the end of the backup.
 
-**Updates that change how your Worker stores data** never install on their own. The daily run fails with "Ownsync x.y.z changes how your Worker stores data; press Run workflow to install it." (x.y.z is the new version), and GitHub emails you. Press it when you're ready.
+The archive can include local edits, old History, snapshots and deleted copies. Those copies do not all appear in the new History or snapshot lists. The inventory can record old attachment versions whose bodies were already cleaned up or were too large to fetch on the phone.
 
-**To stay on your version,** turn the updater off: **Actions → Update Ownsync → ⋯ → Disable workflow**. Enable it again to catch up.
+The Worker pauses old sync for the final check and switch. Before the switch, the owner can use **Cancel move** in the dashboard's **Storage** page. After the switch, the Worker rejects the old plugin. It may show **offline** until updated. Files and existing note links keep their identity through the move. Existing attachment chunks can stay where they are on the Worker.
 
-**Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
+A damaged 0.2.6 record can stop the move on that device. Ownsync shows the note path when it can recover it. Start the move on another caught-up device. If the move pauses for the daily write allowance, resume after midnight UTC. Free up space if the backup cannot fit. If the move needs the contents of a file the phone cannot open, it stops, names the file and tells you to move the vault on a computer first. Then open it on the phone. If a large note is still open with unsaved changes, the message may also tell you to close it.
 
-**Updating to 0.2.7? Let your Worker update first**, then update the plugin on each device. With automatic updates enabled, the Worker installs the signed release after its usual three-day wait. With a 0.2.6 Worker, attachment changes and oversized note edits wait on the device that made them. Ordinary note edits in a migrated vault can still sync. Re-sealing also waits for the Worker update.
+## Update each device, even one that was away
 
-When a note is too large for an older device, it stays on the device where you edited it. Ownsync names the device that needs a plugin update. Other notes keep syncing. The large note goes automatically once all devices seen in the last 30 days can read it. A device returning after that window may need a plugin update before it can sync again.
+Open the same vault on each device with the updated plugin and complete **Move this vault** there too. Keep that device's files and old plugin data until it finishes. Its own backup matters. The first device's backup cannot contain edits the other device never sent.
 
-A 0.2.6 plugin shows **offline** and retries if the Worker refuses its connection, for example after it tries to delete an attachment using the old format. The current plugin shows **Update needed** on that device. Other updated devices and the dashboard name the device when the Worker knows which one stopped syncing. If an older device reconnects before it identifies itself, the dashboard and the plugin problem list show the date. Dismiss that warning once and it stays quiet until another such connection on a later UTC date. Update the plugin on the affected device.
+A returning device backs up its local work before replay. The same rule applies to files over its opening allowance. They stay in the vault uncopied, are named on screen and have their size and modification time checked again. If Ownsync cannot safely combine conflicting work, it can keep a separate version for review. A file that exists only on disk and is too large to sync can stay on that device. Check **Status** after the move.
 
-**Updating to 0.2.6? Update your Worker first.** 0.2.6 replaces the sync engine, and the new plugin needs a 0.2.6 Worker: with an older one it shows "Update your Worker to start vault migration" and doesn't sync. So press **Run workflow** on your updater as soon as 0.2.6 is out, then update the plugin. A 0.2.6 Worker still works with 0.2.5 plugins, so the order is all that matters. The first 0.2.6 device to connect migrates the vault; after that, devices still on 0.2.x stop syncing until they update.
+The owner's **Storage** page lists devices still waiting to finish. Keep waiting for any device you expect to return. Use **Mark gone** only for one that will never finish. Once the waiting period and device checks allow it, **Finish cleanup** can remove the old recovery data from the Worker. Marking a device gone can therefore cost it the evidence used to reconcile old edits. The updated plugin can still back up work that survives locally.
 
-Apart from that, the plugin and your Worker don't have to be on the same version: a Worker works with earlier plugins.
+## Leave before or after the move
+
+During an unfinished move or return, **Leave this vault** refuses while this device still has the key. Finish the move first, or disable Ownsync on that device. Disabling keeps its ordinary files, private work and key.
+
+After the move, Leave keeps the ordinary files and offers a chance to review private work. It erases the old vault store only if it holds the same signing identity. It clears the key before erasing the new identity. The old local History store and verified backups stay in place. If Leave is interrupted, try it again to finish cleaning up the connection settings. If an unfinished move already lost its key, Leave can tidy those settings without erasing the old identity, vault files, move records or backups. Leave can report the departure when the device reconnects. Use removal from another device if you need to revoke access.
+
+## Changes from 0.2.6
+
+- Live typing shows **Typing…** and a paragraph marker. The old avatars and exact remote cursors are gone.
+- Use **New code** when a pairing code expires or is used. The QR screen has no countdown or automatic renewal.
+- When you pair a device that already has files, its first catch-up joins identical files at the same paths. It keeps a separate copy when they differ.
+- Use **Review clashes** for competing versions. Attachment versions can be kept for recovery without a side-by-side comparison.
+- Live bulk deletions have no confirmation brake. When files are missing at startup, **Gone from this device** lets you review what to bring back or delete.
+- Per-note History clearing, restoring a selection into a new folder and manually cleaning up old engine attachments are gone. History retention and automatic cleanup manage old engine data.
+- Your smaller device attachment limit and snapshot preference carry forward. On an idle vault, due snapshots and dashboard changes are picked up through sync or when Obsidian returns to the foreground.
+
+See [Setup and everyday use](setup.md) for Status and [Design](DESIGN.md#known-limits) for known limits.

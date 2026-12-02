@@ -283,3 +283,103 @@ test("fresh setup prepares and validates replacement keys before changing a prev
 	assert.deepEqual(Object.keys(JSON.parse(ready.ring)), ["0"]);
 	assert.ok(ready.state.me);
 });
+
+test("engine removal carries the saved replacement kit once, including after a lost answer", async () => {
+    const old = await newRecovery(vaultId), kit = await newRecovery(vaultId);
+    const {log,devs:[a,b,c]} = await vault(3,old);
+    await a!.keys.removeFromEngine(c!.keys.me.id,kit);
+    const pending = a!.keys.state.pending!;
+    assert.deepEqual(pending.recovery, kit.sealed);
+    assert.deepEqual(a!.keys.state.head!.recoveryPub,old.pub);
+    assert.equal(a!.keys.state.nextRecovery,undefined);
+    const start = log.records.length;
+    log.offer(a!.keys); log.offer(a!.keys);
+    assert.deepEqual(await hashOf(log.records[start]!),pending.hash);
+    await settle(log,[a!,b!,c!]);
+    assert.equal(log.records.length,start+1);
+    assert.deepEqual(b!.keys.state.head!.recoveryPub,kit.pub);
+    assert.match(c!.keys.state.removed!,/removed/);
+    const fresh = await dev(new Map()), next = await newRecovery(vaultId);
+    await assert.rejects(fresh.keys.recover(old.code,log.recovery,log.records,next));
+    await fresh.keys.recover(kit.code,log.recovery,log.records,next);
+    assert.ok(fresh.keys.recovering);
+});
+
+test("engine cannot offer a replacement kit before the exact pending record is durable", async () => {
+    const {devs:[a,b]} = await vault(2);
+    let release!: () => void, entered!: () => void;
+    const saved = new Promise<void>(resolve => release=resolve), saving = new Promise<void>(resolve => entered=resolve);
+    const keys = await VaultKeys.open(VAULT,{
+        load:async () => structuredClone(a!.keys.state), loadRing:() => JSON.stringify({0:P.hex(a!.keys.vmk)}),
+        saveRing() {}, save:async () => { entered(); await saved; }
+    });
+    const remove = keys.removeFromEngine(b!.keys.me.id,await newRecovery(vaultId));
+    await saving;
+    assert.ok(keys.state.pending);
+    assert.equal(keys.pendingOffer,undefined);
+    release(); await remove;
+    assert.equal(keys.pendingOffer,keys.state.pending);
+});
+
+test("epoch openings follow the accepted chain across two removals and a later pairing anchor",async()=>{
+    const {log,devs:[author,first,second]}=await vault(3);
+    const keys=author!.keys;
+    await keys.removeFromEngine(first!.keys.me.id);
+    const one=keys.pendingOffer!;
+    await settle(log,[author!,second!]);
+    const late=await pair(author!);
+    await settle(log,[author!,late,second!]);
+    if(late.keys.missingOlder)await late.keys.learnOlder(log.records);
+    await keys.removeFromEngine(second!.keys.me.id);
+    const two=keys.pendingOffer!;
+    await settle(log,[author!,late]);
+    for(const reader of [keys,late.keys]){
+        assert.equal(await reader.openingHash(1,log.records),P.hex(one.hash));
+        assert.equal(await reader.openingHash(2,log.records),P.hex(two.hash));
+        const withheld=log.records.filter(r=>r.number!==one.number);
+        assert.equal(await reader.openingHash(1,withheld),undefined);
+        // A validly sealed alternative at the same epoch and position is outside this head's ancestry.
+        const rec=await P.decodeRecord(P.unpackStored(one.blob).record,reader.vaultId,reader.keyFor);
+        const alternate=await P.encodeRecord(rec,e=>reader.keyFor(e)!);
+        const unrelated={number:rec.number,blob:P.packStored({...P.unpackStored(one.blob),record:alternate})};
+        assert.equal(await reader.openingHash(1,withheld.concat(unrelated)),undefined);
+        assert.equal(await reader.openingHash(1,[unrelated,...log.records]),P.hex(one.hash));
+    }
+    Object.assign(late.keys.state,{fork:[]});
+    assert.equal(await late.keys.openingHash(2,log.records),undefined);
+});
+
+test("a membership change during removal abandons the pending record", async t => {
+	const { log, devs: [owner, target] } = await vault(2);
+	const joining = await pair(owner!);
+	await joining.keys.receive(log.records);
+	log.offer(joining.keys);
+	let pause!: () => void, resume!: () => void;
+	const paused = new Promise<void>(r => { pause = r; });
+	const resumed = new Promise<void>(r => { resume = r; });
+	const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+	t.mock.method(crypto.subtle, "encrypt", async (...args: Parameters<typeof encrypt>) => {
+		pause();
+		await resumed;
+		return encrypt(...args);
+	}, { times: 1 });
+	const removal = owner!.keys.removeFromEngine(target!.keys.me.id);
+	await paused;
+	try { await owner!.keys.receive(log.records); } finally { resume(); }
+	await assert.rejects(removal, /the device list changed, try again/);
+	assert.equal(owner!.keys.state.pending, undefined);
+	assert.ok(ids(owner!.keys).includes(P.hex(joining.keys.me.id)));
+});
+
+test("removal confirmation names the recovery kit of the final accepted head", async () => {
+	const old = await newRecovery(vaultId), offered = await newRecovery(vaultId), newer = await newRecovery(vaultId);
+	const { log, devs: [owner, survivor, target] } = await vault(3, old);
+	await owner!.keys.removeFromEngine(target!.keys.me.id, offered);
+	log.offer(owner!.keys);
+	await survivor!.keys.receive(log.records);
+	await survivor!.keys.replaceRecovery(newer);
+	log.offer(survivor!.keys);
+	await owner!.keys.receive(log.records, true);
+	assert.deepEqual(owner!.keys.state.head!.recoveryPub, newer.pub);
+	assert.equal(owner!.alerts[owner!.alerts.length - 1], "Device removed. A newer recovery kit is in force.");
+});

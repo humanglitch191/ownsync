@@ -98,6 +98,10 @@ export const sealKey = (vmk: Uint8Array, vaultId: Uint8Array, deviceId: Uint8Arr
 export const nameKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("name"));
 export const authToken = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("auth"));
 export const memberKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("member"));
+// Shared protocol primitives for separately domain-separated engine packets.
+export { seal as sealAead, open as openAead, hmac };
+export const engineKey = (vmk: Uint8Array, vaultId: Uint8Array, purpose: string) =>
+    hkdf(vmk, vaultId, label("engine/" + purpose));
 const keyringKey = (vmk: Uint8Array, vaultId: Uint8Array) => hkdf(vmk, vaultId, label("keyring"));
 
 // --- envelopes: header(23) | nonce(12) | ciphertext+tag ---

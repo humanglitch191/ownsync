@@ -17,6 +17,7 @@ export const AUTO_UPDATE = true;
 
 /** What a Vault reports about itself (Vault.stats). */
 export interface VaultStats {
+	move?: { phase: string; generation: number; waiting: string[] };
 	bytes: number;
 	requestsToday: number;
 	rowsWrittenToday: number;
@@ -48,6 +49,7 @@ export interface VaultSettings {
 
 /** What the dashboard asks a Vault over RPC. */
 export interface VaultRpc {
+	moveOwner(op: string, generation: number, id: string, vault: string): Promise<object>;
 	stats(): Promise<VaultStats>;
 	cleanupSizes(): Promise<{ at: number; old: number; deleted: number }[]>;
 	cleanUp(ranges: unknown, zone: unknown, months: unknown): Promise<{ removed: number; more: boolean } | { error: string }>;
@@ -215,6 +217,12 @@ export class Dashboard {
 			if (name) this.sql.exec("INSERT OR REPLACE INTO device_labels (vault, device, label) VALUES (?, ?, ?)", device[1]!, device[2]!, name);
 			else this.sql.exec("DELETE FROM device_labels WHERE vault = ? AND device = ?", device[1]!, device[2]!);
 			return json({ ok: true });
+		}
+		const move = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/move$/);
+		if (move) {
+			if (!this.vaults().some(v => v.id === move[1])) return fail(404, "no such vault");
+			const result = await this.vault(move[1]!).moveOwner(String(body.op), Number(body.generation), String(body.id ?? ""), move[1]!);
+			return "error" in result ? fail(409, String(result.error)) : json(result);
 		}
 		// Clean up (DESIGN.md section 10): what can be removed, and removing it. The Vault checks the ranges on its own clock.
 		const cleanup = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/cleanup(\/sizes)?$/);
@@ -459,7 +467,7 @@ export class Dashboard {
 				lastActivity: v.stats!.lastActivity,
 				unidentifiedUpdateAt: v.stats!.unidentifiedUpdateAt,
 				conflicts: Math.max(0, ...v.stats!.devices.filter(d => !d.left).map((d) => d.conflicts)),
-				settings: v.stats!.settings, migration: v.stats!.migration, migrationNeedsWrites: v.stats!.migrationNeedsWrites,
+				move: v.stats!.move, settings: v.stats!.settings, migration: v.stats!.migration, migrationNeedsWrites: v.stats!.migrationNeedsWrites,
 				snapshots: v.stats!.snapshots ?? [],
 				historyCopies: v.stats!.historyCopies ?? { copies: 0, bytes: 0 },
 				devices: v.stats!.devices.map((d) => ({ ...d, label: labels.get(`${v.id}/${d.id}`) ?? "", behind: !d.left && !!newest && d.version !== newest && d.version.localeCompare(newest, undefined, { numeric: true }) < 0, lost: !d.left && !d.online && now - d.lastOnline > LOST_AFTER_MS })),

@@ -1,6 +1,3 @@
-export class MigrationDailyLimit extends Error {}
-export class MigrationUsageUnavailable extends Error {}
-
 export const MAX_BACKOFF_MS = 30_000;
 
 /** A clock slightly ahead of the Worker may fire before its UTC reset. Recheck that attempt after the connection backoff. */

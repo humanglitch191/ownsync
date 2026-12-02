@@ -44,11 +44,22 @@ test("a vault code: a bare secure server address, #, and a 64-hex owner code", (
 });
 
 test("a note's link: built from the Worker, vault ID and note ID; only exact hex IDs open", () => {
-	const vaultId = "0123456789abcdef0123456789abcdef", noteId = "fedcba9876543210";
+	const vaultId = "0123456789abcdef0123456789abcdef", noteId = "fedcba9876543210fedcba9876543210";
 	assert.equal(noteUrl("https://ownsync.me.workers.dev/", vaultId, noteId), `https://ownsync.me.workers.dev/open/#${vaultId}/${noteId}`);
 	assert.deepEqual(parseOpenLink({ vaultId, note: noteId }), { vaultId, noteId });
 	for (const bad of [{ vaultId: vaultId.toUpperCase(), note: noteId }, { vaultId: vaultId.slice(1), note: noteId }, { vaultId: `${vaultId}0`, note: noteId },
 		{ vaultId, note: `${noteId}0` }, { vaultId, note: "../../etc/passwd" }, { vaultId, note: ` ${noteId}` }, { vault: vaultId, note: noteId }, { vaultId }, {}]) {
 		assert.equal(parseOpenLink(bad), null, JSON.stringify(bad));
 	}
+});
+
+test("the copied URL crosses the Worker page and the Obsidian decoder", async()=>{
+    const {readFile}=await import("node:fs/promises"),{runInNewContext}=await import("node:vm");
+    const vaultId="ab".repeat(16),noteId="cd".repeat(16),link=new URL(noteUrl("https://worker.example",vaultId,noteId));
+    const button={href:""};let opened="";
+    const page=await readFile(new URL("../../server/public/open/open.js",import.meta.url),"utf8");
+    runInNewContext(page,{URLSearchParams,location:{hash:link.hash,replace:(url:string)=>{opened=url}},
+        document:{getElementById:()=>button}});
+    assert.equal(button.href,opened);
+    assert.deepEqual(parseOpenLink(Object.fromEntries(new URL(opened).searchParams)),{vaultId,noteId});
 });

@@ -499,6 +499,37 @@ function when(t) {
 	return `${back === 0 ? "Today" : back === 1 ? "Yesterday" : dayLabel(t)}, ${time}`;
 }
 
+function moveCard(v) {
+	const move = v.move, error = h("p", { class: "error", hidden: true });
+	const action = async (op, id) => {
+		try {
+			const send = (op) => api(`/api/vaults/${v.id}/move`, { op, generation: move.generation, id });
+			let result = await send(op);
+			if (op === "cancel" || (op === "gone" && !result.waiting.length)) result = await send("reclaim");
+			while (result.more) result = await send("reclaim");
+			await dashboard("storage");
+		} catch (e) {
+			error.textContent = e.message === "daily reserve" ? "Cleanup will fit after the daily reset at midnight UTC." : FAILED;
+			error.hidden = false;
+		}
+	};
+	const button = (label, fn) => h("button", { class: "btn small", onclick: fn }, label);
+	const children = [];
+	if (move.phase === "stage" || move.phase === "frozen")
+		children.push(button("Cancel move", () => confirmDialog("Cancel the move?", "Devices can continue using the old vault.", "Keep moving", "Cancel move", () => action("cancel"))));
+	if (move.phase === "cancelled" || move.phase === "waiting" && !move.waiting.length)
+		children.push(button("Finish cleanup", () => action("reclaim")));
+	if (move.phase === "waiting") for (const id of move.waiting) {
+		const device = v.devices.find(d => d.id === id.slice(0, 8).toUpperCase());
+		const short = id.slice(0, 8);
+		const unique = move.waiting.filter(other => other.startsWith(short)).length === 1;
+		const label = unique && (device?.label || device?.name);
+		const name = label ? `${label} (${id})` : id;
+		children.push(h("p", {}, name, " ", button("Mark gone", () => confirmDialog("Mark this device gone?", name + " will lose access to its cutover data after cleanup.", "Keep waiting", "Mark gone", () => action("gone", id)))));
+	}
+	return h("section", { class: "card" }, h("h3", {}, "Move to the new sync engine"), h("p", {}, ({ stage: "Preparing while sync continues.", frozen: "Checking changes before switching.", waiting: "Waiting for devices to finish recovery.", cancelled: "Legacy sync has resumed." })[move.phase]), ...children, error);
+}
+
 function migrationCard(v) {
 	return h("section", { class: "card" }, h("h3", {}, "Vault sync migration"),
 		h("p", {}, v.migrationNeedsWrites !== undefined ? `Vault setup needs ${count(v.migrationNeedsWrites)} writes. It is paused until the daily limit resets at midnight UTC.` : v.migration === "failedToday" ? "Migration could not complete today. Updated devices wait for migration." :
@@ -543,6 +574,7 @@ function storagePage(v, buckets) {
 		h("p", { class: "lede" }, h("b", {}, size(v.bytes)), " on your Worker.",
 			removable.length ? [" ", h("b", {}, size(sum(removable, bytes))), ` of it is attachment history from ${listed(removable.map((r) => r.label).reverse())} that you can remove.`] : null),
 		sizeBar(v, buckets),
+	...(v.move ? [moveCard(v)] : []),
 		...(v.migration === "failedToday" || v.migration === "legacy" ? [migrationCard(v)] : []),
 		h("div", { class: "cols" },
 			h("section", { class: "card" },
