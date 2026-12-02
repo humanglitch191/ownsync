@@ -484,7 +484,8 @@ function settingCard(v, key, title, detail, lines, total, del) {
 	};
 	paint();
 	const remove = del && h("button", { class: "btn small danger", onclick: () => confirmDialog(...del.ask, async () => {
-		try { await api(`/api/vaults/${v.id}/${del.path}/clear`, {}); await dashboard("storage"); } catch { error.hidden = false; }
+		try { await api(`/api/vaults/${v.id}/${del.path}/clear`, {}); await dashboard("storage"); }
+		catch (e) { error.textContent = e.message === "vault moved or frozen" ? "These are kept until the move's cleanup, which removes them." : FAILED; error.hidden = false; }
 	}) }, del.label);
 	return h("section", { class: "card", id: `card-${key}` },
 		h("div", { class: "ch" }, h("div", {}, h("h3", {}, title), h("p", {}, detail)), h("div", { class: "seg", role: "group", "aria-label": title }, buttons)),
@@ -507,6 +508,11 @@ function moveCard(v) {
 			let result = await send(op);
 			if (op === "cancel" || (op === "gone" && !result.waiting.length)) result = await send("reclaim");
 			while (result.more) result = await send("reclaim");
+			if (result.reclaimAt) {
+				error.textContent = `Cleanup is possible from ${new Date(result.reclaimAt).toLocaleDateString(undefined, { day: "numeric", month: "long" })}, 30 days after the move. Until then, your old data stays as a safety net.`;
+				error.hidden = false;
+				return;
+			}
 			await dashboard("storage");
 		} catch (e) {
 			error.textContent = e.message === "daily reserve" ? "Cleanup will fit after the daily reset at midnight UTC." : FAILED;
