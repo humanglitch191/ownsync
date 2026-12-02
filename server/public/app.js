@@ -523,7 +523,8 @@ function moveCard(v) {
 	const children = [];
 	if (move.phase === "stage" || move.phase === "frozen")
 		children.push(button("Cancel move", () => confirmDialog("Cancel the move?", "Devices can continue using the old vault.", "Keep moving", "Cancel move", () => action("cancel"))));
-	if (move.phase === "cancelled" || move.phase === "waiting" && !move.waiting.length)
+	const opens = move.phase === "waiting" && !move.waiting.length && move.reclaimAt > Date.now() ? new Date(move.reclaimAt).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" }) : null;
+	if (move.phase === "cancelled" || move.phase === "waiting" && !move.waiting.length && !opens)
 		children.push(button("Finish cleanup", () => action("reclaim")));
 	if (move.phase === "waiting") for (const id of move.waiting) {
 		const device = v.devices.find(d => d.id === id.slice(0, 8).toUpperCase());
@@ -533,7 +534,11 @@ function moveCard(v) {
 		const name = label ? `${label} (${id})` : id;
 		children.push(h("p", {}, name, " ", button("Mark gone", () => confirmDialog("Mark this device gone?", name + " will lose access to its cutover data after cleanup.", "Keep waiting", "Mark gone", () => action("gone", id)))));
 	}
-	return h("section", { class: "card" }, h("h3", {}, "Move to the new sync engine"), h("p", {}, ({ stage: "Preparing while sync continues.", frozen: "Checking changes before switching.", waiting: "Waiting for devices to finish recovery.", cancelled: "Legacy sync has resumed." })[move.phase]), ...children, error);
+	const said = opens ? `Every device has moved. The old data stays as a safety net until ${opens}. Then you can clean it up here.`
+		: move.phase === "waiting" && !move.waiting.length ? "Every device has moved. You can clean up the old data now."
+		: ({ stage: "Preparing while sync continues.", frozen: "Checking changes before switching.", waiting: "Waiting for devices to finish recovery.", cancelled: "Legacy sync has resumed." })[move.phase];
+	return h("section", { class: "card" }, h("div", { class: "ch" }, h("div", {}, h("h3", {}, "Move to the new sync engine"), h("p", {}, said))),
+		children.length ? h("div", { class: "cf move-actions" }, ...children) : null, error);
 }
 
 function migrationCard(v) {

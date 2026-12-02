@@ -17,7 +17,7 @@ export const AUTO_UPDATE = true;
 
 /** What a Vault reports about itself (Vault.stats). */
 export interface VaultStats {
-	move?: { phase: string; generation: number; waiting: string[] };
+	move?: { phase: string; generation: number; waiting: string[]; reclaimAt?: number };
 	bytes: number;
 	requestsToday: number;
 	rowsWrittenToday: number;

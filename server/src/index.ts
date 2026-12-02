@@ -12,6 +12,7 @@ import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
 import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
+import { DAY, DELETED_DAYS } from "./itemsHistory";
 import { decodeRotation, encodeRotationAnswer, isRotation } from "./itemsCodec";
 import { dispatchItemFrame, encodeItemServer, isItemClientFrame, itemEngineOffered, sendToOtherDevices } from "./itemsWire";
 
@@ -1438,7 +1439,10 @@ export class Vault extends DurableObject<Env> {
 		return {
 			move: (() => {
 				const s = this.move.state();
-				return s.phase === "idle" || s.phase === "finished" ? undefined : { phase: s.phase, generation: s.generation, waiting: s.members.map(m => m.id) };
+				if (s.phase === "idle" || s.phase === "finished") return undefined;
+				// Cleanup of the old data opens DELETED_DAYS after the move was published (move.ts reclaim).
+				const published = s.phase === "waiting" ? this.sql.exec<{ value: number }>("SELECT value FROM settings WHERE key='movePublishedAt'").toArray()[0]?.value : undefined;
+				return { phase: s.phase, generation: s.generation, waiting: s.members.map(m => m.id), reclaimAt: published === undefined ? undefined : published + DELETED_DAYS * DAY };
 			})(),
 			bytes: this.sql.databaseSize,
 			requestsToday: fresh ? this.usage.requests : 0,

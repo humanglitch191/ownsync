@@ -22,12 +22,19 @@ test("the dashboard names the waiting phone, confirms its full ID and finishes c
 			assert.match(title, /gone/); assert.ok(message.includes(id)); return go();
 		}
 	};
+	const all = (node: any): any[] => node && typeof node === "object" ? [node, ...(node.children ?? []).flatMap(all)] : [];
 	const shown = runInNewContext(card + "\nmoveCard(v)", ctx);
-	const row = shown.children.find((child: any) => child?.children?.[0] === "Phone (" + id + ")");
+	const row = all(shown).find((child: any) => child?.children?.[0] === "Phone (" + id + ")");
 	await row.children[2].props.onclick();
 	assert.deepEqual(calls, ["gone", "reclaim"]); assert.equal(viewed, 1);
 	ctx.v.move.waiting = [];
-	const cleanup = runInNewContext(card + "\nmoveCard(v)", ctx).children.find((c: any) => c?.children?.[0] === "Finish cleanup");
+	// Before the 30 days are up, the card names the date and offers no button that would do nothing.
+	(ctx.v.move as { reclaimAt?: number }).reclaimAt = Date.now() + 86400000;
+	const early = all(runInNewContext(card + "\nmoveCard(v)", ctx));
+	assert.ok(!early.some((c: any) => c?.children?.[0] === "Finish cleanup"));
+	assert.ok(early.some((c: any) => typeof c?.children?.[0] === "string" && c.children[0].includes("safety net until")));
+	(ctx.v.move as { reclaimAt?: number }).reclaimAt = Date.now() - 1;
+	const cleanup = all(runInNewContext(card + "\nmoveCard(v)", ctx)).find((c: any) => c?.children?.[0] === "Finish cleanup");
 	await cleanup.props.onclick();
 	assert.deepEqual(calls, ["gone", "reclaim", "reclaim"]);
 });

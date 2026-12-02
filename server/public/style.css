@@ -164,6 +164,9 @@ a:hover { color: var(--ink); }
 .lr .m { color: var(--muted); }
 .cf { display: flex; align-items: center; gap: 12px; min-height: 51px; padding: 11px 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
 .cf .btn { margin-left: auto; }
+.move-actions { flex-wrap: wrap; }
+.move-actions p { margin: 0; }
+.card > .error { margin: 0; padding: 0 18px 14px; }
 .cf.total { padding: 14px 18px; }
 .cf.total span b { color: var(--ink); font-weight: 500; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
