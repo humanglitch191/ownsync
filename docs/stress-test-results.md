@@ -1,6 +1,6 @@
 # Stress test and verification results
 
-**Correctness, 0.2.7.** The final engine passed 359 plugin tests, 126 Worker tests and 16 protocol tests. Both TypeScript checks passed. The release build opens attachments up to 40 MiB and refused to build without an opening allowance set.
+**Correctness, 0.2.7.** The final engine passed 359 plugin tests, 126 Worker tests and 16 protocol tests. Both TypeScript checks passed. The release build has a 40 MiB opening allowance, enough to open an attachment up to the default 20 MB Largest attachment, and it refused to build without one.
 
 ## Real vaults in real Obsidian
 
