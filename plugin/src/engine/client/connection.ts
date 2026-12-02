@@ -26,15 +26,15 @@ export interface ConnectionSink {
 
 export class EngineConnection {
 	private socket?: WebSocket;
-	private retry?: ReturnType<typeof setTimeout>;
-	private reset?: ReturnType<typeof setTimeout>;
+	private retry?: number;
+	private reset?: number;
 	private afterReset = false;
 	private failures = 0;
 	private ready = false;
 	private caughtUp = false;
 	private helloSent = false;
 	private offered?: number;
-	private writeRetry?: ReturnType<typeof setTimeout>;
+	private writeRetry?: number;
 	private writeFailures = 0;
 	private state: Status = "offline";
 
@@ -95,13 +95,13 @@ export class EngineConnection {
 		this.ready = this.caughtUp = this.helloSent = false;
 		this.offered = undefined;
 		ws?.close();
-		clearTimeout(this.retry);
-		clearTimeout(this.writeRetry);
+		window.clearTimeout(this.retry);
+		window.clearTimeout(this.writeRetry);
 		this.writeRetry = undefined;
 	}
 	disconnect() {
 		this.stopSocket();
-		clearTimeout(this.reset);
+		window.clearTimeout(this.reset);
 		this.reset = undefined;
 		this.afterReset = false;
 		this.setStatus("offline");
@@ -114,7 +114,7 @@ export class EngineConnection {
 	}
 	private retryWrites() {
 		if (this.writeRetry) return;
-		this.writeRetry = setTimeout(() => {
+		this.writeRetry = window.setTimeout(() => {
 			this.writeRetry = undefined;
 			this.synced();
 		}, backoff(this.writeFailures++));
@@ -123,7 +123,7 @@ export class EngineConnection {
 	private reconnect(rekeyed = false) {
 		this.stopSocket();
 		this.setStatus("offline");
-		this.retry = setTimeout(() => this.connect(), rekeyed ? 0 : backoff(this.failures++));
+		this.retry = window.setTimeout(() => this.connect(), rekeyed ? 0 : backoff(this.failures++));
 	}
 	private dailyLimit() {
 		if (this.reset) return;
@@ -136,7 +136,7 @@ export class EngineConnection {
 	}
 	connect() {
 		if (this.socket) return;
-		clearTimeout(this.retry);
+		window.clearTimeout(this.retry);
 		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?engine=2");
 		this.socket = ws;
 		ws.binaryType = "arraybuffer";

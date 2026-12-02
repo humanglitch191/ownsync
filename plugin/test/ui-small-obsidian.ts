@@ -22,6 +22,7 @@ export class FakeEl {
 		this.children.push(el);
 		return el;
 	}
+	createDiv(opts?: { text?: string; attr?: Record<string, string>; cls?: string }) { return this.createEl("div", opts); }
 	createSpan(opts?: { text?: string; cls?: string }) { return this.createEl("span", opts); }
 	contains(el: FakeEl | null) { return !!el && this.all().includes(el); }
 	empty() { if (this.contains(FakeEl.active)) FakeEl.active = null; this.children = []; this.text = ""; }

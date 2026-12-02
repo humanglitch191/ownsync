@@ -5,3 +5,43 @@ exports.Component = class {};
 exports.Modal = class {};
 exports.Platform = { isDesktopApp: true };
 exports.Notice = class { hide() {} };
+
+exports.requireApiVersion = () => false;
+
+exports.Setting = class {
+	constructor(container) {
+		container.rows.push(this);
+		this.buttons = [];
+		this.settingEl = { addClass() {} };
+		this.controlEl = { empty: () => { this.buttons = []; } };
+	}
+	setName(name) { this.name = name; return this; }
+	setDesc(desc) { this.desc = desc; return this; }
+	setHeading() { this.heading = true; return this; }
+	addButton(configure) {
+		const row = this;
+		configure({
+			setButtonText(text) { row.buttons.push(text); return this; },
+			setCta() { return this; },
+			setWarning() { return this; },
+			onClick() { return this; },
+		});
+		return this;
+	}
+	addText(configure) {
+		configure({
+			inputEl: { addClass() {} },
+			setValue() { return this; },
+			setPlaceholder() { return this; },
+			onChange() { return this; },
+		});
+		return this;
+	}
+	addToggle(configure) {
+		configure({
+			setValue() { return this; },
+			onChange: change => { this.change = change; },
+		});
+		return this;
+	}
+};

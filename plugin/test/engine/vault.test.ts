@@ -1,4 +1,5 @@
 import "fake-indexeddb/auto";
+import "../sim.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {randomBytes} from "node:crypto";

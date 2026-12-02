@@ -48,7 +48,7 @@ export class ListModal<T> extends Modal {
 		this.contentEl.empty();
 		this.contentEl.addClass("ownsync-list");
 		this.statusEl = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
-		this.bodyEl = this.contentEl.createEl("div");
+		this.bodyEl = this.contentEl.createDiv();
 		if (this.flow.busy) this.draw();
 		else void this.flow.refresh();
 	}

@@ -1,10 +1,10 @@
-import {type App, FileSystemAdapter, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, apiVersion, requestUrl, setIcon} from 'obsidian';
+import {type App, FileSystemAdapter, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile, apiVersion, requestUrl, requireApiVersion, setIcon, type SettingDefinitionGroup, type SettingDefinitionRender} from 'obsidian';
 import {type Extension} from '@codemirror/state';
 import {WORKER_AUTO_UPDATE} from '../noticeText';
 import {say} from '../notice';
 import {type VaultSettings,carryOver,cleanName,deviceNames,followedSettings,vaultSettings} from '../ui/memberSettings';
 import {hex,sha256,unhex} from '../../../protocol/ownsync';
-import {RecoverModal,chooseFork,createVault,removeEngineDevice,replaceRecovery,showRemovedDevice,exportRemovedNotes} from '../devices';
+import {RecoverModal,createVault,removeEngineDevice,replaceRecovery,showRemovedDevice,exportRemovedNotes} from '../devices';
 import {redactProblem} from '../diagnostics';
 import {IdbStore} from '../idbStore';
 import {type KeyPorts,type KeyState,VaultKeys,shortId,vaultIdOf} from '../keys';
@@ -74,6 +74,12 @@ const STATUS_TEXT: Partial<Record<State, string>> = {
 };
 
 type Session = VaultSession & { keys:VaultKeys; transport:{readonly status:Status;offer():void;connect():void;disconnect():void} };
+const unsafeExportName = new RegExp(String.raw`[<>:"|?*\\${String.fromCharCode(0)}-${String.fromCharCode(31)}]`, "g");
+
+export function sanitizeExportName(name: string): string {
+	return name.replace(unsafeExportName, "_");
+}
+
 export default class OwnsyncPlugin extends Plugin {
 	// Only the creating device may send the owner code. Paired devices must never create a vault.
 	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false, skipUpdate: "" };
@@ -104,6 +110,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.setStatus(this.status);
 	}
 	private ribbonEl!: HTMLElement;
+	private settingsTab?: OwnsyncSettingTab;
 	onStatusChange: (() => void) | null = null; // the open settings tab, if any
 
 	private ringId(vaultId: string): string {
@@ -152,7 +159,8 @@ export default class OwnsyncPlugin extends Plugin {
         },s=>say(s),Platform.isPhone);
         this.flow.mountBar(this.addStatusBarItem(),show);
         this.ribbonEl=this.addRibbonIcon(STATUS_ICON[this.status],'Ownsync',show);
-        this.addSettingTab(new OwnsyncSettingTab(this.app,this));
+        this.settingsTab = new OwnsyncSettingTab(this.app, this);
+        this.addSettingTab(this.settingsTab);
         this.registerEditorExtension(this.extensions);
         this.registerEvent(this.app.workspace.on('layout-change',()=>this.banners?.layout()));
         this.registerEvent(this.app.workspace.on('file-open',()=>this.banners?.layout()));
@@ -210,6 +218,7 @@ export default class OwnsyncPlugin extends Plugin {
 			this.settings.attachments = on;
 			await this.saveData(this.settings);
 			if (this.session){await this.restartSession();if(on)await this.session?.client.retrySizePaused()}
+			else this.refreshSettingsDefinitions();
 		});
 	}
 
@@ -304,9 +313,15 @@ export default class OwnsyncPlugin extends Plugin {
 		if (this.namesRead !== receivedWhileReading || session !== this.session) return;
 		this.namesRead = undefined;
 		this.vaultSettings = vaultSettings(reply.settings);this.snapshotDue();
-		this.deviceNames = deviceNames(reply.names);this.refreshStatus();
+		const names = deviceNames(reply.names);
+		const left = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
+		const deviceListChanged = names.size !== this.deviceNames.size || left.size !== this.leftDevices.size ||
+			[...names].some(([id, name]) => this.deviceNames.get(id) !== name) || [...left].some(id => !this.leftDevices.has(id));
+		this.deviceNames = names;
+		this.leftDevices = left;
+		if (deviceListChanged) this.refreshSettingsDefinitions();
+		this.refreshStatus();
 		this.unidentifiedUpdate(reply.unidentifiedUpdateAt);
-		this.leftDevices = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
 		if (Array.isArray(reply.updateNeeded)) {
 			const refused = new Set(reply.updateNeeded.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id) && !this.leftDevices.has(id)));
 			for (const id of this.refusedDevices) if (!refused.has(id)) this.deviceUpdateNeeded(id, false);
@@ -401,10 +416,21 @@ export default class OwnsyncPlugin extends Plugin {
 		return next;
 	}
 
+	private refreshSettingsDefinitions = () => {
+		if (!this.lifetime.signal.aborted && this.settingsTab && requireApiVersion("1.13.0")) this.settingsTab.update();
+	};
+
+	private setSession(session: Session | null): void {
+		this.session?.keys.removeEventListener("membership", this.refreshSettingsDefinitions);
+		this.session = session;
+		session?.keys.addEventListener("membership", this.refreshSettingsDefinitions);
+		this.refreshSettingsDefinitions();
+	}
+
 	private stopSession(): Promise<void> {
 		if (!this.session) return Promise.resolve();
 		const stopped = this.session.stop();
-		this.session=null;
+		this.setSession(null);
 		return stopped;
 	}
 
@@ -522,11 +548,11 @@ export default class OwnsyncPlugin extends Plugin {
                     await store.commit(new Map([['keys',keys.state]]),[]);
                 }catch(e){await session.stop();throw e}
             }
-            this.session=session;this.screens=new SessionScreens(this.app,session,()=>this.session===session,this.snapshotsOn);
+            this.setSession(session);this.screens=new SessionScreens(this.app,session,()=>this.session===session,this.snapshotsOn);
             this.banners=new ClashBanners(this.app,session,()=>this.session===session);
             this.extensions.splice(0,this.extensions.length,session.extension,session.live.extension);
             this.app.workspace.updateOptions();
-            try{await session.start(navigator.onLine);this.banners.layout()}catch(e){this.session=null;await session.stop();throw e}
+            try{await session.start(navigator.onLine);this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
             return session;
         }catch(e){await store.close();throw e}
     }
@@ -580,6 +606,7 @@ export default class OwnsyncPlugin extends Plugin {
 		}
 		this.settings = { ...this.settings, host, vaultId, createdHere: this.settings.createdHere === vaultId ? vaultId : "" };
 		await this.saveData(this.settings);
+		this.refreshSettingsDefinitions();
 		await this.restartSession();
 	}
 
@@ -654,7 +681,7 @@ export default class OwnsyncPlugin extends Plugin {
                 try{
                     const write=async(name:string,text:string)=>{
                         if(this.session!==s)throw Error('Vault changed during export');
-                        const safe=name.split('/').pop()!.replace(/[<>:"|?*\x00-\x1f\\]/g,'_');
+                        const safe=sanitizeExportName(name.split('/').pop()!);
                         const file=crypto.randomUUID()+'/'+(safe.toLowerCase().endsWith('.md')?'Note '+safe:'Note.md');
                         const bytes=new TextEncoder().encode(text);
                         await out.write(file,bytes);
@@ -937,7 +964,14 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 }
 
-class OwnsyncSettingTab extends PluginSettingTab {
+type OwnsyncSettingRow = Omit<SettingDefinitionRender, "render"> & { render(setting: Setting): void | (() => void) };
+type OwnsyncSettingDefinition = OwnsyncSettingRow | (Omit<SettingDefinitionGroup, "items"> & { type: "group"; items: OwnsyncSettingRow[] });
+
+function isSettingVisible(visible: boolean | (() => boolean) | undefined): boolean {
+	return typeof visible === "function" ? visible() : visible !== false;
+}
+
+export class OwnsyncSettingTab extends PluginSettingTab {
 	constructor(app: App, private readonly plugin: OwnsyncPlugin) {
 		super(app, plugin);
 	}
@@ -949,80 +983,122 @@ class OwnsyncSettingTab extends PluginSettingTab {
 		this.namesAsked = false;
 	}
 
+	// Both renderers consume these definitions. Indexing them has no side effects.
+	getSettingDefinitions(): OwnsyncSettingDefinition[] {
+		return this.buildSettingDefinitions(false);
+	}
+
+	private buildSettingDefinitions(legacy: boolean): OwnsyncSettingDefinition[] {
+		const { plugin } = this;
+		const hasKey = () => plugin.hasKey();
+		const noKey = () => !hasKey();
+		const canRecover = () => hasKey() && !!plugin.session?.keys.state.head;
+		const leave = (when: () => boolean) => this.row(
+			"Leave this vault",
+			"This device stops syncing and forgets the vault's key. Your notes stay here as ordinary files; your other devices keep syncing.",
+			setting => { setting.addButton(b => b.setButtonText("Leave").setWarning().onClick(() => this.confirmLeave())); },
+			when,
+		);
+		const recovery = plugin.session?.keys.state.head?.recoveryPub;
+		const definitions: OwnsyncSettingDefinition[] = [
+			this.row("Set up Ownsync", "Sync this vault between your devices, end-to-end encrypted, through your own Worker.",
+				setting => { setting.addButton(b => b.setButtonText("Set up").setCta().onClick(() => plugin.openSetup())); }, noKey),
+			this.row("Recover a vault", "Lost every device? Use the recovery kit you saved when you set up the vault.",
+				setting => { setting.addButton(b => b.setButtonText("Recover").onClick(() => new RecoverModal(plugin, () => this.redraw()).open())); }, noKey),
+			leave(() => noKey() && !!plugin.settings.vaultId),
+			this.row("Status", undefined, setting => this.renderStatus(setting), hasKey),
+			{ type: "group", heading: "This device", items: [
+				this.row("Device name", "How your other devices, and your Worker's dashboard, show this one.",
+					setting => { setting.addText(t => t.setPlaceholder(plugin.deviceName).setValue(plugin.settings.deviceName).onChange(v => plugin.setDeviceName(v))); }),
+				this.row("Sync attachments", "Images, PDFs and other files. Off: this device syncs notes only, and leaves attachments on your other devices alone.",
+					setting => { setting.addToggle(t => t.setValue(plugin.attachments).onChange(async on => { await plugin.setAttachments(on); this.redraw(); })); }),
+			] },
+			{ type: "group", heading: legacy ? undefined : "Devices", visible: hasKey, items: this.deviceDefinitions(hasKey, legacy) },
+			{ type: "group", heading: "History", visible: hasKey, items: [
+				this.row("Recently deleted and snapshots", "Browse deleted files from the last 30 days, or inspect daily vault snapshots.", setting => {
+					setting.addButton(b => b.setButtonText("Recently deleted").onClick(() => plugin.openDeleted()))
+						.addButton(b => b.setButtonText("Vault snapshots").onClick(() => plugin.openSnapshotsModal()));
+				}, hasKey),
+				this.row("Snapshots and history backup", "Daily vault snapshots and history backups on your Worker are set for the whole vault, in your Worker's dashboard. Every device of this vault follows them.",
+					setting => { setting.addButton(b => b.setButtonText("Open dashboard").onClick(async () => openDashboard(plugin, `settings/${hex(await vaultIdOf(plugin.settings.vaultId))}`))); }, hasKey),
+			] },
+			{ type: "group", heading: "Recovery key", visible: canRecover, items: [
+				this.row(recovery ? "Replace the recovery key" : "Set up a recovery key",
+					recovery ? "One is set up. Replace it if someone else may have seen it." : "Without one, losing every device loses the vault.",
+					setting => { setting.addButton(b => b.setButtonText(recovery ? "Replace" : "Set up").onClick(async () => { await replaceRecovery(plugin); this.redraw(); })); },
+					canRecover),
+			] },
+			{ type: "group", heading: "Advanced", items: [
+				this.row("Largest attachment (MB)", "Larger files are reported and not synced. The Worker holds at most about 1 GB in all.",
+					setting => this.renderAttachmentLimit(setting), () => plugin.attachments),
+				this.row("Add another vault", "Sync a different Obsidian vault through the same Worker. Your dashboard walks you through it.",
+					setting => { setting.addButton(b => b.setButtonText("Connect another vault").onClick(() => openDashboard(plugin, "connect"))); }, hasKey),
+				this.row("Vault ID", this.vaultIdDescription(), () => {}, hasKey),
+				this.row("Copy diagnostics", "A short report for a bug report. It names no vault, Worker, device or note, and you read it before copying.",
+					setting => { setting.addButton(b => b.setButtonText("Show").onClick(() => plugin.showDiagnostics())); }, hasKey),
+			] },
+			{ type: "group", heading: "Leave or delete", visible: hasKey, items: [
+				leave(hasKey),
+				this.row("Delete this vault from the Worker", "Sync stops on every device, and the Worker's copy is gone for good. The notes on your devices stay.",
+					setting => { setting.addButton(b => b.setButtonText("Delete from Worker").setWarning().onClick(() => this.confirmDelete())); },
+					() => hasKey() && !!plugin.session),
+			] },
+		];
+		// Obsidian can keep separators for hidden rows in a card. Only give it rows for this state.
+		return definitions.filter(item => isSettingVisible(item.visible)).map(item => "type" in item
+			? { ...item, items: item.items.filter(row => isSettingVisible(row.visible)) }
+			: item);
+	}
+
+	private row(name: string, desc: string | undefined, render: (setting: Setting) => void | (() => void),
+		visible: () => boolean = () => true, searchable: boolean | (() => boolean) = visible): OwnsyncSettingRow {
+		return {
+			name, desc, visible, searchable,
+			render: setting => {
+				setting.settingEl.addClass("ownsync-settings");
+				setting.setName(name);
+				if (desc !== undefined) setting.setDesc(desc);
+				if (visible()) return render(setting);
+			},
+		};
+	}
+
 	display(): void {
 		const { containerEl, plugin } = this;
 		containerEl.empty();
 		containerEl.addClass("ownsync-settings");
 		plugin.onStatusChange = null;
-		if (!plugin.hasKey()) {
-			new Setting(containerEl)
-				.setName("Set up Ownsync")
-				.setDesc("Sync this vault between your devices, end-to-end encrypted, through your own Worker.")
-				.addButton((b) => b.setButtonText("Set up").setCta().onClick(() => plugin.openSetup()));
-			new Setting(containerEl)
-				.setName("Recover a vault")
-				.setDesc("Lost every device? Use the recovery kit you saved when you set up the vault.")
-				.addButton((b) => b.setButtonText("Recover").onClick(() => new RecoverModal(plugin, () => this.display()).open()));
-			if (plugin.settings.vaultId) this.leaveSetting(containerEl);
-			this.thisDevice(containerEl);
-			this.advanced(containerEl);
-			return;
+		const render = (item: OwnsyncSettingRow) => {
+			if (isSettingVisible(item.visible)) item.render(new Setting(containerEl));
+		};
+		for (const item of this.buildSettingDefinitions(true)) {
+			if (!isSettingVisible(item.visible)) continue;
+			if ("type" in item) {
+				if (item.heading) new Setting(containerEl).setName(item.heading).setHeading();
+				for (const row of item.items) render(row);
+			} else render(item);
 		}
-		const status = new Setting(containerEl).setName("Status");
+	}
+
+	private redraw(): void {
+		if (requireApiVersion("1.13.0")) this.update();
+		else this.display();
+	}
+
+	private renderStatus(status: Setting): () => void {
+		const { plugin } = this;
 		const showStatus = () => {
 			status.setDesc(`${plugin.describe(plugin.problems)}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
 			if (plugin.status === "update needed") status.addButton(b => b.setButtonText("Update").setCta().onClick(() => { openPluginUpdate(); }));
 			if(plugin.status==="removed")status.addButton(b=>b.setButtonText(Platform.isDesktopApp?"Save unsent notes":"Unsaved typing").onClick(()=>plugin.removedOptions()));
-			if (plugin.startupFailed) status.addButton((b) => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
-			if (plugin.problems.length) status.addButton((b) => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
-			if (STUCK.includes(plugin.status)) status.addButton((b) => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));
+			if (plugin.startupFailed) status.addButton(b => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
+			if (plugin.problems.length) status.addButton(b => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
+			if (STUCK.includes(plugin.status)) status.addButton(b => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));
 		};
 		showStatus();
 		plugin.onStatusChange = showStatus;
-		this.thisDevice(containerEl);
-		this.devices(containerEl);
-		this.history(containerEl);
-		this.recovery(containerEl);
-		this.advanced(containerEl);
-		new Setting(containerEl).setName("Leave or delete").setHeading();
-		this.leaveSetting(containerEl);
-		this.deleteFromServer(containerEl);
-	}
-
-	private leaveSetting(containerEl: HTMLElement): void {
-		new Setting(containerEl)
-			.setName("Leave this vault")
-			.setDesc("This device stops syncing and forgets the vault's key. Your notes stay here as ordinary files; your other devices keep syncing.")
-			.addButton((b) => b.setButtonText("Leave").setWarning().onClick(() => this.confirmLeave()));
-	}
-
-	private thisDevice(containerEl: HTMLElement): void {
-		const { plugin } = this;
-		new Setting(containerEl).setName("This device").setHeading();
-		new Setting(containerEl)
-			.setName("Device name")
-			.setDesc("How your other devices, and your Worker's dashboard, show this one.")
-			.addText((t) => t.setPlaceholder(plugin.deviceName).setValue(plugin.settings.deviceName).onChange((v) => plugin.setDeviceName(v)));
-		new Setting(containerEl)
-			.setName("Sync attachments")
-			.setDesc("Images, PDFs and other files. Off: this device syncs notes only, and leaves attachments on your other devices alone.")
-			.addToggle((t) => t.setValue(plugin.attachments).onChange(async (on) => { await plugin.setAttachments(on); this.display(); }));
-	}
-
-	private history(containerEl: HTMLElement): void {
-		const { plugin } = this;
-		const vault = async () => hex(await vaultIdOf(plugin.settings.vaultId)); // how the Worker and its dashboard know the vault
-		new Setting(containerEl).setName("History").setHeading();
-		new Setting(containerEl)
-			.setName("Recently deleted and snapshots")
-			.setDesc("Browse deleted files from the last 30 days, or inspect daily vault snapshots.")
-			.addButton((b) => b.setButtonText("Recently deleted").onClick(() => plugin.openDeleted()))
-			.addButton((b) => b.setButtonText("Vault snapshots").onClick(() => plugin.openSnapshotsModal()));
-		new Setting(containerEl)
-			.setName("Snapshots and history backup")
-			.setDesc("Daily vault snapshots and history backups on your Worker are set for the whole vault, in your Worker's dashboard. Every device of this vault follows them.")
-			.addButton((b) => b.setButtonText("Open dashboard").onClick(async () => openDashboard(plugin, `settings/${await vault()}`)));
+		return () => { if (plugin.onStatusChange === showStatus) plugin.onStatusChange = null; };
 	}
 
 	private async confirmLeave() {
@@ -1041,53 +1117,31 @@ class OwnsyncSettingTab extends PluginSettingTab {
 			modal.close();
 			void this.plugin.leave(target).catch((err: unknown) => {
 				say(`Ownsync: couldn't leave the vault: ${err instanceof Error ? err.message : String(err)}`, 10000);
-			}).then(() => this.display());
+			}).then(() => this.redraw());
 		});
 		modal.open();
 	}
 
-	private advanced(containerEl: HTMLElement): void {
+	private renderAttachmentLimit(setting: Setting): void {
 		const { plugin } = this;
-		new Setting(containerEl).setName("Advanced").setHeading();
-		if (plugin.attachments) {
-			let mb = String(plugin.settings.maxFileMB);
-			new Setting(containerEl)
-				.setName("Largest attachment (MB)")
-				.setDesc("Larger files are reported and not synced. The Worker holds at most about 1 GB in all.")
-				.addText((t) => { t.inputEl.addClass("ownsync-narrow"); t.setValue(mb).onChange((v) => { mb = v.trim(); }); })
-				.addButton((b) => b.setButtonText("Save").onClick(async () => {
-					const n = Number(mb);
-					if (!(n > 0) || n > MAX_MARK) return void say(`Enter a number between 1 and ${MAX_MARK} MB.`);
-					const increased=n>plugin.settings.maxFileMB;plugin.settings.maxFileMB = n;
-					await plugin.saveData(plugin.settings);
-					await plugin.restart();if(increased)await plugin.session?.client.retrySizePaused();
-					this.display();
-				}));
-		}
-		if (plugin.hasKey()) new Setting(containerEl)
-			.setName("Add another vault")
-			.setDesc("Sync a different Obsidian vault through the same Worker. Your dashboard walks you through it.")
-			.addButton((b) => b.setButtonText("Connect another vault").onClick(() => openDashboard(plugin, "connect")));
-		this.vaultFacts(containerEl);
+		let mb = String(plugin.settings.maxFileMB);
+		setting.addText(t => { t.inputEl.addClass("ownsync-narrow"); t.setValue(mb).onChange(v => { mb = v.trim(); }); })
+			.addButton(b => b.setButtonText("Save").onClick(async () => {
+				const n = Number(mb);
+				if (!(n > 0) || n > MAX_MARK) return void say(`Enter a number between 1 and ${MAX_MARK} MB.`);
+				const increased = n > plugin.settings.maxFileMB;
+				plugin.settings.maxFileMB = n;
+				await plugin.saveData(plugin.settings);
+				await plugin.restart();
+				if (increased) await plugin.session?.client.retrySizePaused();
+				this.redraw();
+			}));
 	}
 
-	private vaultFacts(containerEl: HTMLElement): void {
+	private vaultIdDescription(): string {
 		const { plugin } = this;
-		if (!plugin.hasKey()) return;
-		// The server, and its dashboard, know the vault by a hash of its ID; the short form is what the user types to delete it.
 		const keys = plugin.session?.keys, short = keys ? shortId(keys.vaultId) : "";
-		new Setting(containerEl).setName("Vault ID").setDesc(short ? `${plugin.settings.vaultId}\nOn the Worker and its dashboard: ${short}` : plugin.settings.vaultId);
-		new Setting(containerEl)
-			.setName("Copy diagnostics")
-			.setDesc("A short report for a bug report. It names no vault, Worker, device or note, and you read it before copying.")
-			.addButton((b) => b.setButtonText("Show").onClick(() => plugin.showDiagnostics()));
-	}
-
-	private deleteFromServer(containerEl: HTMLElement): void {
-		if (this.plugin.session) new Setting(containerEl)
-			.setName("Delete this vault from the Worker")
-			.setDesc("Sync stops on every device, and the Worker's copy is gone for good. The notes on your devices stay.")
-			.addButton((b) => b.setButtonText("Delete from Worker").setWarning().onClick(() => this.confirmDelete()));
+		return short ? `${plugin.settings.vaultId}\nOn the Worker and its dashboard: ${short}` : plugin.settings.vaultId;
 	}
 
 	private confirmDelete(): void {
@@ -1109,51 +1163,41 @@ class OwnsyncSettingTab extends PluginSettingTab {
 			void plugin.deleteFromServer(target).then(
 				() => say("Ownsync: the vault was deleted from the Worker. Your notes stay on this device.", 10000),
 				(err: unknown) => say(`Ownsync: couldn't delete the vault: ${err instanceof Error ? err.message : String(err)}`, 10000),
-			).then(() => this.display());
+			).then(() => this.redraw());
 		});
 		modal.open();
 	}
 
-	private devices(containerEl: HTMLElement): void {
+	private deviceDefinitions(hasKey: () => boolean, legacy: boolean): OwnsyncSettingRow[] {
 		const { plugin } = this;
 		const keys = plugin.session?.keys, head = keys?.state.head;
-		new Setting(containerEl).setName("Devices").setDesc("Who paired each device, and when, is what the pairing device reported; it isn't verified. A stolen device can pair others until you remove it.").setHeading();
+		const rows = [
+			this.row(legacy ? "Devices" : "", "Who paired each device, and when, is what the pairing device reported; it isn't verified. A stolen device can pair others until you remove it.", setting => {
+				if (legacy) setting.setHeading();
+				if (!keys || !head || this.namesAsked) return;
+				this.namesAsked = true;
+				void plugin.refreshNames().then(changed => { if (changed && legacy) this.display(); });
+			}, hasKey, false),
+		];
 		if (keys && head) {
 			const me = hex(keys.me.id);
 			const label = (id: Uint8Array) => { const short = shortId(id), given = plugin.deviceNames.get(short); return given ? `${given} (${short})` : short; };
-			const name = (id: Uint8Array) => (hex(id) === me ? "this device" : label(id));
-			if (!this.namesAsked) {
-				this.namesAsked = true;
-				void plugin.refreshNames().then((changed) => { if (changed) this.display(); });
-			}
+			const name = (id: Uint8Array) => hex(id) === me ? "this device" : label(id);
 			for (const m of head.members) {
 				const left = plugin.leftDevices.has(shortId(m.id)) ? "Left this vault. " : "";
 				const paired = `Paired ${new Date(m.pairedAt).toLocaleString()} by ${hex(m.pairedBy) === hex(m.id) ? "itself" : name(m.pairedBy)}.`;
-				const row = new Setting(containerEl)
-					.setName(`${label(m.id)}${hex(m.id) === me ? " (this device)" : ""}`)
-					.setDesc(left + paired);
-				if (hex(m.id) !== me) row.addButton((b) => b.setButtonText("Remove").onClick(async () => { await removeEngineDevice(plugin, m.id); this.display(); }));
+				const own = hex(m.id) === me;
+				rows.push(this.row(`${label(m.id)}${own ? " (this device)" : ""}`, left + paired, setting => {
+					if (!own) setting.addButton(b => b.setButtonText("Remove").onClick(async () => { await removeEngineDevice(plugin, m.id); this.redraw(); }));
+				}, hasKey));
 			}
 		}
-		new Setting(containerEl)
-			.setName("Add a device")
-			.setDesc("Your phone, tablet or another computer. Anyone you add can read and change every note.")
-			.addButton((b) => b.setButtonText("Add a device").setCta().onClick(() => void showPairingCode(plugin)));
-		new Setting(containerEl)
-			.setName("Dashboard")
-			.setDesc("When each device last synced, conflicts, and how much of Cloudflare's free plan you use. Sign in with your passkey.")
-			.addButton((b) => b.setButtonText("Open dashboard").onClick(() => openDashboard(plugin)));
+		rows.push(
+			this.row("Add a device", "Your phone, tablet or another computer. Anyone you add can read and change every note.",
+				setting => { setting.addButton(b => b.setButtonText("Add a device").setCta().onClick(() => void showPairingCode(plugin))); }, hasKey),
+			this.row("Dashboard", "When each device last synced, conflicts, and how much of Cloudflare's free plan you use. Sign in with your passkey.",
+				setting => { setting.addButton(b => b.setButtonText("Open dashboard").onClick(() => openDashboard(plugin))); }, hasKey),
+		);
+		return rows;
 	}
-
-	private recovery(containerEl: HTMLElement): void {
-		const head = this.plugin.session?.keys.state.head;
-		if (!head) return;
-		new Setting(containerEl).setName("Recovery key").setHeading();
-		new Setting(containerEl)
-			.setName(head.recoveryPub ? "Replace the recovery key" : "Set up a recovery key")
-			.setDesc(head.recoveryPub ? "One is set up. Replace it if someone else may have seen it." : "Without one, losing every device loses the vault.")
-			.addButton((b) => b.setButtonText(head.recoveryPub ? "Replace" : "Set up").onClick(async () => { await replaceRecovery(this.plugin); this.display(); }));
-	}
-
 }
-

@@ -445,7 +445,7 @@ export class StatusModal extends Modal {
 		this.contentEl.empty();
 		this.titleEl.setText("Ownsync status");
 		this.statusEl = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
-		this.bodyEl = this.contentEl.createEl("div");
+		this.bodyEl = this.contentEl.createDiv();
 		this.draw();
 	}
 

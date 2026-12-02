@@ -1,6 +1,7 @@
 // Browser connection + real membership crypto + the production Vault in local workerd.
 // The socket shim only drops a selected incoming frame and closes its real socket.
 import assert from "node:assert/strict";
+import "../../plugin/test/sim.ts";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";

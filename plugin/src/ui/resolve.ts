@@ -54,8 +54,8 @@ export const resolveList = (host: ResolveHost): List<ResolvePart> => ({
 });
 
 function renderSide(parent: HTMLElement, role: "Mine" | "Theirs", text: string, device: string): void {
-	const sideEl = parent.createEl("div", { cls: "ownsync-side" });
-	const headerEl = sideEl.createEl("div", { cls: "setting-item-name" });
+	const sideEl = parent.createDiv({ cls: "ownsync-side" });
+	const headerEl = sideEl.createDiv({ cls: "setting-item-name" });
 	headerEl.createSpan({ text: role });
 	const cleanDevice = shown(device);
 	if (cleanDevice) {
@@ -63,10 +63,10 @@ function renderSide(parent: HTMLElement, role: "Mine" | "Theirs", text: string, 
 		headerEl.createEl("bdi", { text: cleanDevice, attr: { dir: "auto" } });
 	}
 	if (!text.length) {
-		sideEl.createEl("div", { text: "Deleted", cls: "setting-item-description" });
+		sideEl.createDiv({ text: "Deleted", cls: "setting-item-description" });
 		return;
 	}
-	sideEl.createEl("div", {
+	sideEl.createDiv({
 		text,
 		cls: "ownsync-shown",
 		attr: { dir: "auto", role: "region", "aria-label": cleanDevice ? `${role} (${cleanDevice})` : role },
@@ -80,7 +80,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 		cls: "ownsync-resolve",
 		attr: { "aria-label": "Conflicted note parts" },
 	});
-	const statusEl = rootEl.createEl("div", {
+	const statusEl = rootEl.createDiv({
 		attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" },
 	});
 	const toggleBtn = rootEl.createEl("button", {
@@ -88,7 +88,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 	});
 	const toggleIcon = toggleBtn.createSpan();
 	const toggleLabel = toggleBtn.createSpan();
-	const bodyEl = rootEl.createEl("div");
+	const bodyEl = rootEl.createDiv();
 
 	const draw = () => {
 		const items = flow.items;
@@ -109,7 +109,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 			if (!expanded) return;
 			for (let i = 0; i < items.length; i++) {
 				const part = items[i]!;
-				const partEl = bodyEl.createEl("div");
+				const partEl = bodyEl.createDiv();
 				new Setting(partEl).setName(partHeading(i, items.length, part.line)).setHeading();
 				renderSide(partEl, "Mine", part.mine, part.mineDevice);
 				renderSide(partEl, "Theirs", part.theirs, part.theirsDevice);

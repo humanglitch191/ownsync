@@ -37,10 +37,16 @@ function parse(v: Uint8Array) {
     try { return JSON.parse(utf8.decode(v)); }
     catch { throw Error("Invalid sealed document format"); }
 }
+const invalidPathCharacters = new RegExp(`[<>:"|?*${String.fromCharCode(0)}-${String.fromCharCode(31)}]|[. ]$`);
+
+export function hasInvalidPathCharacters(part: string): boolean {
+    return invalidPathCharacters.test(part);
+}
+
 export class InvalidPath extends Error {}
 export function checkPath(path: unknown): asserts path is string {
     if (!visiblePath(path) || text.encode(path).length>4095 || path.split("/").some(part=>
-        text.encode(part).length>255 || /[<>:"|?*\x00-\x1f]|[. ]$/.test(part) ||
+        text.encode(part).length>255 || hasInvalidPathCharacters(part) ||
         /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))
         throw new InvalidPath("Invalid vault path");
 }

@@ -37,7 +37,7 @@ type Shape = { readonly [field: string]: Field | Shape | readonly [Shape] };
 type Value<F> = F extends "id" | "tag" | "text" ? string : F extends "uint" ? number : F extends "bool" | "putFlags" ? boolean :
 	F extends "currentHead" ? Head | null : F extends "blob" ? Uint8Array : F extends "refs" ? Pointer[] : F extends "tags" ? string[] :
 	F extends readonly [infer S] ? ItemList<Value<S>> : F extends Shape ? { -readonly [K in keyof F]: Value<F[K]> } : never;
-type Frames<T extends Record<string, Shape>> = { [K in keyof T]: { t: K } & Value<T[K]> & (T[K] extends {deleted: "putFlags"} ? {hold: boolean} : {}) }[keyof T];
+type Frames<T extends Record<string, Shape>> = { [K in keyof T]: { t: K } & Value<T[K]> & (T[K] extends {deleted: "putFlags"} ? {hold: boolean} : unknown) }[keyof T];
 
 const content = { head: "blob", chunks: "tags" } as const;
 const key = { rev: "uint", n: "uint" } as const;

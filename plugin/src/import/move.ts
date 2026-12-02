@@ -46,7 +46,6 @@ export interface MovePort {
     // and a verified backup and membership. Local edits can still be pending.
     snapshot(status:MoveStatus,backup:string):Promise<Snapshot>;
 }
-const position = (s:Position):Position => ({docs:s.docs,files:s.files,membership:s.membership});
 const equal = (a:Position,b:Position) => a.docs===b.docs && a.files===b.files && a.membership===b.membership;
 function binding(generation:number) { return P.sha256(utf8.encode(JSON.stringify(['ownsync/move/grant',generation]))) }
 async function members(keys:VaultKeys,generation:number,pos:Position) {
@@ -137,7 +136,9 @@ export async function driveMove(port:MovePort):Promise<string> {
     }
     if(s.engine)return published(s);
     if(s.phase==='cancelled') {
-        while((await port.send(JSON.stringify({op:'reclaim',generation:s.generation})) as MoveStatus & {more?:boolean}).more){}
+        while((await port.send(JSON.stringify({op:'reclaim',generation:s.generation})) as MoveStatus & {more?:boolean}).more){
+            // Keep reclaiming batches until the Worker has no more.
+        }
         await port.journal.clear();return 'Move cancelled. Your vault can sync again.';
     }
     if(s.phase==='idle' && j && j.generation!==s.generation+1){await port.journal.clear();return 'Move cancelled.'}

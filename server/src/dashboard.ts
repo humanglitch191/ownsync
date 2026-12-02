@@ -271,12 +271,11 @@ export class Dashboard {
 		return fail(404, "not found");
 	}
 
-	/** The newest Ownsync release, asked of GitHub at most twice a day; null if it can't be told. */
 	/** The newest Ownsync release, looked up at most every 12 hours. */
 	async latest(): Promise<string | null> {
 		const row = this.sql.exec<{ version: string; checked: number }>("SELECT version, checked FROM latest").toArray()[0];
 		if (row && Date.now() - row.checked < LATEST_MS) return row.version || null;
-		const version = await fetch("https://api.github.com/repos/humanglitch191/ownsync/releases/latest", { headers: { "user-agent": "ownsync-server", accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(3000) })
+		const version = await self.fetch("https://api.github.com/repos/humanglitch191/ownsync/releases/latest", { headers: { "user-agent": "ownsync-server", accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(3000) })
 			.then(async (r) => (r.ok ? String(((await r.json()) as { tag_name?: string }).tag_name ?? "") : ""), () => "");
 		this.sql.exec("INSERT OR REPLACE INTO latest (id, version, checked) VALUES (0, ?, ?)", /^\d+\.\d+\.\d+$/.test(version) ? version : (row?.version ?? ""), Date.now());
 		return (/^\d+\.\d+\.\d+$/.test(version) ? version : row?.version) || null;

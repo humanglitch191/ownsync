@@ -32,7 +32,9 @@ export function moveEndpoint(host:string,keys:VaultKeys,post:MoveHost['post']) {
         const r=await post(url,P.concat(await keys.token(),new TextEncoder().encode(body)));
         if(r.status!==200){
             let message='Move request failed ('+r.status+').';
-            try{message=JSON.parse(new TextDecoder().decode(r.bytes)).error??message}catch{}
+            try{message=JSON.parse(new TextDecoder().decode(r.bytes)).error??message}catch{
+                // Keep the status-based message when the response is not JSON.
+            }
             throw Error(message);
         }
         return r.bytes;

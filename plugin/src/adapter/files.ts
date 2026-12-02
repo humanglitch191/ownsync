@@ -15,12 +15,14 @@ export function failed(error:unknown,writing:boolean):Install {
 const usable=(ino:bigint)=>ino!==BigInt(0)&&BigInt.asIntN(64,ino)!==BigInt(-1);
 
 function desktopFile(adapter:FileSystemAdapter,path:string){
-    const fs:typeof import('node:fs')=require('node:fs');
+    if(!Platform.isDesktopApp)throw Error('Desktop file access unavailable');
+    const fs=window.require('node:fs') as typeof import('node:fs');
+    const nodePath=window.require('node:path') as typeof import('node:path');
     const parts=path.split('/');
     let full=adapter.getBasePath();
     for(const [i,part] of parts.entries()){
         if(!part||part==='.'||part==='..'||/[\\:\0]/.test(part))throw Error('Invalid vault path');
-        full=require('node:path').join(full,part);
+        full=nodePath.join(full,part);
         const stat=fs.lstatSync(full,{bigint:true});
         if(i===parts.length-1&&stat.isFile())return {fs,full,stat,adapter};
         if(!stat.isDirectory())throw Error('Link or special file');

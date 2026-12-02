@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createJiti} from 'jiti';
@@ -35,6 +36,7 @@ function phone(){
     return {app,adapter,vault,workspace,writes,files:new Files(app),set:(b?:ArrayBuffer)=>{bytes=b}};
 }
 function desktop(p:ReturnType<typeof phone>,t:import('node:test').TestContext){
+    Object.assign(globalThis, {window: {require: createRequire(import.meta.url)}});
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ownsync-compare-'));
     fs.writeFileSync(path.join(dir,file.path),'outside');
     Object.setPrototypeOf(p.adapter,FileSystemAdapter.prototype);
@@ -98,6 +100,7 @@ test('failed note write and read-back failure keep the core intent pending',asyn
     assert.equal((await p.files.attachment(file,text.encode('old'),text.encode('new'))).kind,'unfinished');
 });
 test('desktop descriptor must match the regular file checked by lstat',async t=>{
+    Object.assign(globalThis, {window: {require: createRequire(import.meta.url)}});
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ownsync-handle-'));
     try{
         for(const n of ['p','other'])fs.writeFileSync(path.join(dir,n),'old');

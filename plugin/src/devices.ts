@@ -5,7 +5,7 @@
 import { type App, MarkdownView, Modal, Platform, Setting } from "obsidian";
 import { say } from "./notice";
 import { decodeRecoveryCode, hex, openRecoveryPrivate, randomBytes } from "../../protocol/ownsync";
-import { type Candidate, type KeyState, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
+import { type KeyState, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
 import { isAllowedHost, trimHost } from "./links";
 import type { Status } from "./engine/client/connection";
 import type { ClientDatabase } from "./engine/client/database";
@@ -161,18 +161,6 @@ export class RecoverModal extends Modal {
 		this.contentEl.empty();
 	}
 }
-
-// Sync stays paused until the user picks: no device can tell which change is theirs.
-export const chooseFork = guarded(async (host: DevicesHost) => {
-	const s = host.session, fork = s?.keys.state.fork;
-	if (!s || !fork) return;
-	const describe = (c: Candidate, i: number) => `${i + 1}: by ${shortId(c.senderId)}, ${[...c.added.map((id) => `adds ${shortId(id)}`), ...c.removed.map((id) => `removes ${shortId(id)}`)].join(", ")}.`;
-	const text = `Two devices changed the device list at the same moment. ${fork.map(describe).join(" ")} Keep the change you made; then remove the device that made the other one if you don't recognise it.`;
-	const i = await ask(host.app, "Competing changes to the device list", text, fork.map((_, i) => `Keep ${i + 1}`));
-	if (i < 0) return;
-	await s.keys.choose(fork[i]!);
-	await s.transport.connect();
-});
 
 /** The external writer creates a fresh file for every call, including versions sharing a path. */
 export async function exportRemovedNotes(app: App, keys: VaultKeys, db: ClientDatabase,

@@ -41,15 +41,15 @@ const FADE = 5000;
 const LIMIT = 500;
 const defaultClock: LiveClock = {
 	now: () => Date.now(),
-	setTimeout: (fn, ms) => setTimeout(fn, ms),
-	clearTimeout: id => clearTimeout(id as ReturnType<typeof setTimeout>),
+	setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+	clearTimeout: id => window.clearTimeout(id as number),
 };
 
 const validOffset = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const validRev = (value: unknown): value is LiveRev =>
 	typeof value === "string" ? value.length > 0 : Number.isSafeInteger(value);
 
-export function createLiveSession(session: string = globalThis.crypto.randomUUID()): LiveSession {
+export function createLiveSession(session: string = crypto.randomUUID()): LiveSession {
 	let n = 0;
 	return { session, nextN: () => ++n };
 }
@@ -59,13 +59,23 @@ export const remoteChangeAnnotation = Annotation.define<boolean>();
 
 function limitedInsert(text: string): string | null {
 	let count = 0;
-	for (const _ of text) if (++count > LIMIT) return null;
+	const characters = text[Symbol.iterator]();
+	while (!characters.next().done) if (++count > LIMIT) return null;
 	return text;
 }
 
+const unsafeLiveCharacters = new RegExp(
+	String.raw`[${String.fromCharCode(0)}-${String.fromCharCode(8)}\v\f${String.fromCharCode(14)}-${String.fromCharCode(31)}\x7f-\x9f\p{Cs}]|(?![\u200C\u200D])\p{Cf}`,
+	"gu",
+);
+
+export function stripUnsafeLiveCharacters(text: string): string {
+	return text.replace(unsafeLiveCharacters, "");
+}
+
 function cleanInsert(text: string): string | null {
-	return limitedInsert(text)?.replace(/\r\n?|[\u2028\u2029]/g, "\n")
-		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Cs}]|(?![\u200C\u200D])\p{Cf}/gu, "") ?? null;
+	const limited = limitedInsert(text);
+	return limited === null ? null : stripUnsafeLiveCharacters(limited.replace(/\r\n?|[\u2028\u2029]/g, "\n"));
 }
 
 function splitsPair(doc: Text, pos: number): boolean {
