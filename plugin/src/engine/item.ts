@@ -84,6 +84,12 @@ export interface State<B extends Header, C> {
     notices?: Notice[];
     writer: string;
 }
+// A tombstone's base name is historical. A pending delete claims no path.
+export function storedPath<B extends Header,C>(state:State<B,C>):string|null {
+    if(state.placement)return state.placement.path;
+    if(state.intent && !state.intent.installed)return state.previousPath??null;
+    return state.base.deleted?null:state.base.path;
+}
 export interface Store<B extends Header, C> {
     read(): Readonly<State<B, C>>;
     transaction(change: (draft: State<B, C>) => void): void;

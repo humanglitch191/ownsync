@@ -7,7 +7,7 @@ import {VaultClient,type VaultAdapter} from './engine/client/vault';
 import {publishInventory} from './engine/client/inventory';
 import {ClientDatabase} from './engine/client/database';
 import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type Attachment} from './engine/client/seal';
-import type {Projection,State} from './engine/item';
+import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
 import {noteEditors,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
@@ -58,6 +58,7 @@ export class VaultSession extends Component {
                 }
             },
             attach:(head,_read,stored,lock)=>this.attach(head,stored,lock),
+            pathExists:path=>this.app.vault.adapter.exists(path),
             readAttachment:async ref=>{
                 for(const loc of this.paths.values()){
                     if(!loc.path||!loc.disk||!equal(loc.disk,ref))continue;
@@ -120,9 +121,9 @@ export class VaultSession extends Component {
         const waiting:WaitingItem[]=[];
         for(const f of this.app.vault.getFiles()){
             const path=f.path;
-            if(this.itemAt(path)||!this.included(path))continue;
+            if(this.itemAt(path)||!this.included(path)||this.limits?.attachments===false && f.extension.toLowerCase()!=='md')continue;
             if(!validVaultPath(path))waiting.push({id:path,name:path,sinceLabel:'',reason:'unsupported name'});
-            else if(this.limits?.attachments!==false){
+            else {
                 const detail=this.localLimit(f);
                 if(detail)waiting.push({id:path,name:path,sinceLabel:'',reason:'too large',detail});
             }
@@ -193,11 +194,8 @@ export class VaultSession extends Component {
     private async attach(h:Opened,stored?:State<Opened,Value>,owner?:symbol){
         this.checkAttachment(h.kind,typeof h.content==='object' && h.content?h.content.size:0);
         const q=stored?.intent;
-        // A deleted head retains its name for History. Only a placement or an
-        // unfinished projection can still associate it with a local file.
-        let path=stored ? stored.placement?.path??(q&&!q.installed?stored.previousPath:stored.base.deleted?null:stored.base.path)
-            : h.rev===0?h.path:null;
-        if(stored && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
+        let path=stored?storedPath(stored):h.rev===0?h.path:null;
+        if(stored && !stored.placement?.deleted && !stored.placement?.revival && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
             const dest=await this.read(q.base.path,h.kind,owner,q.target);
             if(dest!==undefined && equal(dest,q.target))path=q.base.path;
         }
@@ -222,7 +220,7 @@ export class VaultSession extends Component {
         const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
             conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal);
         const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
-        return {disk,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
+        return {disk,path:loc.path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
             typeof b==='string'&&typeof m==='string'&&typeof r==='string'?markdownStrategy(b,m,r):keepBoth(b,m,r)};
     }
     private async write(loc:Location,q:Projection<Opened,Value>):Promise<Install>{

@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import {VaultClient} from '../../src/engine/client/vault';
+import {storedPath} from '../../src/engine/item';
 import {ClientDatabase} from '../../src/engine/client/database';
 import type {VaultKeys} from '../../src/keys';
 import type {TFile} from 'obsidian';
@@ -133,10 +134,11 @@ test('startup detaches a false moved revival from the recreated note and preserv
         const putHead={...deleted,rev:3,op:'6'.repeat(32),deleted:false,deletedFrom:undefined,content:'unsent edit'};
         const seed=async(row:unknown,head:Opened)=>db.update('item/'+JSON.stringify([head.vault,head.item,head.incarnation]),()=>({put:row,result:undefined}));
         await seed({base,pins:[],writer:'device'},base);
-        await seed({base:deleted,pins:[],writer:'device',textBeforeDelete:'deleted original',disk:'replacement',mine:'unsent edit',
+        await seed({base:deleted,pins:[],writer:'device',textBeforeDelete:'deleted original',disk:'replacement',mine:'replacement',
             placement:{path:h.path,id:'move revival',shown:'replacement',basis:deleted.op,revival:true,deleted:false},
-            intent:{base:deleted,installed:false,target:'private projection',sample:{value:'replacement',generation:0,diskGeneration:0}},
-            attempts:[{sending:true,mine:'unsent edit',wish:'move revival',put:{head:putHead,keep:[]}}]},deleted);
+            replacement:{id:'stale replacement',release:[]},
+            attempts:[{sending:true,mine:'unsent edit',wish:'move revival',put:{head:putHead,
+                keep:[{...putHead,op:'7'.repeat(32),content:'already pinned'}]}}]},deleted);
 
         await client.openKnown();
 
@@ -145,8 +147,8 @@ test('startup detaches a false moved revival from the recreated note and preserv
         const state=await (await client.item(old)).state();
         assert.deepEqual(state.base,deleted);
         assert.equal(state.textBeforeDelete,'deleted original');
-        for(const field of ['placement','intent','attempts','disk','mine'] as const)assert.equal(state[field],undefined,field);
-        assert.deepEqual(state.pins.map(pin=>pin.content).sort(),['private projection','unsent edit']);
+        for(const field of ['placement','intent','attempts','disk','mine','replacement'] as const)assert.equal(state[field],undefined,field);
+        assert.deepEqual(state.pins.map(pin=>pin.content).sort(),['already pinned','unsent edit']);
         assert.equal((await (await client.item(live)).state()).base.content,'replacement');
     }
 });
@@ -182,4 +184,67 @@ test('startup restores only a missing moved path with an exact published conflic
         assert.equal(disk.get(path),matches?'replacement':undefined);
         assert.equal(disk.get(copyPath),copyText);
     }
+});
+
+
+for(const ownerChange of ['none','rename','delete'] as const)
+test('offline restore survives startup with an owner pending '+ownerChange,async t=>{
+    const db=new ClientDatabase(crypto.randomUUID());t.after(()=>db.close());
+    const raw=new Uint8Array(32),keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>raw,state:{}} as unknown as VaultKeys;
+    const paths=new Map<string,string>();
+    const makeClient=()=>new VaultClient('',keys,db,{
+        status(){},problem:(_,e)=>assert.fail(String(e)),
+        async attach(h,_read,stored){
+            const path=stored?storedPath(stored):null;
+            if(path){assert.ok(!paths.has(path));paths.set(path,h.item)}
+            return {disk:undefined,merge:(_,mine)=>({value:mine,hunks:[]}),
+                adapter:{sample:()=>({value:'',generation:0,diskGeneration:0}),prepare(){},alternatePath:()=>path!,install:()=> 'blocked'}};
+        }
+    },'desktop',new OpenBudget(4096));
+    const path='Recreated.md',inc='3'.repeat(32),old='1'.repeat(32),other='2'.repeat(32);
+    const first=makeClient();
+    const deleted={...first['initial'](old,inc,'note'),rev:2,op:'4'.repeat(32),path,deleted:true,deletedFrom:1};
+    const live={...deleted,item:other,rev:1,op:'5'.repeat(32),deleted:false,deletedFrom:undefined,content:'owner text'};
+    const seed=async(head:Opened,extra={})=>db.update('item/'+JSON.stringify([head.vault,head.item,head.incarnation]),
+        ()=>({put:{base:head,pins:[],writer:'device',...extra},result:undefined}));
+    await seed(deleted);
+    await first.openKnown();
+    const offline=await first.item(old);
+    assert.equal(await offline.replace('restored while offline',offline.sample(),deleted.op,[{rev:2,n:1}]),true);
+    const prior=await offline.state();
+    assert.equal(prior.placement?.path,path);
+    await seed(live,ownerChange==='none'?{}:{
+        placement:{id:'owner change',path:ownerChange==='rename'?'Renamed.md':null,
+            deleted:ownerChange==='delete',shown:'owner text'}
+    });
+    paths.clear();
+    const restarted=makeClient();
+    await restarted.openKnown();
+
+    const restored=await restarted.item(old),state=await restored.state();
+    assert.equal(state.placement?.path,ownerChange==='none'?'Recreated (conflict 111111).md':path);
+    assert.equal(state.placement?.revival,true);
+    assert.equal(state.mine,'restored while offline');
+    assert.deepEqual(state.replacement,prior.replacement,'the restore still owns its protected-version release');
+    assert.equal(state.notices?.[0]?.type,ownerChange==='none'?'name-taken':undefined);
+    if(ownerChange==='none'){
+        assert.notEqual(state.placement?.id,prior.placement?.id);
+        assert.equal(paths.get(path),other);
+        assert.equal(paths.get(state.placement!.path!),old);
+        assert.equal(state.notices?.[0]?.path,path);
+    }else assert.equal(paths.get(path),old);
+    restarted['link'].canWrite=()=>true;
+    await restored.freeze();
+    const pending=await restored.enqueue();
+    assert.equal(pending?.head.content,'restored while offline');
+    assert.deepEqual(pending?.release,[{rev:2,n:1}]);
+});
+
+test('unsupported attachment names are omitted from Status when attachments are off',()=>{
+    const {host}=fixture('note',encode('note'));
+    host['app'].vault.getFiles=()=>[
+        {path:'What?.md',extension:'md'}, {path:'What?.bin',extension:'bin'}
+    ] as TFile[];
+    Object.assign(host,{limits:{attachments:false,maxBytes:4096}});
+    assert.deepEqual(host.localWaiting().map(row=>row.name),['What?.md']);
 });

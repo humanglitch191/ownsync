@@ -6,7 +6,7 @@ import type {VaultKeys} from '../keys';
 import {writeReturningBackup,type LegacyPrivateSource} from './backup';
 import type {BackupDestination} from './writer';
 import {openDevice} from './store';
-import {inspectNote} from './file';
+import {foldPath,inspectNote} from './file';
 import {planAttachment} from './attachment';
 import {memberProof,unbase64,type MoveStatus} from './move';
 import {noteText} from './yState';
@@ -69,7 +69,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             if(key.startsWith('table/legacy/'))files.add(key.slice(13));
         }
         const liveNotePaths=new Set<string>();
-        for(const record of records.values())if(record.kind==='note' && record.row.deleted===null)liveNotePaths.add(record.row.path);
+        for(const record of records.values())if(record.kind==='note' && record.row.deleted===null)liveNotePaths.add(foldPath(record.row.path));
         const remaining=new Map((await source.files.list()).filter(f=>{
             if(validVaultPath(f.path))return true;
             source.leftInPlace?.(f.path);return false;
@@ -84,8 +84,8 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             const path=n.entry?.diskPath??n.oldMeta?.diskPath??n.entry?.row?.path;
             // A settled local deletion can retain its old path in the row and baseline.
             // The frozen live note, not that tombstone, owns any file now at that name.
-            const reusedPath=cut?.deleted && n.entry?.row?.deleted!=null && liveNotePaths.has(cut.path)?cut.path:undefined;
-            const views=[...editors.values()].filter(e=>e.path===path && e.path!==reusedPath);
+            const reusedPath=cut?.deleted && n.entry?.row?.deleted!=null && liveNotePaths.has(foldPath(cut.path))?cut.path:undefined;
+            const views=[...editors.values()].filter(e=>e.path===path && (reusedPath===undefined || foldPath(e.path)!==foldPath(reusedPath)));
             const endpoints=[path,n.entry?.basePath,n.entry?.change?.path,n.intendedWrite?.path,n.intendedWrite?.kind==='move'?n.intendedWrite.from:undefined];
             if([path,n.entry?.change?.path,n.entry?.inFlight?.change?.path,n.intendedWrite?.path,n.entry?.row?.path].some(p=>p!==undefined && !validVaultPath(p)))continue;
             const oversized=endpoints.find(p=>p && (remaining.get(p)?.size??0)>(source.snapshotJsonLimit??Infinity)), e=n.entry;
@@ -96,7 +96,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             if(oversized)continue;
             const plan=await inspectNote(n,source.files,cut,views.map(e=>e.text),reusedPath);
             const restorePath=plan.placementPlan.kind==='restore'?plan.placementPlan.path:undefined;
-            if(reusedPath && (restorePath===reusedPath || restorePath===undefined && plan.action.kind==='edit' && plan.action.revive)){
+            if(reusedPath && (restorePath!==undefined && foldPath(restorePath)===foldPath(reusedPath) || restorePath===undefined && plan.action.kind==='edit' && plan.action.revive)){
                 const texts=plan.action.kind==='edit'?[plan.action.text]:
                     plan.action.kind==='no provable base: clash copy'?plan.action.texts:
                     plan.localText===undefined?[]:[plan.localText];

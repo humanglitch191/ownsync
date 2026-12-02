@@ -2,7 +2,7 @@ import {snapshotPages,snapshotPageCapacity,SNAPSHOT_PAGE_REFS} from "../../../..
 import type {Head,ItemClientFrame,ItemServerFrame,VersionKey} from "../../../../server/src/itemsCodec";
 import type {VaultKeys} from "../../keys";
 import type {Status} from "./connection";
-import {FlushClock,resolveRange,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
+import {FlushClock,resolveRange,storedPath,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
 import {EngineConnection,type ConnectionSink} from "./connection";
 import {InventorySocket} from "./inventorySocket.ts";
 import {MissingOpening,readInventory} from "./inventory";
@@ -28,10 +28,11 @@ export interface VaultAdapter {
     // An unavailable observation rejects and is retried. Empty text is an actual observation.
     publishInventory?(prefix:string,signal:AbortSignal):Promise<void>;
     accept?(head:Opened):void;
+    pathExists?(path:string):Promise<boolean>;
     committed?(item:string,error?:unknown):void;
     presented?(item:string,local:Local):Promise<void>;
     readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
-    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
     relay?(item:string,value:unknown,delivery:{session:string;order:number;expires:number}):void;
@@ -192,7 +193,7 @@ export class VaultClient {
         return {vault:this.codec.vault,item:itemPart(item),incarnation:itemPart(incarnation),kind,
             version:1,rev:0,epoch:this.keys.epoch,op:"0".repeat(32),path:null,deleted:true,last:{},content:null};
     }
-    private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>):Promise<Local> {
+    private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>,attached?:(path:string|null)=>void):Promise<Local> {
         const known=this.sessions.get(h.item);
         if(known)return known;
         const pending=(async()=>{
@@ -209,6 +210,7 @@ export class VaultClient {
                 const disk=parts.join();
                 if(disk!==undefined)return {base:h,disk};
             }).catch(error=>{parts.unbind?.();throw error});
+            if(parts.path!==undefined)attached?.(parts.path);
             if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
             return local;
         })();
@@ -262,16 +264,18 @@ export class VaultClient {
                 const stored=await this.storedState(item,key);
                 if(!stored)return;
                 const {base}=stored;
-                if(base.kind==='note' && base.path){
-                    if(this.samePathRevival(stored)){pending.push([base.path,key]);return}
-                    if(!base.deleted){
-                        live.set(base.path,key);
-                        const original=base.path.replace(new RegExp(' \\(conflict '+item.slice(0,6)+'\\)(?=\\.[^./]+$)'), '');
-                        if(original!==base.path && conflictName(original,item)===base.path)displaced.set(original,key);
+                if(this.samePathRevival(stored) && base.path){pending.push([base.path,key]);return}
+                if(base.path!==null)checkPath(base.path);
+                // Attachment can confirm that an interrupted projection already landed.
+                let path=storedPath(stored);
+                await this.open(base,undefined,stored,value=>{path=value});
+                if(path){
+                    live.set(path,key);
+                    if(base.kind==='note' && path===base.path && !base.deleted){
+                        const original=path.replace(/ \(conflict [0-9a-f]{6}\)(?=\.[^./]+$)/, '');
+                        if(original!==path && conflictName(original,item)===path)displaced.set(original,key);
                     }
                 }
-                if(base.path!==null)checkPath(base.path);
-                await this.open(base,undefined,stored);
             });
         }
         for(const [path,key] of pending){
@@ -280,9 +284,17 @@ export class VaultClient {
                 const owner=live.get(path);
                 if(owner){
                     const liveBase=(await this.storedState('',owner))?.base;
-                    if(liveBase && !liveBase.deleted)await this.separateRevival(key,liveBase.content);
+                    if(liveBase){
+                        let alternate=conflictName(path,item);
+                        while(live.has(alternate) || await this.adapter.pathExists?.(alternate))alternate=conflictName(path,fresh());
+                        await this.separateRevival(key,liveBase.content,alternate);
+                    }
                 }
-                await this.storedItem(item,key);
+                const local=await this.storedItem(item,key);
+                if(local){
+                    const attached=storedPath(await local.state());
+                    if(attached)live.set(attached,key);
+                }
             });
         }
         for(const [path,copyKey] of displaced){
@@ -308,11 +320,17 @@ export class VaultClient {
         return s.base.kind==='note' && s.base.deleted && !!s.base.path && s.placement?.revival===true &&
             s.placement.path===s.base.path;
     }
-    private separateRevival(key:string,live:Value|null){
+    private separateRevival(key:string,live:Value|null,alternate:string){
         return this.db.update<State<Opened,Value>,void>(key,s=>{
             if(!s || !this.samePathRevival(s))return {result:undefined};
             const keep=(p:Opened)=>{if(!s.pins.some(old=>old.op===p.op))s.pins.push(p)};
-            const texts=[s.mine,s.disk,s.placement?.shown,s.intent?.target,s.intent?.sample.value];
+            const wish=s.placement!;
+            // The old mover seeded the live file as both the tombstone's disk and
+            // shown text, with a basis. Item.revive() creates no such basis.
+            const duplicate=wish.basis===s.base.op && typeof live==='string' && s.disk===live &&
+                wish.shown===live && (s.mine===undefined || s.mine===live) && !s.intent && !s.replacement?.release.length;
+            const target=s.mine??s.intent?.target??wish.shown;
+            const texts=[s.mine,s.disk,wish.shown,s.intent?.target,s.intent?.sample.value];
             for(const attempt of s.attempts??[]){
                 for(const pin of attempt.put.keep)keep(pin);
                 texts.push(attempt.mine,attempt.put.head.content??undefined);
@@ -320,11 +338,19 @@ export class VaultClient {
             // Keep independent private text in History, as move replay does.
             // Text already held by the live item needs no extra copy.
             for(const value of texts){
-                if(typeof value==='string' && value!==live && !s.pins.some(pin=>pin.content===value))
+                if(typeof value==='string' && value!==live && (duplicate || value!==target) && !s.pins.some(pin=>pin.content===value))
                     keep({...s.base,op:fresh(),deleted:false,deletedFrom:undefined,content:value});
             }
-            delete s.placement;delete s.intent;delete s.previousPath;
-            delete s.disk;delete s.mine;delete s.dirty;delete s.attempts;
+            delete s.previousPath;delete s.disk;delete s.attempts;
+            if(duplicate){
+                delete s.placement;delete s.intent;delete s.mine;delete s.dirty;
+                delete s.replacement; // There are no protected-version releases to carry.
+            }else{
+                s.placement={...wish,id:fresh(),path:alternate,shown:target};
+                s.mine=target;
+                (s.notices??=[]).push({type:'name-taken',op:wish.id,item:s.base.item,
+                    device:this.display,path:s.base.path,rev:s.base.rev});
+            }
             return {put:s,result:undefined};
         });
     }
