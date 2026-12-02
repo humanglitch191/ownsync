@@ -360,3 +360,14 @@ test('an older read completing after another writer failed cannot clear its miss
     release();assert.equal((await delayed).kind,'changed');
     assert.equal(await inspectPath(p.app.vault.adapter,file.path),'missing-after-write');
 });
+
+for(const type of ['backlink','outgoing-link','outline'])
+test('a '+type+' pane still pointing to a closed note does not block its guarded disk projection',async()=>{
+    const p=phone();
+    p.workspace.iterateAllLeaves=visit=>visit({
+        view:{containerEl:{ownerDocument:p.workspace.rootSplit.doc}},
+        getViewState:()=>({type,state:{file:file.path}})
+    });
+    assert.equal((await p.files.note(file,'old','remote')).kind,'installed');
+    assert.equal(decode(await p.adapter.readBinary(file.path)),'remote');
+});

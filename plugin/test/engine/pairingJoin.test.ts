@@ -21,7 +21,7 @@ function fixture(content:Value,bytes:Uint8Array,budget=1000){
     const note=typeof content==='string',path=note?'same.md':'same.bin';
     const head={rev:1,deleted:false,kind:note?'note':'attachment',path,content} as Opened;
     const file={path,extension:note?'md':'bin',stat:{mtime:1,size:bytes.length}};
-    const paths=new Map(),editors:{view:object}[]=[],doc={querySelectorAll:()=>[]};
+    const paths=new Map(),editors:{view:object;getViewState():{type:string;state:{file:string}}}[]=[],doc={querySelectorAll:()=>[]};
     let reads=0,mtime=file.stat.mtime,afterRead=()=>{};
     const session=Object.assign(Object.create(VaultSession.prototype),{
         joining:true,paths,budget:new OpenBudget(budget),
@@ -34,7 +34,7 @@ function fixture(content:Value,bytes:Uint8Array,budget=1000){
     function editor(text:string){
         const state={doc:{toString:()=>text}};
         const view=Object.assign(new MarkdownView(),{file,containerEl:{ownerDocument:doc},getMode:()=> 'source',editor:{cm:{state}}});
-        editors.push({view});
+        editors.push({view,getViewState:()=>({type:'markdown',state:{file:path}})});
         return (changed:string)=>{text=changed};
     }
     return {host:session as unknown as InstanceType<typeof VaultSession>,file,candidate:()=>session.joinCandidate(head,loc),editor,loc,paths,path,reads:()=>reads,
@@ -247,4 +247,28 @@ test('unsupported attachment names are omitted from Status when attachments are 
     ] as TFile[];
     Object.assign(host,{limits:{attachments:false,maxBytes:4096}});
     assert.deepEqual(host.localWaiting().map(row=>row.name),['What?.md']);
+});
+
+
+for(const [target,editor,operation,expected] of [
+    ['accepted','accepted','changed','installed'],
+    ['accepted','accepted','installed','installed'],
+    ['different','accepted','changed','changed'],
+    ['accepted','typed while opening','changed','changed']
+] as const)
+test('closed-note projection '+operation+' with target '+target+' and editor '+editor,async()=>{
+    const h=fixture('accepted',encode('accepted'));
+    const loc={item:'item',inc:'inc',kind:'note',path:h.path,disk:'accepted',generation:0,diskGeneration:0};
+    h.paths.set(h.path,loc);
+    h.host['app'].workspace.getLeavesOfType=()=>[];
+    Object.assign(h.host['files'],{note:async()=>{
+        h.editor(editor);
+        return {kind:operation};
+    }});
+    const result=await h.host['write'](loc,{
+        sample:{value:'accepted',generation:0,diskGeneration:0},
+        base:{path:h.path,deleted:false} as Opened,target,installed:false
+    });
+    assert.equal(result.kind,expected);
+    assert.equal(loc.diskGeneration,expected==='installed'?0:1);
 });

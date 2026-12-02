@@ -13,7 +13,9 @@ export function hasOpenNote(app:App,path:string){
         const view=leaf.view;
         docs.add(view.containerEl.ownerDocument);
         const state=leaf.getViewState();
-        if(state.state?.file!==path&&(view as MarkdownView).file?.path!==path)return;
+        // Context panes retain the last note's name after its editor closes.
+        const context=state.type==='backlink'||state.type==='outgoing-link'||state.type==='outline';
+        if((context||state.state?.file!==path)&&(view as MarkdownView).file?.path!==path)return;
         if(state.type==='markdown'&&leaf.isDeferred&&!(view instanceof MarkdownView))deferred=true;
         else open=true;
     });

@@ -318,8 +318,19 @@ export class VaultSession extends Component {
                 return this.files.attachment(file!,before,after);
             });
         }else throw Error('Item kind changed');
-        if(result.kind==='installed'){loc.disk=q.target;loc.diskGeneration++}
-        if(result.kind==='changed'){loc.disk=await this.read(to,loc.kind);loc.diskGeneration++}
+        const unchangedNote=from===to&&typeof q.target==='string'&&q.target===q.sample.value&&loc.disk===q.target;
+        if(result.kind==='installed'){
+            loc.disk=q.target;
+            if(!unchangedNote)loc.diskGeneration++;
+        }
+        if(result.kind==='changed'){
+            const disk=await this.read(to,loc.kind);
+            // Opening the note can invalidate the closed-note operation even
+            // though the disk and editors already agree. Keep that sample valid.
+            if(unchangedNote && disk===q.target && same())
+                return {kind:'installed'};
+            loc.disk=disk;loc.diskGeneration++;
+        }
         return result;
     }
     private async enroll(file:TFile){
