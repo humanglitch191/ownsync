@@ -101,3 +101,19 @@ test('enrollment rechecks every editor in the first row transaction and retries 
     assert.equal(state.mine,'new!');assert.equal(state.intent,undefined);
     assert.deepEqual(await client.itemIds(),[id]);
 });
+
+test('a moved tombstone can reopen beside a live note with its old name in either order',async()=>{
+    for(const deletedFirst of [true,false]){
+        const h=fixture('current text',encode('current text'));
+        const live={item:'live',kind:'note',rev:1,path:h.path,deleted:false,content:'current text'} as Opened;
+        const deleted={...live,item:'deleted',rev:2,deleted:true,content:null};
+        for(const base of deletedFirst?[deleted,live]:[live,deleted]){
+            const port=await h.host['attach'](base,{base,pins:[],writer:'device'});
+            assert.equal(port.disk,base.deleted?undefined:'current text');
+        }
+        assert.equal(h.reads(),1);
+        assert.equal(h.host.itemAt(h.path),live.item);
+        const other={...live,item:'another live item'};
+        await assert.rejects(h.host['attach'](other,{base:other,pins:[],writer:'device'}),/Occupied path/);
+    }
+});

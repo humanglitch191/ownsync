@@ -186,7 +186,10 @@ export class VaultSession extends Component {
     private async attach(h:Opened,stored?:State<Opened,Value>,owner?:symbol){
         this.checkAttachment(h.kind,typeof h.content==='object' && h.content?h.content.size:0);
         const q=stored?.intent;
-        let path=stored ? (stored.placement?.path??(q&&!q.installed?stored.previousPath:stored.base.path)) : h.rev===0?h.path:null;
+        // A deleted head retains its name for History. Only a placement or an
+        // unfinished projection can still associate it with a local file.
+        let path=stored ? stored.placement?.path??(q&&!q.installed?stored.previousPath:stored.base.deleted?null:stored.base.path)
+            : h.rev===0?h.path:null;
         if(stored && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
             const dest=await this.read(q.base.path,h.kind,owner,q.target);
             if(dest!==undefined && equal(dest,q.target))path=q.base.path;
