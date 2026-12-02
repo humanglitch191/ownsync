@@ -270,3 +270,82 @@ test("changed answer reloads new text with working buttons; errors use formatRes
 	assert.deepEqual(told, ["Part resolved."]);
 	assert.equal(root.children.length, 0);
 });
+
+test("successive remote saves share one answer and a second region keeps its protected copies", async () => {
+	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
+	const mine = "local\nunchanged\nsecond\n";
+	const screen = { value: mine, generation: 0, diskGeneration: 0 };
+	const rows = [
+		{ rev: 8, n: 1, text: "new\nunchanged\nsecond\n", revision: 5 },
+		{ rev: 8, n: 2, text: mine, revision: 5 },
+		{ rev: 7, n: 1, text: "new and longer\nunchanged\nother\n", revision: 4 },
+		{ rev: 7, n: 2, text: mine, revision: 4 },
+	];
+	let listed = rows.slice(2);
+	const releases: string[][] = [];
+	const host = new ClashBanners({} as never, {
+		review: async () => ({ screen, state: { base: { op: "base", content: mine } } }),
+		client: {
+			versions: async () => listed.map(r => ({ ...r, reason: "clash" })),
+			version: async (_: string, k: {rev:number;n:number}) => {
+				const r = rows.find(r => r.rev === k.rev && r.n === k.n)!;
+				return { rev: r.revision, op: "save", last: { remote: "save" }, content: r.text };
+			},
+			resolve: async (_: string, _screen: unknown, _op: string, _range: unknown, _seen: string, _choice: string, slots: {rev:number;n:number}[]) => {
+				releases.push(slots.map(s => s.rev + "/" + s.n));
+				return true;
+			},
+		},
+	} as never, () => true);
+	const stale = (await host.parts("note"))[0]!;
+	listed = rows;
+	assert.equal(await host["answer"]("note", stale, "theirs"), "changed");
+	assert.equal(releases.length, 0);
+	const parts = await host.parts("note");
+	assert.equal(parts.length, 2);
+	assert.equal(parts[0]!.theirs, "new\n");
+	assert.equal(await host["answer"]("note", parts[0]!, "theirs"), "done");
+	assert.deepEqual(releases, [["8/1", "8/2"]]);
+	listed = rows.slice(2);
+	const remaining = await host.parts("note");
+	assert.equal(remaining.length, 1);
+	assert.equal(remaining[0]!.mine, "second\n");
+	assert.equal(await host["answer"]("note", remaining[0]!, "mine"), "done");
+	assert.deepEqual(releases[1], ["7/1", "7/2"]);
+});
+
+test("zero-row cleanup needs accounted-for text and an accepted guarded replacement", async () => {
+	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
+	const mine = "local\n";
+	const screen = { value: mine, generation: 2, diskGeneration: 1 };
+	let theirs = "remote\n", accepted = false;
+	const slots = [1, 2].map(n => ({ rev: 4, n, reason: "clash" }));
+	const calls: unknown[][] = [];
+	const host = new ClashBanners({} as never, {
+		review: async () => ({ screen, state: { base: { op: "head", content: mine } } }),
+		client: {
+			versions: async () => slots,
+			version: async (_: string, k: { n: number }) => ({ content: k.n === 1 ? theirs : mine, last: {} }),
+			replace: async (...args: unknown[]) => { calls.push(args); return accepted; },
+		},
+	} as never, () => true);
+	assert.equal((await host.parts("note")).length, 1); // Only Mine matches.
+	screen.value = "manual edit\n";
+	assert.deepEqual(await host.parts("note"), []); // Neither side matches.
+	assert.deepEqual(calls, []);
+	const group = "note/4/1";
+	host["answered"].set(group, new Set(["0"]));
+	await host.parts("note");
+	assert.deepEqual(calls.pop(), ["note", screen.value, screen, "head", slots]);
+	assert.ok(host["answered"].has(group)); // A stale sample can retry.
+	accepted = true;
+	await host.parts("note");
+	assert.equal(host["answered"].has(group), false);
+	calls.length = 0;
+	theirs = mine;
+	await host.parts("note");
+	assert.deepEqual(calls, []); // Identical old copies absent from the note remain protected.
+	screen.value = mine;
+	assert.deepEqual(await host.parts("note"), []);
+	assert.deepEqual(calls.pop(), ["note", mine, screen, "head", slots]);
+});
