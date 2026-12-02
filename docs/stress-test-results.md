@@ -1,13 +1,24 @@
-# Verification for 0.2.7
+# Stress test and verification results
 
-The final engine passed 359 plugin tests and 126 Worker tests. Both TypeScript checks passed. The release build was checked with an opening allowance and refused to build with it unset.
+**Correctness, 0.2.7.** The final engine passed 359 plugin tests, 126 Worker tests and 16 protocol tests. Both TypeScript checks passed. The release build opens attachments up to 40 MiB and refused to build without an opening allowance set.
 
-## Packaged Obsidian runs
+## Real vaults in real Obsidian
 
-I exercised setup, pairing and closed-file edits in installed Obsidian with a local Worker. Edits made through Obsidian, typing and external writes reached both devices after closing and reopening the vault. Where edits clashed, both texts could be opened.
+I walked through the release build in real Obsidian on two devices against a local Worker:
 
-I also moved a released vault and brought back an offline device. The move resumed after interruptions, including a lost completion reply. The returning device's offline changes arrived, the old note link still opened the note, and both devices continued syncing. A separate offline run launched the installed package without a Worker or development modules in the vault.
+- Setup, pairing and Leave.
+- Moving an existing vault from 0.2.6, including interruptions, a lost completion reply, bringing back an offline device and opening an old note link.
+- 16 everyday cases: an empty note, accents and emoji, renaming and deleting a folder, Windows line endings, both devices typing in the same note, a note deleted on one device and edited on the other, the same name made on both offline, a canvas edited on both, and a rename that only changes capitals.
+- Notes edited with Obsidian closed, and files written by another program, then Status after reopening.
+- Clashes, checking that both texts could be opened.
+- A separate offline run launching the installed package without a Worker or development modules in the vault.
 
-## Model run
+## Two-device model run
 
 A two-device model exercised 20,000 schedules with faults and process stops. In four schedules a word survived only in a kept version. This result is for the model and the scenarios it exercises. The [known limits](DESIGN.md#known-limits) cover cases accepted for this release.
+
+## Not measured yet
+
+- Speed. 0.2.6's timings were for the old engine; 0.2.7 hasn't been timed.
+- A 10,000-note vault in real Obsidian for 0.2.7.
+- Phones, and a deployed Cloudflare Worker over the internet.

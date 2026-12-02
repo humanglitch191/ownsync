@@ -2,9 +2,21 @@
 
 ## Update the Worker first
 
-Sign in to your Worker's dashboard. If it offers **Update**, open the workflow it links to and choose **Run workflow**. You can also open **Actions → Update Ownsync** in the repository created when you deployed your Worker.
+Your Worker updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
 
-The scheduled updater checks that a release is signed, newer and has waited since it was first seen unchanged. Changes flagged by its storage check require a manual run. **Run workflow** skips the wait and still checks the signature. Disable the workflow if you want to decide when to update.
+- it's signed with my release key, which never leaves my laptop. A release from anyone else, or one changed after I signed it, installs nothing, and the run fails so GitHub emails you.
+- it's newer than yours. It never goes back to an older one.
+- it has been out for 3 days. The wait starts when your updater first sees the release, and starts again if the release changes. A newer release doesn't hold up an older one: each waits its own 3 days.
+
+Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, devices and passkeys stay as they are.
+
+**Don't want to wait?** Sign in to your Worker's dashboard. If it offers **Update**, open the workflow it links to and choose **Run workflow**. You can also open **Actions → Update Ownsync → Run workflow** in the repository created when you deployed your Worker. That skips the 3-day wait, never the signature check.
+
+**Updates that change how your Worker stores data** never install on their own. The daily run fails with `"Ownsync x.y.z changes how your Worker stores data; press Run workflow to install it."`, and GitHub emails you. Press **Run workflow** when you're ready.
+
+**To stay on your version,** turn the updater off: **Actions → Update Ownsync → ⋯ → Disable workflow**. Enable it again to catch up.
+
+**Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
 
 Once the Worker is updated, use Obsidian's **Settings → Community plugins → Check for updates**. Updating the Worker alone leaves a 0.2.6 vault in its old format.
 
@@ -18,7 +30,7 @@ Ownsync reads back what it copies and checks it against the inventory. On any de
 
 The archive can include local edits, old History, snapshots and deleted copies. Those copies do not all appear in the new History or snapshot lists. The inventory can record old attachment versions whose bodies were already cleaned up or were too large to fetch on the phone.
 
-The Worker pauses old sync for the final check and switch. Before the switch, the owner can use **Cancel move** in the dashboard's **Storage** page. After the switch, the Worker rejects the old plugin. It may show **offline** until updated. Files and existing note links keep their identity through the move. Existing attachment chunks can stay where they are on the Worker.
+The Worker pauses old sync for the final check and switch. Before the switch, the owner can use **Cancel move** in the dashboard's **Storage** page. After the switch, the Worker rejects the old plugin. A 0.2.6 plugin shows **offline** until updated; updated devices and the dashboard name it when the Worker knows which device stopped syncing, or show the UTC date if an older device tried to connect before identifying itself (dismiss that date warning once until a later UTC date). Files and existing note links keep their identity through the move. Existing attachment chunks can stay where they are on the Worker.
 
 A damaged 0.2.6 record can stop the move on that device. Ownsync shows the note path when it can recover it. Start the move on another caught-up device. If the move pauses for the daily write allowance, resume after midnight UTC. Free up space if the backup cannot fit. If the move needs the contents of a file the phone cannot open, it stops, names the file and tells you to move the vault on a computer first. Then open it on the phone. If a large note is still open with unsaved changes, the message may also tell you to close it.
 

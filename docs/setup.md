@@ -1,20 +1,69 @@
-# Setup and everyday use
+# Setup guide
 
-## Deploy your Worker
+About five minutes, from your browser and Obsidian.
+
+<img src="images/how-it-works.svg" width="720" alt="How Ownsync works">
+
+Your devices encrypt every edit and hold the key. Your Worker, on your own Cloudflare account, only ever relays scrambled data. A one-time QR code carries the key from one device to the next.
+
+## 1. Deploy your Worker
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/humanglitch191/ownsync/tree/release/server)
 
-Sign in to Cloudflare. Choose a setup key when you deploy. Open the address Cloudflare gives you and choose **First time? Use setup key**. Enter the key promptly after deployment and add a passkey. Use that passkey to sign in after setup.
+Press the button and sign in to Cloudflare, or create a free account. Cloudflare asks for a name and a **setup key**: a passphrase of at least 12 characters that isn't easy to guess. A few random words work well. When the deploy finishes, Cloudflare shows your Worker's address, like `https://ownsync.yourname.workers.dev`.
 
-If the setup window expires or you lose your dashboard passkeys, set a new `SETUP_KEY` in your Worker settings and open the dashboard again. Keep your vault recovery kit separately. The dashboard passkey cannot open the vault's files.
+**Your own domain** (optional), like `sync.yourdomain.com`, instead of the `workers.dev` address: do it now, before signing in, because your passkey belongs to the address you create it on. In your Cloudflare dashboard, open **Workers & Pages → ownsync → Settings → Domains & Routes → Add → Custom domain** (the domain's DNS has to be on Cloudflare; it's free). Then set a new `SETUP_KEY` under **Settings → Variables and Secrets**, which restarts the 10 minutes, and open your own domain for the next step.
 
-## Connect and pair
+## 2. Sign in and add a passkey
 
-Install and enable Ownsync in Obsidian. In the Worker dashboard, choose **Connect a vault** and **Open in Obsidian**. You can also paste the dashboard code into Ownsync's setup screen. Confirm the Worker's address and choose whether this device should sync attachments. Press **Connect**. Check the Worker address in **Settings → Ownsync** and only use your own settings. See [Security](security.md#pairing-local-data-and-leave).
+Open the address **within 10 minutes**. Press **First time? Use setup key**, enter it, then create a passkey: your fingerprint, face or device PIN. From then on you sign in with the passkey, and the setup key stops working.
 
-Ownsync offers a recovery kit with your Worker's address, the vault ID and a recovery code. Save it somewhere private. If you skip it and later lose every authorized device, the Worker cannot recover your files for you.
+<img src="images/sign-in.png" width="560" alt="First visit: sign in with a passkey, or enter the setup key">
 
-To pair, open **Settings → Ownsync → Add a device** on a device that already syncs. Scan the code on the new device, or use **Copy link** and paste the link into Ownsync's pairing screen. Compare the device IDs shown on both screens. Keep that link or QR code private. Someone who uses it first can join your vault. Use **New code** after a code expires or has been used. If the new device already holds the vault's files, pair once the other device shows synced. Files it hadn't uploaded yet end up as separate copies.
+Keep your vault recovery kit separately. The dashboard passkey cannot open the vault's files.
+
+## 3. Connect a vault
+
+Setup carries on in steps on the left, while your dashboard fills in on the right as each device connects.
+
+<img src="images/setup.png" width="720" alt="Setup: the steps on the left, your dashboard filling in on the right">
+
+In Obsidian, open Settings → Community plugins, turn them on, choose **Browse**, search for **Ownsync**, then **Install** and **Enable**. A welcome screen opens.
+
+<img src="images/obsidian-welcome.png" width="520" alt="Ownsync's welcome screen in Obsidian">
+
+In the setup steps, press **Open in Obsidian**, or copy the dashboard code and paste it into Ownsync's setup screen. Obsidian shows the address of the Worker it's about to connect to, and asks whether this device should **sync attachments too** (images, PDFs and other files) or notes only. Press **Connect**. Check the Worker address in **Settings → Ownsync** and only use your own settings. See [Security](security.md#pairing-local-data-and-leave).
+
+<img src="images/obsidian-connect.png" width="520" alt="Connect this vault, with your Worker's address shown">
+
+Ownsync then offers a **recovery kit**: your Worker's address, vault ID and a recovery code. Save it somewhere safe, printed or in a password manager. If you skip it and later lose every authorized device, the Worker cannot recover your files for you. Your notes start syncing, encrypted.
+
+<img src="images/obsidian-done.png" width="520" alt="You're all set">
+
+Another vault? Press **Connect another vault** on your dashboard, or **Add another vault** in Settings → Ownsync, which opens it. The same steps walk you through it, and each vault gets its own key.
+
+## 4. Add your phone and other devices
+
+On a device that already syncs, open Settings → Ownsync → **Add a device**. Scan the QR code with your phone's camera and tap **Open in Obsidian**. On a computer, press **Copy link** and paste it into the new device's welcome screen, under **Join a vault from another device**. Both devices show the new device's ID: check they match.
+
+<img src="images/add-device-phone.png" width="260" alt="The page your phone opens">
+
+Each code works once, for 2 minutes. Use **New code** after a code expires or has been used. Anyone who scans a code first gets your vault's key, so don't share or screenshot it. If the new device already holds the vault's files, pair once the other device shows synced. Files it hadn't uploaded yet end up as separate copies.
+
+## Your dashboard
+
+Your Worker's address is your dashboard. Pick a vault at the top of the sidebar. **Overview** sums it up in one line and lists its devices by the names you gave them in Obsidian (Settings → Ownsync → Device name), or their random ID until you do: phone or computer, when each was last online, which version it runs, and any conflict copies. **Devices** lets you rename them and add one. **Storage** shows what the vault takes up on your Worker, turns snapshots and history backup on or off, and shows move progress while moving from 0.2.6. Under **Your Worker**: all vaults, how much of Cloudflare's free plan you use, updates and passkeys. From Obsidian: Settings → Ownsync → **Open dashboard**.
+
+<p>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="images/dashboard-dark.png">
+<img src="images/dashboard.png" width="660" alt="The dashboard: a vault's overview">
+</picture>
+</p>
+
+**Moved to your own domain later?** Add the domain as above, set a new `SETUP_KEY`, and set up again at the new address. Your vaults and devices carry on; devices you already connected keep using the `workers.dev` address, which keeps working.
+
+**Missed the 10 minutes, or lost every passkey?** In your Cloudflare dashboard, open Workers → your Worker → Settings → Variables and Secrets, and set a new `SETUP_KEY`. It works for 10 minutes, and the passkey you add with it replaces all the old ones.
 
 ## Read Status
 
@@ -24,12 +73,22 @@ Open **Ownsync: Show sync status** from the command palette or select the Ownsyn
 
 **No room on this device** is a separate case. Free disk space and use **Download**. Reopening Obsidian also lets Ownsync try again.
 
-## Recover or stop syncing
+## Devices and the recovery key
+
+Settings → Ownsync lists your vault's devices by their short ID.
+
+- **Remove** a device that's lost, stolen or retired. The remaining devices get a new key; the removed device keeps anything it already saved locally, gets nothing new and can't write. Removal offers to replace the recovery kit in the same step. On desktop the removed device can be offered an export of unsent work; on a phone its ordinary files stay in place and private drafts and copies can be reviewed and copied.
+- **Replace** the recovery key if someone may have seen the code.
+- **Recover from a recovery kit** in Ownsync setup on a new device with your recovery kit. Recovery removes the other devices from the vault; pair them again afterwards if you still have them.
 
 Use **History** for earlier versions, **Recently deleted** for deleted files and **Vault snapshots** for snapshots that were enabled for this vault. Restoring a version sends a new change through sync.
 
-Use **Settings → Ownsync → Devices** to remove a lost or stolen device. The remaining devices get a new key. The removed device can keep anything it already saved locally. On desktop it can be offered an export of unsent work. On a phone its ordinary files stay in place and private drafts and copies can be reviewed and copied.
+## Good to know
 
-If you lose every authorized device, use **Recover from a recovery kit** in Ownsync setup. Recovery removes the other devices from the vault. Pair them again if you still have them.
-
-Use **Leave this vault** to stop syncing here and keep your ordinary files. Review any private work before you finish leaving. If you are still moving from 0.2.6, follow the [move and Leave instructions](updating.md#leave-before-or-after-the-move).
+- Attachments sync too, up to 20 MB by default (**Settings → Ownsync → Largest attachment**), within this build's opening allowance. Each device can sync notes only instead (**Settings → Ownsync → Sync attachments**): handy on a phone. A notes-only device leaves attachments on your other devices alone.
+- When the same note or file changes on two devices while one is offline, both changes are kept. Text merges; ambiguous edits keep both versions in **History** and **Review clashes**, with an inline banner on Markdown notes.
+- If Obsidian closes with unsaved typing that couldn't be matched, it stays available under **Unsaved typing**.
+- Without a recovery kit, losing every device loses the vault: nothing on your Worker can be opened.
+- Obsidian's settings folder doesn't sync.
+- To stop syncing a device: Settings → Ownsync → **Leave this vault**. Your notes stay as ordinary files, and you can review any private work before leaving. Leave removes this installation from the active count once its report reaches your Worker. If you leave offline, Ownsync sends that report when you next open Obsidian online or regain a connection. If you are still moving from 0.2.6, follow the [move and Leave instructions](updating.md#leave-before-or-after-the-move). Giving this device away? Remove it from another device instead.
+- **Linux: "Encryption not available"?** That's Obsidian saying it can't find your system keyring, so it keeps secrets (like Ownsync's vault key) unencrypted in its settings folder. Your notes sit unencrypted in the vault folder anyway, so it changes little. On desktops Obsidian doesn't recognise (Hyprland, Sway and others), add the line `--password-store=gnome-libsecret` to `~/.config/obsidian/user-flags.conf` and restart Obsidian. Best done before connecting a vault: after the switch, Obsidian can't read what it saved before, so a vault connected earlier would need adding again.
