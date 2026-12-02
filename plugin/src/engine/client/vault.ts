@@ -9,6 +9,7 @@ import {MissingOpening,readInventory} from "./inventory";
 import type {openHeadList} from "./headList";
 import {ClientDatabase} from "./database.ts";
 import {LocalItem} from "./localItem.ts";
+import {conflictName} from "../../core/places";
 import {ItemSeal,openedLink,OpenBudget,TooLarge,InvalidPath,checkPath,type OpenSnapshot,type Attachment,type Opened,type Value} from "./seal.ts";
 
 class UnavailableVersion extends Error {}
@@ -247,14 +248,85 @@ export class VaultClient {
     get sessionId(){return this.screen}
     present(item:string){return [...this.peers.get(item)??[]].filter(([,until])=>until>Date.now()).map(([id])=>id)}
     async openKnown(){
-        for(const key of await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')){
-            const item=JSON.parse(key.slice(5))[1] as string;
-            try{await this.serialize(item,()=>this.storedItem(item,key))}
+        const live=new Map<string,string>(), displaced=new Map<string,string>(), pending:[string,string][]=[];
+        const open=async (item:string, action:()=>Promise<unknown>)=>{
+            try{await this.serialize(item,action)}
             catch(error){
                 if(error instanceof TooLarge)await this.pauseSize(item);
                 else this.adapter.problem(item,error);
             }
+        };
+        for(const key of await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')){
+            const item=JSON.parse(key.slice(5))[1] as string;
+            await open(item,async()=>{
+                const stored=await this.storedState(item,key);
+                if(!stored)return;
+                const {base}=stored;
+                if(base.kind==='note' && base.path){
+                    if(this.samePathRevival(stored)){pending.push([base.path,key]);return}
+                    if(!base.deleted){
+                        live.set(base.path,key);
+                        const original=base.path.replace(new RegExp(' \\(conflict '+item.slice(0,6)+'\\)(?=\\.[^./]+$)'), '');
+                        if(original!==base.path && conflictName(original,item)===base.path)displaced.set(original,key);
+                    }
+                }
+                if(base.path!==null)checkPath(base.path);
+                await this.open(base,undefined,stored);
+            });
         }
+        for(const [path,key] of pending){
+            const item=JSON.parse(key.slice(5))[1] as string;
+            await open(item,async()=>{
+                const owner=live.get(path);
+                if(owner){
+                    const liveBase=(await this.storedState('',owner))?.base;
+                    if(liveBase && !liveBase.deleted)await this.separateRevival(key,liveBase.content);
+                }
+                await this.storedItem(item,key);
+            });
+        }
+        for(const [path,copyKey] of displaced){
+            const key=live.get(path);
+            if(!key)continue;
+            const item=JSON.parse(key.slice(5))[1] as string;
+            await open(item,async()=>{
+                const local=await this.storedItem(item,key);
+                if(!local?.missing)return;
+                const state=await local.state(), base=state.base;
+                // A moved live head starts at revision one without a writer. The
+                // old mover could rename its file to the revived item's conflict
+                // name while leaving this accepted head at the original path.
+                if(base.rev!==1 || Object.keys(base.last).length || typeof base.content!=='string' ||
+                    state.mine!==undefined || state.placement || state.intent || state.attempts?.length)return;
+                const copy=await this.storedItem(JSON.parse(copyKey.slice(5))[1],copyKey);
+                if(copy && !copy.missing && (await copy.state()).base.content===base.content && copy.sample().value===base.content)
+                    await local.answerMissing('bring back');
+            });
+        }
+    }
+    private samePathRevival(s:State<Opened,Value>){
+        return s.base.kind==='note' && s.base.deleted && !!s.base.path && s.placement?.revival===true &&
+            s.placement.path===s.base.path;
+    }
+    private separateRevival(key:string,live:Value|null){
+        return this.db.update<State<Opened,Value>,void>(key,s=>{
+            if(!s || !this.samePathRevival(s))return {result:undefined};
+            const keep=(p:Opened)=>{if(!s.pins.some(old=>old.op===p.op))s.pins.push(p)};
+            const texts=[s.mine,s.disk,s.placement?.shown,s.intent?.target,s.intent?.sample.value];
+            for(const attempt of s.attempts??[]){
+                for(const pin of attempt.put.keep)keep(pin);
+                texts.push(attempt.mine,attempt.put.head.content??undefined);
+            }
+            // Keep independent private text in History, as move replay does.
+            // Text already held by the live item needs no extra copy.
+            for(const value of texts){
+                if(typeof value==='string' && value!==live && !s.pins.some(pin=>pin.content===value))
+                    keep({...s.base,op:fresh(),deleted:false,deletedFrom:undefined,content:value});
+            }
+            delete s.placement;delete s.intent;delete s.previousPath;
+            delete s.disk;delete s.mine;delete s.dirty;delete s.attempts;
+            return {put:s,result:undefined};
+        });
     }
     async item(item:string):Promise<Local>{
         const local=await this.storedItem(item);

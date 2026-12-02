@@ -117,3 +117,69 @@ test('a moved tombstone can reopen beside a live note with its old name in eithe
         await assert.rejects(h.host['attach'](other,{base:other,pins:[],writer:'device'}),/Occupied path/);
     }
 });
+
+test('startup detaches a false moved revival from the recreated note and preserves its private versions', async t=>{
+    for(const tombstoneFirst of [true,false]){
+        const h=fixture('replacement',encode('replacement'));
+        const db=new ClientDatabase(crypto.randomUUID());t.after(()=>db.close());
+        const raw=new Uint8Array(32),keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>raw,state:{}} as unknown as VaultKeys;
+        const client=new VaultClient('',keys,db,{
+            status(){},problem:(_,error)=>assert.fail(String(error)),
+            attach:(head,_read,stored,owner)=>h.host['attach'](head,stored,owner)
+        },'desktop',h.host['budget']);
+        const old=(tombstoneFirst?'1':'2').repeat(32),live=(tombstoneFirst?'2':'1').repeat(32);
+        const base={...client['initial'](live,'3'.repeat(32),'note'),rev:1,op:'4'.repeat(32),path:h.path,deleted:false,content:'replacement'};
+        const deleted={...base,item:old,rev:2,op:'5'.repeat(32),deleted:true,content:null,deletedFrom:1};
+        const putHead={...deleted,rev:3,op:'6'.repeat(32),deleted:false,deletedFrom:undefined,content:'unsent edit'};
+        const seed=async(row:unknown,head:Opened)=>db.update('item/'+JSON.stringify([head.vault,head.item,head.incarnation]),()=>({put:row,result:undefined}));
+        await seed({base,pins:[],writer:'device'},base);
+        await seed({base:deleted,pins:[],writer:'device',textBeforeDelete:'deleted original',disk:'replacement',mine:'unsent edit',
+            placement:{path:h.path,id:'move revival',shown:'replacement',basis:deleted.op,revival:true,deleted:false},
+            intent:{base:deleted,installed:false,target:'private projection',sample:{value:'replacement',generation:0,diskGeneration:0}},
+            attempts:[{sending:true,mine:'unsent edit',wish:'move revival',put:{head:putHead,keep:[]}}]},deleted);
+
+        await client.openKnown();
+
+        assert.equal(h.host.itemAt(h.path),live);
+        assert.equal(h.reads(),1,'only the live note samples the original file');
+        const state=await (await client.item(old)).state();
+        assert.deepEqual(state.base,deleted);
+        assert.equal(state.textBeforeDelete,'deleted original');
+        for(const field of ['placement','intent','attempts','disk','mine'] as const)assert.equal(state[field],undefined,field);
+        assert.deepEqual(state.pins.map(pin=>pin.content).sort(),['private projection','unsent edit']);
+        assert.equal((await (await client.item(live)).state()).base.content,'replacement');
+    }
+});
+
+test('startup restores only a missing moved path with an exact published conflict copy',async t=>{
+    for(const matches of [true,false]){
+        const db=new ClientDatabase(crypto.randomUUID());t.after(()=>db.close());
+        const raw=new Uint8Array(32),keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>raw,state:{}} as unknown as VaultKeys;
+        const path='Recreated.md',copyPath='Recreated (conflict 222222).md';
+        const copyText=matches?'replacement':'edited copy';
+        const disk=new Map([[copyPath,copyText]]);
+        const client=new VaultClient('',keys,db,{
+            status(){},problem:(_,e)=>assert.fail(String(e)),
+            async attach(h){
+                const path=h.path!;
+                return {disk:disk.get(path),merge:(_,mine)=>({value:mine,hunks:[]}),
+                    adapter:{sample:()=>({value:disk.get(path)??'',generation:0,diskGeneration:0}),prepare(){},alternatePath:()=>path,
+                        install(q){
+                            assert.equal(disk.has(path),false,'never overwrite an existing note');
+                            disk.set(path,String(q.target));return 'installed';
+                        }}};
+            }
+        },'desktop',new OpenBudget(4096));
+        const live='1'.repeat(32),old='2'.repeat(32),inc='3'.repeat(32);
+        const base={...client['initial'](live,inc,'note'),rev:1,op:'4'.repeat(32),path,deleted:false,content:'replacement'};
+        const copy={...base,item:old,rev:3,path:copyPath,content:copyText};
+        for(const head of [base,copy])await db.update('item/'+JSON.stringify([head.vault,head.item,head.incarnation]),
+            ()=>({put:{base:head,pins:[],writer:'device'},result:undefined}));
+
+        await client.openKnown();
+        await client.flush(live);
+
+        assert.equal(disk.get(path),matches?'replacement':undefined);
+        assert.equal(disk.get(copyPath),copyText);
+    }
+});
