@@ -4,7 +4,8 @@ import { timingSafeEqual } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks, stripTypeScriptTypes } from "node:module";
+import { registerHooks } from "node:module";
+import ts from "typescript";
 import { CLOSE, encodeServer, decodeServer, encodeClient, type ClientFrame } from "../src/wire.ts";
 
 const hooks = registerHooks({resolve(specifier, context, next) {
@@ -13,7 +14,8 @@ const hooks = registerHooks({resolve(specifier, context, next) {
 	return next(specifier, context);
 }, load(url, context, next) {
 	if (url.endsWith("/server/src/dashboard.ts")) return {format:"module", shortCircuit:true,
-		source:stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), {mode:"transform"})};
+		// Its constructor has parameter properties, which Node's own type stripping refuses.
+		source:ts.transpileModule(readFileSync(new URL(url), "utf8"), {compilerOptions:{module:ts.ModuleKind.ESNext, target:ts.ScriptTarget.ESNext}}).outputText};
 	return next(url, context);
 }});
 const {Vault} = await import("../src/index.ts");
