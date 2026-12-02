@@ -25,7 +25,10 @@ export function desktopBackupDirectory(fs: FS, path: Paths, root: string): Backu
 }
 
 export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: string): Promise<BackupDestination> {
-    const [vaultRoot, outside] = await Promise.all([fs.realpath(vault), fs.realpath(parent)]);
+    if (!path.isAbsolute(parent)) throw Error('Type the full path of a folder outside this vault, not just its name.');
+    const [vaultRoot, outside] = await Promise.all([fs.realpath(vault), fs.realpath(parent).catch(() => {
+        throw Error('No folder at ' + parent + '. Make the folder first, then type its full path.');
+    })]);
     const relative = path.relative(vaultRoot, outside);
     if (!relative || !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
         throw Error('Choose a backup folder outside the vault');

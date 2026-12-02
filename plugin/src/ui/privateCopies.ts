@@ -23,7 +23,7 @@ export function chooseExportFolder(app:App,signal:AbortSignal,moving=false){
         modal.titleEl.setText(moving?'Choose a backup folder':'Save unsent notes');
         modal.contentEl.createEl('p',{text:moving?'The verified backup includes your files, unsaved edits, deleted text and available History. Very large files stay in the vault and are named on screen. Choose where to keep it.':'This saves plain Markdown files, including locally deleted notes, conflict copies, typing copies and Markdown files that were never synced.'});
         const label=modal.contentEl.createEl('label',{text:'Folder outside this vault'});
-        const folder=label.createEl('input',{type:'text'});
+        const folder=label.createEl('input',{type:'text',placeholder:'Full path of an existing folder'});
         const buttons=modal.contentEl.createDiv({cls:'modal-button-container'});
         buttons.createEl('button',{text:'Cancel'}).onclick=()=>finish(null);
         const save=buttons.createEl('button',{text:'Save',cls:'mod-cta'});
