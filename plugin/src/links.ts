@@ -1,5 +1,7 @@
 // Checks for what arrives in obsidian:// links, which any web page can open. No Obsidian imports, so tests run them.
 
+import {isLegacyItemId, legacyItemId} from './legacyItemId';
+
 export const trimHost = (h: string) => h.trim().replace(/\/$/, "");
 
 // The key travels sealed, but plain http would still let a network attacker block or spoof pairing.
@@ -57,5 +59,5 @@ export const noteUrl = (host: string, vaultId: string, noteId: string) => `${tri
  * `vault=`: Obsidian itself reads that one, as a vault name.) */
 export function parseOpenLink(params: Record<string, string | undefined>): { vaultId: string; noteId: string } | null {
 	const { vaultId = "", note = "" } = params;
-	return /^[0-9a-f]{32}$/.test(vaultId) && /^[0-9a-f]{32}$/.test(note) ? { vaultId, noteId: note } : null;
+	return /^[0-9a-f]{32}$/.test(vaultId) && isLegacyItemId(note) ? { vaultId, noteId: legacyItemId(note) } : null;
 }

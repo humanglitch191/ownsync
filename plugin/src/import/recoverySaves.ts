@@ -1,3 +1,4 @@
+import {legacyItemId} from '../legacyItemId';
 import * as Y from 'yjs';
 import {sha256,hex,hmac,engineKey} from '../../../protocol/ownsync';
 import type {VaultKeys} from '../keys';
@@ -62,7 +63,7 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
         const content=deleted?null:c.kind==='note'?noteText(unbase64(c.state)):
             {hash:c.hash!,size:c.row.bytes.n,chunks:c.row.bytes.c,legacy:{u:c.row.bytes.u,s:c.row.bytes.s}};
         if(!deleted && typeof content==='object' && !content?.hash)throw Error('Missing frozen attachment digest.');
-        return {vault:codec.vault,item:c.kind==='note'?c.row.id:c.row.file,incarnation:c.inc,kind:c.kind,version:1,epoch,
+        return {vault:codec.vault,item:legacyItemId(c.kind==='note'?c.row.id:c.row.file),incarnation:c.inc,kind:c.kind,version:1,epoch,
             rev:deleted?2:1,op:c.op,path:c.row.path,deleted,...(deleted?{deletedFrom:1}:{}),content,last:{}};
     }
     async function submit(r:Replay){
@@ -83,7 +84,7 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
         if(r.kind==='note'){
             const p=r.plan, a=p.action;
             path=p.source.entry?.diskPath??p.source.entry?.row?.path??p.source.oldMeta?.diskPath??p.placement?.path??path;
-            if(a.kind==='create')return create(a.path,a.text,p.source.id,p.file.kind==='text' && p.file.text===a.text);
+            if(a.kind==='create')return create(a.path,a.text,legacyItemId(p.source.id),p.file.kind==='text' && p.file.text===a.text);
             if(a.kind==='edit')mine=a.text;
             if(a.kind==='no provable base: clash copy')copies.push(...a.texts);
             if(seed && p.file.kind==='text')seed.disk=p.file.text;
@@ -111,7 +112,7 @@ export function recoverySaves(db:ClientDatabase,codec:ItemSeal,epoch:number,keys
             if(p.disk.kind==='missing' && !p.source.local && !p.source.legacy && !p.source.pending && !p.source.intent)return;
             if(p.disk.kind==='bytes' && seed)seed.disk=p.current===p.cut?.bytes.h && seed.base.content
                 ? seed.base.content : await codec.stageAttachment(p.disk.bytes);
-            if(a.kind==='create')return create(a.path,await codec.stageAttachment(a.bytes),p.source.file,p.disk.kind==='bytes' && a.bytes===p.disk.bytes);
+            if(a.kind==='create')return create(a.path,await codec.stageAttachment(a.bytes),legacyItemId(p.source.file),p.disk.kind==='bytes' && a.bytes===p.disk.bytes);
             if(a.kind==='edit'||a.kind==='restore'||a.kind==='rename'){mine=await codec.stageAttachment(a.bytes);target=a.path}
             if(a.kind==='confirm recorded deletion'){
                 deleted=true;

@@ -1,3 +1,4 @@
+import {legacyItemId} from '../legacyItemId';
 import type {recoverySaves} from './recoverySaves';
 import {hex,nameKey,sha256} from '../../../protocol/ownsync';
 import type {VaultKeys} from '../keys';
@@ -69,7 +70,9 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
         const remaining=new Map((await source.files.list()).map(f=>[f.path,f]));
         const editors=new Map([...source.editors()].map(e=>[e.view,e]));
         for(const note of noteIds){
-            const record=records.get(note),cut=record?.kind==='note'?{id:note,file:record.row.file,path:record.row.path,
+            const item=legacyItemId(note),record=records.get(item);
+            if(record?.kind==='note' && record.row.id!==note)throw Error('Conflicting legacy note identity.');
+            const cut=record?.kind==='note'?{id:note,file:record.row.file,path:record.row.path,
                 deleted:record.row.deleted!==null,snapshot:record.row.snapshot,vector:record.row.vector,state:unbase64(record.state)}:record||!complete?undefined:null;
             const n=await db.note(note,projection,c.outbox.filter(e=>e.doc===note));
             const path=n.entry?.diskPath??n.oldMeta?.diskPath??n.entry?.row?.path;
@@ -86,7 +89,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             for(const e of views)editors.delete(e.view);
             if(!complete && !record && plan.action.kind==='no provable base: clash copy'){
                 // With no cut, the old replica by itself is not evidence of an offline edit.
-                const texts=new Set<string>(), old=prior?.get(note);
+                const texts=new Set<string>(), old=prior?.get(item);
                 if(plan.file.kind==='text' && plan.fileEdit!=='none' && plan.file.text!==plan.localText)texts.add(plan.file.text);
                 for(const text of plan.editors)if(text!==plan.confirmed && text!==plan.localText)texts.add(text);
                 if(n.entry?.heldText!==undefined)texts.add(n.entry.heldText);
@@ -105,7 +108,9 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             await submit({kind:'note',cut:record??null,plan});
         }
         for(const file of files){
-            const record=records.get(file),cut=record?.kind==='attachment'?record.row:record||!complete?undefined:null;
+            const item=legacyItemId(file),record=records.get(item);
+            if(record?.kind==='attachment' && record.row.file!==file)throw Error('Conflicting legacy attachment identity.');
+            const cut=record?.kind==='attachment'?record.row:record||!complete?undefined:null;
             const a=await db.attachment(file,projection);
             const path=a.local?.path??a.pending?.request.data.path??a.legacy?.path??a.row?.path;
             const stat=path?remaining.get(path):undefined;
@@ -123,7 +128,7 @@ export async function replayRecords(source:LegacyPrivateSource,records:Map<strin
             if(path)remaining.delete(path);
             if(!complete && !record){
                 if(!plan.staged && (plan.current===undefined || plan.current===(plan.confirmed?.h??a.legacy?.bytes.h??a.row?.bytes.h)))continue;
-                const old=prior?.get(file);
+                const old=prior?.get(item);
                 if(old && !plan.staged && (old.base.path===path || old.placement?.path===path || old.previousPath===path))continue;
                 if(old && !plan.staged && bytes){
                     const hash=hex(await sha256(bytes));

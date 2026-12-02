@@ -1,3 +1,4 @@
+import {isLegacyItemId} from '../legacyItemId';
 import * as P from '../../../protocol/ownsync';
 import {decodeServer,encodeClient,type ClientFrame,type ServerFrame} from '../../../server/src/wire';
 import {visiblePath} from '../core/table/path';
@@ -66,7 +67,7 @@ export async function frozenReads(host:string,keys:VaultKeys,frozen=true){
                     const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(opened.plaintext));
                     if(!visiblePath(data.path)||P.hex(await P.tablePathKey(await P.nameKey(first,keys.vaultId),data.path))!==P.hex(w.pathkey))throw Error('Invalid frozen path.');
                     const coords={seq:w.seq,file:P.hex(w.file),epoch:opened.epoch,deleted:w.deleted};
-                    if(opened.kind===P.KIND.noteRecord && w.version===null && data.kind==='note' && /^[a-f0-9]{32}$/.test(data.id)
+                    if(opened.kind===P.KIND.noteRecord && w.version===null && data.kind==='note' && isLegacyItemId(data.id)
                         && (w.deleted===null?data.snapshot===undefined&&data.vector===undefined:(data.snapshot===undefined)!==(data.vector===undefined))){
                         rows.set(data.id,{...data,...coords});return;
                     }

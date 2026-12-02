@@ -1,3 +1,4 @@
+import {legacyItemId} from '../legacyItemId';
 import * as P from '../../../protocol/ownsync';
 import {ItemSeal,type Opened,type Value} from '../engine/client/seal';
 import type {VaultKeys} from '../keys';
@@ -49,8 +50,8 @@ export class MoveCuts {
             }
             record=decode(P.concat(...parts));
         }
-        if(!record || !/^[a-f0-9]{32}$/.test(record.inc) ||
-            (record.kind==='note'?record.row?.id:record.kind==='attachment'?record.row?.file:undefined)!==item)
+        const sourceId=record?.kind==='note'?record.row?.id:record?.kind==='attachment'?record.row?.file:undefined;
+        if(!sourceId || !/^[a-f0-9]{32}$/.test(record.inc) || legacyItemId(sourceId)!==item)
             throw Error('Invalid cut identity.');
         if(record.kind==='note')noteText(unbase64(record.state));
         return record;
@@ -61,7 +62,8 @@ export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sea
     attachmentBytes:(row:Row)=>Promise<Uint8Array|undefined>, frozen?:{delta:import('./frozen').FrozenDelta; start:Position}):Promise<Snapshot>{
     const device=await openDevice(source.factory,source.vaultId);
     const items:Snapshot['items']=new Map();
-    async function add(item:string,data:RecordData,value:Value|null){
+    async function add(id:string,data:RecordData,value:Value|null){
+        const item=legacyItemId(id);
         if(items.has(item))throw Error('Duplicate legacy identity.');
         const fingerprint=P.hex(await P.sha256(utf8.encode(JSON.stringify(data))));
         items.set(item,{path:data.row.deleted===null?data.row.path:undefined,fingerprint,seal:async(seq,inc)=>{
