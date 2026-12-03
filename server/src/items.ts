@@ -127,15 +127,30 @@ export class ItemStore {
 	}
 	private size(c: Content, file: boolean) {
 		if (!c.head.length || c.head.length > MAX_ENVELOPE || c.chunks.length > MAX_MARK) throw new ContentTooLarge();
+		const sizes = this.chunkSizes(c.chunks);
 		let size = 0;
 		for (const id of c.chunks) {
-			const r = this.chunkSize(id);
-			if (!r) throw new MissingChunk();
-			size += r.size;
+			const s = sizes.get(id);
+			if (s === undefined) throw new MissingChunk();
+			size += s;
 		}
 		// The client enforces the uncompressed file size before sealing.
 		if (file && size > FILE_BYTES + CHUNK_OVERHEAD * c.chunks.length) throw new ContentTooLarge();
 		return size + c.head.length;
+	}
+	private chunkSizes(ids: string[]) {
+		const found = new Map<string, number>();
+		// workerd's SQLite caps a statement at 100 bound parameters; batch inside it.
+		for (let i = 0; i < ids.length; i += 100) {
+			const batch = ids.slice(i, i + 100);
+			const rows = this.query<{ id: string; size: number }>(`SELECT id, length(sealed) size FROM engine_chunks WHERE id IN (${batch.map(() => "?").join(",")})`, ...batch);
+			for (const r of rows) found.set(r.id, r.size);
+		}
+		if (this.moved) for (const id of new Set(ids.filter(id => !found.has(id)))) {
+			const r = this.query<{ size: number }>("SELECT length(envelope) size FROM chunks WHERE name=unhex(?)", id)[0];
+			if (r) found.set(id, r.size);
+		}
+		return found;
 	}
 	put(p: Put, currentEpoch: number, recovery: RecoveryPolicy): { answer: PutAnswer; changed?: Head; capacity?: boolean } {
 		const refuse = (reason: string, head?: Head): { answer: PutAnswer } => ({ answer: { t: "refused", op: p.op, reason, head: head ?? null } });
