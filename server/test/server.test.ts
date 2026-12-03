@@ -52,12 +52,6 @@ async function connect(vaultHex: string, tok?: Uint8Array, owner?: Uint8Array) {
 			else if (f.t === "synced") return { got, head: f.seq, pages };
 		}
 	};
-	const publish = async (d: Uint8Array, body: string, id = 1) => {
-		send({ t: "publish", id, doc: d, envelope: bytes(body) });
-		const f = await next();
-		assert.equal(f.t, "ack");
-		return (f as { seq: number }).seq;
-	};
 	// Membership records up to the end marker, as "number:blob", and the sealed recovery key.
 	const records = async () => {
 		const got: string[] = [];
@@ -67,7 +61,7 @@ async function connect(vaultHex: string, tok?: Uint8Array, owner?: Uint8Array) {
 			else if (f.t === "records") return { got, recovery: text(f.recovery) };
 		}
 	};
-	return { ws, closed, send, next, catchUp, publish, records };
+	return { ws, closed, send, next, catchUp, records };
 }
 const sealedKey = (c: string) => bytes(c.repeat(113));
 
@@ -131,77 +125,118 @@ test("every frame survives encoding and decoding", () => {
 	assert.throws(() => decodeClient(encodeClient({ t: "status", id: Uint8Array.of(1, 2, 3, 4), conflicts: 0, version: "v".repeat(33) })), RangeError);
 });
 
-test("a publish is stored, acknowledged and relayed; a live frame is relayed but not stored", async () => {
+// Plan 023 Phase 1: on a vault that has not moved to the item engine, a legacy session is read+membership
+// only (ruling Option A, 2026-12-03). These are every legacy frame the current plugin still sends — hello,
+// fetch, append, rotate, and the import reader's table/since/subscribe/get — plus the device report.
+// Every other frame in the legacy dispatch is a pre-engine write and closes with the update-needed close.
+test("a legacy vault closes every pre-engine write frame with the update-needed close", async () => {
+	const v = vault(), tok = token();
+	const first = await connect(v, tok);
+	await first.catchUp(0);
+	first.ws.close();
+	const reason = (a: Awaited<ReturnType<typeof connect>>) => new Promise<string>(resolve => a.ws.addEventListener("close", e => resolve((e as CloseEvent).reason), { once: true }));
+	const closed = async (f: ClientFrame) => {
+		const a = await connect(v, tok);
+		const why = reason(a);
+		a.send(f);
+		assert.equal(await a.closed, CLOSE.updateNeeded, f.t);
+		assert.equal(await why, "update needed", f.t);
+	};
+	await closed({ t: "publish", id: 1, doc: doc(1), envelope: bytes("entry") });
+	await closed({ t: "snapshot", doc: doc(1), base: 0, envelope: bytes("snapshot") });
+	await closed({ t: "live", doc: doc(1), envelope: bytes("typing") });
+	await closed({ t: "put", name: name(1), envelope: bytes("chunk") });
+	await closed({ t: "vput", tag: name(2), name: name(3), envelope: bytes("scoped chunk") });
+	await closed({ t: "mark", id: 1, flags: 2, tags: [name(4)] });
+	await closed({ t: "set", req: doc(1), file: doc(2), base: null, expectedChunks: null, version: null, pathkey: name(5), record: bytes("sealed") });
+	await closed({ t: "del", req: doc(2), file: doc(2), base: 1 });
+	await closed({ t: "restore", req: doc(3), file: doc(2), base: 1, expectedChunks: null, pathkey: name(5), record: bytes("sealed") });
+	await closed({ t: "reseal", req: doc(4), file: doc(2), base: 1, record: bytes("sealed") });
+	await closed({ t: "stageUpdate", index: 0, envelope: bytes("part") });
+	await closed({ t: "finishUpdate", count: 1, doc: doc(1), base: 0, publish: 2 });
+	await closed({ t: "enableMultipart" });
+	await closed({ t: "migrationEstimate", writes: 1 });
+	await closed({ t: "stageRow", row: { file: doc(1), version: null, pathkey: name(2), seq: 1, deleted: null, record: bytes("sealed") }, expectedChunks: null });
+	await closed({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
+	await closed({ t: "genesis", base: 0, rows: 1 });
+	await closed({ t: "forget", req: doc(5) });
+	// The kept set still serves a reading session on the same vault, before and after the refusals.
+	const reader = await connect(v, tok);
+	reader.send({ t: "fetch", from: 0 });
+	assert.deepEqual(await reader.records(), { got: [], recovery: "" });
+	reader.send({ t: "table" });
+	assert.deepEqual(await reader.next(), { t: "format", table: false });
+	assert.deepEqual((await reader.catchUp(0)).got, []);
+	reader.send({ t: "get", name: name(1) });
+	assert.deepEqual(await reader.next(), { t: "missing", name: name(1) });
+	reader.ws.close();
+});
+
+test("a publish or a live frame from a legacy session closes update-needed; nothing is stored or relayed", async () => {
 	const v = vault(), tok = token();
 	const a = await connect(v, tok), b = await connect(v, tok);
 	assert.deepEqual(await a.catchUp(0), { got: [], head: 0, pages: 1 });
 	await b.catchUp(0);
-	assert.equal(await a.publish(doc(1), "one", 41), 1);
-	assert.deepEqual(await b.next(), { t: "entry", seq: 1, doc: doc(1), snapshot: false, envelope: bytes("one") });
-	a.send({ t: "live", doc: doc(1), envelope: bytes("typing") });
-	assert.deepEqual(await b.next(), { t: "live", doc: doc(1), envelope: bytes("typing") });
-	assert.equal(await a.publish(doc(2), "two"), 2);
+	a.send({ t: "publish", id: 41, doc: doc(1), envelope: bytes("one") });
+	assert.equal(await a.closed, CLOSE.updateNeeded);
+	b.send({ t: "live", doc: doc(1), envelope: bytes("typing") });
+	assert.equal(await b.closed, CLOSE.updateNeeded);
 	const c = await connect(v, tok);
-	assert.deepEqual((await c.catchUp(1)).got, ["2:2:u:two"]);
-	for (const x of [a, b, c]) x.ws.close();
+	assert.deepEqual((await c.catchUp(0)).got, []);
+	c.ws.close();
 });
 
-test("a snapshot replaces its document's older entries, for devices that need it", async () => {
+test("a legacy snapshot closes update-needed; a catch-up behind it stays empty", async () => {
 	const v = vault(), tok = token();
 	const a = await connect(v, tok);
 	await a.catchUp(0);
-	await a.publish(doc(1), "a1");
-	await a.publish(doc(2), "b1");
-	await a.publish(doc(1), "a2");
-	a.send({ t: "snapshot", doc: doc(1), base: 3, envelope: bytes("A-upto-3") });
-	a.send({ t: "snapshot", doc: doc(2), base: 99, envelope: bytes("ignored: past the head") });
-	assert.equal(await a.publish(doc(1), "a3"), 5); // the snapshot took seq 4
+	a.send({ t: "snapshot", doc: doc(1), base: 0, envelope: bytes("A-upto-3") });
+	assert.equal(await a.closed, CLOSE.updateNeeded);
 	const fresh = await connect(v, tok);
-	assert.deepEqual((await fresh.catchUp(0)).got, ["2:2:u:b1", "4:1:S:A-upto-3", "5:1:u:a3"]);
-	// A device that hasn't read past the snapshot gets it, wherever it was: its position doesn't prove it
-	// holds the entries the snapshot replaced.
-	const behind = await connect(v, tok);
-	assert.deepEqual(await behind.catchUp(3), { got: ["4:1:S:A-upto-3", "5:1:u:a3"], head: 5, pages: 1 });
-	const past = await connect(v, tok);
-	assert.deepEqual((await past.catchUp(4)).got, ["5:1:u:a3"]);
-	for (const x of [a, fresh, behind, past]) x.ws.close();
+	assert.deepEqual((await fresh.catchUp(0)).got, []);
+	fresh.ws.close();
 });
 
 test("catch-up comes in pages and still delivers everything in order", async () => {
+	// Legacy writes are refused now (plan 023 Phase 1), so the pageful of entries is a fixture: rows go
+	// straight into the vault's own database, as the lease and retention tests already do for snapshots.
+	// `head` is the Worker's in-memory counter, read before the fixture existed, so only the pages and
+	// their contents — both straight from the database — are asserted.
+	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
+	const existing = new Set(readdirSync(directory));
 	const v = vault(), tok = token();
 	const a = await connect(v, tok);
 	await a.catchUp(0);
-	const N = 950;
-	for (let i = 1; i <= N; i++) a.send({ t: "publish", id: i, doc: doc(i % 7), envelope: bytes(`e${i}`) });
-	for (let i = 1; i <= N; i++) await a.next();
+	a.ws.close();
+	const [file] = readdirSync(directory).filter((file) => /^[0-9a-f]{64}\.sqlite$/.test(file) && !existing.has(file));
+	assert.ok(file, "the local Worker created a new SQLite database for this vault");
+	const db = new DatabaseSync(join(directory, file));
+	const N = 950, insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, 0, ?)");
+	for (let i = 1; i <= N; i++) insert.run(i, doc(i % 7), bytes(`e${i}`));
+	db.close();
 	const b = await connect(v, tok);
-	const { got, head, pages } = await b.catchUp(0);
-	assert.equal(head, N);
+	const { got, pages } = await b.catchUp(0);
 	assert.equal(pages, 3);
 	assert.deepEqual(got.map((g) => g.split(":")[0]), Array.from({ length: N }, (_, i) => String(i + 1)));
-	a.ws.close(); b.ws.close();
+	b.ws.close();
 });
 
-test("attachment chunks: stored once per name, served to any of the vault's devices, missing ones said so", async () => {
+test("attachment chunks: a legacy put closes update-needed, and a kept get says missing", async () => {
 	const v = vault(), tok = token();
 	const a = await connect(v, tok), b = await connect(v, tok);
-	const big = new Uint8Array(1024 * 1024 + 51).fill(7); // a full 1 MiB chunk, sealed
-	a.send({ t: "put", name: name(1), envelope: big });
-	assert.deepEqual(await a.next(), { t: "stored", name: name(1) });
-	a.send({ t: "put", name: name(1), envelope: bytes("a second copy") }); // same name: kept as it was
-	assert.deepEqual(await a.next(), { t: "stored", name: name(1) });
+	await b.catchUp(0);
+	a.send({ t: "put", name: name(1), envelope: bytes("chunk") });
+	assert.equal(await a.closed, CLOSE.updateNeeded);
 	b.send({ t: "get", name: name(1) });
-	assert.deepEqual(await b.next(), { t: "chunk", name: name(1), envelope: big });
-	b.send({ t: "get", name: name(2) });
-	assert.deepEqual(await b.next(), { t: "missing", name: name(2) });
-	// Chunks are not entries: a catch-up doesn't carry them.
-	assert.deepEqual((await b.catchUp(0)).got, []);
-	a.send({ t: "put", name: name(3), envelope: new Uint8Array(1024 * 1024 + 65) });
-	assert.equal(await a.closed, CLOSE.badMessage);
+	assert.deepEqual(await b.next(), { t: "missing", name: name(1) });
+	// The gate runs before the put handler's own size policy: an oversized write is a refused write.
+	const fat = await connect(v, tok);
+	fat.send({ t: "put", name: name(3), envelope: new Uint8Array(1024 * 1024 + 65) });
+	assert.equal(await fat.closed, CLOSE.updateNeeded);
 	const stranger = await connect(vault(), token()); // another vault's devices see nothing of this one
 	stranger.send({ t: "get", name: name(1) });
 	assert.deepEqual(await stranger.next(), { t: "missing", name: name(1) });
-	for (const x of [b, stranger]) x.ws.close();
+	for (const x of [b, fat, stranger]) x.ws.close();
 });
 
 test("wrong token, or anything before hello, is closed as unauthorized", async () => {
@@ -211,7 +246,7 @@ test("wrong token, or anything before hello, is closed as unauthorized", async (
 	const wrong = await connect(v, token());
 	assert.equal(await wrong.closed, CLOSE.unauthorized);
 	const early = await connect(v);
-	early.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("x") });
+	early.send({ t: "subscribe", after: 0 });
 	assert.equal(await early.closed, CLOSE.unauthorized);
 	owner.ws.close();
 });
@@ -283,15 +318,17 @@ test("a rotation switches the vault to the new token, closes every other socket,
 	a.send({ t: "rotate", number: 1, tokenHash: newHash, recovery: sealedKey("n"), blob: bytes("rotation") });
 	assert.deepEqual(await a.records(), { got: ["1:rotation"], recovery: "n".repeat(113) });
 	assert.equal(await b.closed, CLOSE.rekeyed);
-	assert.equal(await a.publish(doc(1), "after"), 1); // the rotating socket carries on
+	// The rotating socket carries on as what a legacy session now is: read+membership. Its writes close.
+	a.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("after") });
+	assert.equal(await a.closed, CLOSE.updateNeeded);
 
 	const stale = await connect(v); // the removed device, or one that missed the rotation
 	stale.send({ t: "fetch", from: 1 });
-	assert.deepEqual((await stale.records()).got, ["1:rotation"]);
+	assert.deepEqual(await (await stale.records()).got, ["1:rotation"]);
 	stale.send({ t: "hello", token: oldTok });
 	assert.equal(await stale.closed, CLOSE.unauthorized);
 	const back = await connect(v, newTok);
-	assert.deepEqual((await back.catchUp(0)).got, ["1:1:u:after"]);
+	assert.deepEqual((await back.catchUp(0)).got, []);
 	// A rotation must come from a socket that holds the current token.
 	const late = await connect(v, oldTok);
 	late.send({ t: "rotate", number: 2, tokenHash: newHash, recovery: new Uint8Array(0), blob: bytes("hijack") });
@@ -404,7 +441,10 @@ test("leaving reports just this installation on the dashboard and keeps the vaul
 		const reply = await names.json() as {left: string[]; scoped: boolean};
 		assert.deepEqual(reply.left, ["ABCD0001"]);
 		assert.equal(reply.scoped, true, "left installations no longer block new attachment versions");
-		assert.equal(await remaining.publish(doc(1), "still connected"), 1);
+		// The remaining device is still connected as what a legacy session is: read+membership.
+		const writer = await connect(v, tok);
+		writer.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("still connected") });
+		assert.equal(await writer.closed, CLOSE.updateNeeded);
 		remaining.send({t:"fetch", from:0});
 		assert.deepEqual((await remaining.records()).got, ["0:record"]);
 		const rejoined = await connect(v, tok);
@@ -427,18 +467,21 @@ test("leaving reports just this installation on the dashboard and keeps the vaul
 	} finally { leaving.ws.close(); remaining.ws.close(); }
 });
 
-test("the dashboard's stats count today's requests and rows written, the storage used and the last publish", async () => {
-	const v = vault(), tok = token();
+test("the dashboard's stats count today's requests and rows written, and the storage used", async () => {
+	const v = vault(), tok = token(), home = `http://localhost:${PORT}`, root = `${home}/vault/${v}`;
 	const a = await connect(v, tok);
 	await a.catchUp(0);
-	const before = Date.now();
-	await a.publish(doc(1), "one");
-	await a.publish(doc(1), "two");
-	const s = await stats(`http://localhost:${PORT}`, v);
-	assert.ok(Math.abs(s.requestsToday - (1 + 4 / 20)) < 1e-9, `${s.requestsToday} requests`); // the connection, then hello, subscribe and two publishes at 20 to one
-	assert.ok(s.rowsWrittenToday >= 3, `${s.rowsWrittenToday} rows written`); // the token, two entries
+	const before = await stats(home, v);
+	// Writes live on the kept HTTP reports now: two sealed history copies spend from the day's counters.
+	for (const envelope of [Uint8Array.of(1), Uint8Array.of(2)]) {
+		const response = await fetch(`${root}/history`, { method: "POST", body: Buffer.concat([tok, doc(1), envelope]) });
+		assert.equal(response.status, 200);
+	}
+	const s = await stats(home, v);
+	assert.equal(s.requestsToday - before.requestsToday, 2, `${s.requestsToday} requests`);
+	assert.ok(s.rowsWrittenToday - before.rowsWrittenToday >= 2, `${s.rowsWrittenToday} rows written`);
 	assert.ok(s.bytes > 0);
-	assert.ok(s.lastActivity! >= before);
+	assert.equal(s.lastActivity, null); // no legacy write is accepted, so no activity has happened
 	assert.deepEqual(s.history.at(-1), { day: Math.floor(Date.now() / 86_400_000), requests: s.requestsToday, rows: s.rowsWrittenToday }); // today, in the 14-day history
 	assert.equal(s.deleted, false);
 	a.ws.close();
@@ -784,22 +827,11 @@ test("vault snapshot retention keeps daily and ISO-weekly representatives and tr
 // --- version-scoped chunks and Clean up (DESIGN.md section 10) ---
 
 const cleanupPost = (v: string, body: unknown) => fetch(`http://localhost:${PORT}/test-cleanup/${v}`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.json() as Promise<{ removed?: number; more?: boolean; error?: string }>);
-const cleanupSizes = (v: string) => fetch(`http://localhost:${PORT}/test-cleanup/${v}/sizes`).then((r) => r.json() as Promise<{ at: number; old: number; deleted: number }[]>);
-const hexOf = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
-test("vput: a chunk name belongs to one version for good; an old-style chunk or another version's can't be claimed", async () => {
+test("vput: a legacy session's scoped chunk upload closes update-needed, claiming nothing", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
 	try {
-		a.send({ t: "put", name: name(1), envelope: bytes("old-style") });
-		assert.deepEqual(await a.next(), { t: "stored", name: name(1) });
-		const vput = async (tag: number, n: number, body = "v") => { a.send({ t: "vput", tag: name(tag), name: name(n), envelope: bytes(body) }); return (await a.next()).t; };
-		assert.equal(await vput(101, 1), "missing"); // there already, and nobody's
-		assert.equal(await vput(101, 2), "stored");
-		assert.equal(await vput(102, 2, "another version's"), "missing");
-		assert.equal(await vput(101, 2, "again"), "stored"); // its own: fine, and the first envelope stays
-		assert.deepEqual(db.prepare("SELECT lower(hex(name)) AS name, lower(hex(tag)) AS tag FROM version_chunks").all().map((r) => ({ ...r })), [{ name: hexOf(name(2)), tag: hexOf(name(101)) }]);
-		assert.equal(Buffer.from(db.prepare("SELECT envelope FROM chunks WHERE name = ?").get(name(2))!.envelope as Uint8Array).toString(), "v");
-		// The names reply says whether every recent device can read these: not while a device reports an older version.
+		// The names reply says whether every recent device can read scoped chunks: not while a device reports an older version.
 		const names = async () => (await (await fetch(`http://localhost:${PORT}/vault/${v}/names`, { method: "POST", body: new Uint8Array([...tok, ...bytes(JSON.stringify({ device: "0000AAAA" }))]) })).json() as { scoped: boolean }).scoped;
 		assert.equal(await names(), true);
 		a.send(status(7, 0, "0.1.5"));
@@ -808,109 +840,54 @@ test("vput: a chunk name belongs to one version for good; an old-style chunk or 
 		a.send(status(7, 0, "0.2.0 mobile"));
 		await statsUntil(v, (s) => s.devices.some((d) => d.version === "0.2.0"));
 		assert.equal(await names(), true);
+		a.send({ t: "vput", tag: name(101), name: name(2), envelope: bytes("v") });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM version_chunks").get()!.n, 0);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks").get()!.n, 0);
 	} finally {
 		db.close();
-		a.ws.close();
 	}
 });
 
-test("Clean up removes only past, retired versions a full list confirmed: never current ones, never old-style chunks", async () => {
-	const { v, a, db } = await snapshotVaultWithDb();
+test("Clean up refuses future ranges and bad zones; a legacy mark frame closes update-needed", async () => {
+	const { v, tok, a, db } = await snapshotVaultWithDb();
 	try {
-		const vput = async (tag: number, n: number, body: string) => { a.send({ t: "vput", tag: name(tag), name: name(n), envelope: bytes(body) }); assert.equal((await a.next()).t, "stored"); };
-		const mark = async (flags: number, ...tags: number[]) => { a.send({ t: "mark", id: flags, flags, tags: tags.map(name) }); const f = await a.next(); assert.equal(f.t, "marked"); return (f as { tags: Uint8Array[] }).tags.map((t) => t[0]); };
-		a.send({ t: "put", name: name(1), envelope: bytes("old-style") });
-		await a.next();
-		await vput(101, 11, "A, part one"); // A: replaced last January
-		await vput(101, 12, "A, part two");
-		await vput(102, 21, "B is deleted"); // B: deleted last February
-		await vput(103, 31, "C is current");
-		await vput(104, 41, "D retired after the last list");
-		assert.deepEqual(await mark(1, 101, 104), []);
-		assert.deepEqual(await mark(1 | 8, 102), []);
-		await new Promise((r) => setTimeout(r, 5));
-		assert.deepEqual(await mark(2 | 4 | 16, 103), []); // a full list from a device that hasn't said who it is: not counted
+		// Pre-engine retirement reports are refused before any version is touched.
+		a.send({ t: "mark", id: 2, flags: 2, tags: [name(101)] });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM versions").get()!.n, 0);
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM lists").get()!.n, 0);
-		a.send(status(5, 0, "0.2.0"));
-		assert.deepEqual(await mark(2 | 4 | 16, 103), []); // now it is: the vault's only device has listed what it holds current
-		// When these happened, as if long ago.
-		const year = new Date().getUTCFullYear() - 1, at = (month: number, day: number) => Date.UTC(year, month, day);
-		const retire = db.prepare("UPDATE versions SET retired_at = ? WHERE tag = ?");
-		retire.run(at(0, 15), name(101));
-		retire.run(at(1, 10), name(102));
-		retire.run(at(3, 5), name(104));
-		db.prepare("UPDATE lists SET at = ?").run(at(2, 1));
-		assert.deepEqual(await cleanupSizes(v), [
-			{ at: at(0, 15), old: "A, part one".length + "A, part two".length, deleted: 0 },
-			{ at: at(1, 10), old: 0, deleted: "B is deleted".length },
-		]);
-
 		// Only ranges that end by the start of the current period, on the Worker's clock, in the browser's time zone.
-		const lastYear = [at(0, 1), Date.UTC(year + 1, 0, 1)];
+		const year = new Date().getUTCFullYear() - 1;
+		const lastYear = [Date.UTC(year, 0, 1), Date.UTC(year + 1, 0, 1)];
 		const refused = { error: "Only past periods can be cleaned up." };
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), Date.now() + 86_400_000]], zone: "UTC", months: 1 }), refused);
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), Date.UTC(year + 1, 0, 1) + 1]], zone: "UTC", months: 12 }), refused);
+		assert.deepEqual(await cleanupPost(v, { ranges: [[Date.UTC(year, 0, 1), Date.now() + 86_400_000]], zone: "UTC", months: 1 }), refused);
+		assert.deepEqual(await cleanupPost(v, { ranges: [[Date.UTC(year, 0, 1), Date.UTC(year + 1, 0, 1) + 1]], zone: "UTC", months: 12 }), refused);
 		assert.deepEqual(await cleanupPost(v, { ranges: [lastYear], zone: "Pacific/Kiritimati", months: 12 }), refused); // its year began 14 hours earlier
 		assert.deepEqual(await cleanupPost(v, { ranges: [lastYear], zone: "Not/AZone", months: 12 }), { error: "bad time zone" });
 		assert.deepEqual(await cleanupPost(v, { ranges: [], zone: "UTC", months: 12 }), refused);
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks").get()!.n, 6);
-
-		// A bounded amount a request: half of A goes, and A is then missing a chunk when a device says it's current again.
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), at(1, 1)]], zone: "UTC", months: 12, limit: 1 }), { removed: 1, more: true });
-		assert.deepEqual(await mark(2, 101, 103), [101]);
-		assert.deepEqual(await mark(2, 101), [101]); // every time, from what is stored
-		// The rest of last year: B goes; A is current now, D unconfirmed, C current, the old-style chunk nobody's.
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), Date.UTC(year + 1, 0, 1) - 14 * 3_600_000]], zone: "Pacific/Kiritimati", months: 12 }), { removed: 1, more: false });
-		const left = db.prepare("SELECT name FROM chunks").all().map((r) => Buffer.from(r.name as Uint8Array)[0]).sort((x, y) => x! - y!);
-		assert.equal(left.length, 4);
-		assert.ok(left.includes(1) && left.includes(31) && left.includes(41) && (left.includes(11) !== left.includes(12)));
-		assert.deepEqual(await cleanupSizes(v), []);
-		// Only asked (no flags), as Recently deleted does: B is named, and stays retired.
-		assert.deepEqual(await mark(0, 102, 103), [102]);
-		assert.notEqual(db.prepare("SELECT retired_at FROM versions WHERE tag = ?").get(name(102))!.retired_at, null);
-		a.send({ t: "get", name: name(21) });
-		assert.deepEqual(await a.next(), { t: "missing", name: name(21) });
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM version_chunks").get()!.n, 5); // how a missing chunk is known later
-		// Put back by a device that still has the file: A is whole again.
-		const gone = left.includes(11) ? 12 : 11;
-		await vput(101, gone, "A, again");
-		assert.deepEqual(await mark(2, 101), []);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks").get()!.n, 0);
 	} finally {
 		db.close();
-		a.ws.close();
 	}
 });
 
 const DAY = 86_400_000;
-const markOn = (a: Awaited<ReturnType<typeof connect>>) => async (flags: number, ...tags: number[]) => { a.send({ t: "mark", id: flags, flags, tags: tags.map(name) }); const f = await a.next(); assert.equal(f.t, "marked"); };
-const vputOn = (a: Awaited<ReturnType<typeof connect>>) => async (tag: number, n: number) => { a.send({ t: "vput", tag: name(tag), name: name(n), envelope: bytes(`chunk ${n}`) }); assert.equal((await a.next()).t, "stored"); };
 
-test("a device list of 64, all seen lately, confirms nothing: a 65th may have fallen off it", async () => {
+test("a legacy mark frame closes update-needed, so no device list confirms anything", async () => {
 	const { v, a, db } = await snapshotVaultWithDb();
 	try {
-		const mark = markOn(a);
-		await vputOn(a)(101, 11);
 		a.send(status(1, 0, "0.2.0"));
-		await mark(1, 101);
-		await mark(2 | 4 | 16);
-		db.prepare("UPDATE versions SET retired_at = ?").run(Date.now() - 2 * DAY);
-		db.prepare("UPDATE lists SET at = ?").run(Date.now() - DAY);
-		const add = db.prepare("INSERT INTO devices (id, last_online, version, conflicts) VALUES (?, ?, '0.2.0', 0)"), list = db.prepare("INSERT INTO lists (device, at) VALUES (?, ?)");
-		for (let i = 2; i <= 64; i++) {
-			const id = `ABCD${i.toString(16).toUpperCase().padStart(4, "0")}`;
-			add.run(id, Date.now());
-			list.run(id, Date.now() - DAY);
-		}
-		assert.deepEqual(await cleanupSizes(v), []);
-		db.prepare("UPDATE devices SET last_online = ? WHERE id = 'ABCD0040'").run(Date.now() - 31 * DAY); // one not seen lately: the rest have listed
-		assert.equal((await cleanupSizes(v)).length, 1);
+		await statsUntil(v, (s) => s.devices.some((d) => d.id === "ABCD0001"));
+		a.send({ t: "mark", id: 2 | 4 | 16, flags: 2 | 4 | 16, tags: [] });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM lists").get()!.n, 0);
 	} finally {
 		db.close();
-		a.ws.close();
 	}
 });
 
-test("a device connected for over 30 days still counts as seen lately, for scoped uploads and for confirmation", async () => {
+test("a device connected for over 30 days still counts as seen lately, for scoped uploads", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
 	const b = await connect(v, tok);
 	try {
@@ -918,44 +895,27 @@ test("a device connected for over 30 days still counts as seen lately, for scope
 		a.send(status(7, 0, "0.1.5"));
 		b.send(status(8, 0, "0.2.0"));
 		await statsUntil(v, (s) => s.devices.length === 2);
-		const mark = markOn(b);
-		await vputOn(b)(101, 11);
-		await mark(1, 101);
-		await mark(2 | 4 | 16);
 		db.prepare("UPDATE devices SET last_online = ? WHERE id = 'ABCD0007'").run(Date.now() - 40 * DAY); // a's connection opened long ago
-		db.prepare("UPDATE versions SET retired_at = ?").run(Date.now() - 2 * DAY);
-		db.prepare("UPDATE lists SET at = ?").run(Date.now() - DAY);
-		assert.deepEqual(await cleanupSizes(v), []); // a, still connected, has sent no list
 		const names = await fetch(`http://localhost:${PORT}/vault/${v}/names`, { method: "POST", body: new Uint8Array([...tok, ...bytes(JSON.stringify({ device: "ABCD0008" }))]) });
 		assert.equal(((await names.json()) as { scoped: boolean }).scoped, false); // a runs 0.1.5
+		// What it can no longer do is retire versions: its mark frames close.
+		b.send({ t: "mark", id: 2, flags: 2, tags: [name(101)] });
+		assert.equal(await b.closed, CLOSE.updateNeeded);
 	} finally {
 		db.close();
 		a.ws.close();
-		b.ws.close();
 	}
 });
 
-test("a full list dates from its first frame, flagged as such, not from an earlier report; lists of devices not seen in 30 days go", async () => {
+test("a full list's dating no longer exists: every mark frame closes update-needed", async () => {
 	const { a, db } = await snapshotVaultWithDb();
 	try {
-		const mark = markOn(a), vput = vputOn(a);
 		a.send(status(1, 0, "0.2.0"));
-		await vput(103, 31);
-		await vput(104, 41);
-		await mark(2, 103); // an ordinary report, hours before the daily list
-		await new Promise((r) => setTimeout(r, 5));
-		await mark(1, 104);
-		await new Promise((r) => setTimeout(r, 5));
-		db.prepare("INSERT INTO devices (id, last_online, version, conflicts) VALUES ('ABCD0F00', ?, '0.2.0', 0)").run(Date.now() - 40 * DAY);
-		db.prepare("INSERT INTO lists (device, at) VALUES ('ABCD0F00', ?), ('ABCD0F01', ?)").run(Date.now() - 40 * DAY, Date.now() - 50 * DAY);
-		await mark(2 | 16, 103);
-		await mark(2 | 4);
-		const retired = db.prepare("SELECT retired_at FROM versions WHERE tag = ?").get(name(104))!.retired_at as number;
-		assert.ok((db.prepare("SELECT at FROM lists WHERE device = 'ABCD0001'").get()!.at as number) > retired, "the list began after the retirement");
-		assert.deepEqual(db.prepare("SELECT device FROM lists").all().map((r) => r.device), ["ABCD0001"]);
+		a.send({ t: "mark", id: 2 | 16, flags: 2 | 16, tags: [name(103)] });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM lists").get()!.n, 0);
 	} finally {
 		db.close();
-		a.ws.close();
 	}
 });
 
@@ -964,7 +924,6 @@ test("deleting a vault takes its token; then its devices are told 4004, it can't
 	const a = await connect(v, tok), b = await connect(v, tok);
 	await a.catchUp(0);
 	await b.catchUp(0);
-	await a.publish(doc(1), "soon gone");
 	a.send(status(1));
 	await statsUntil(v, (s) => s.devices.length === 1);
 	const post = (what: string, body: Uint8Array) => fetch(`${home}/vault/${v}/${what}`, { method: "POST", body }).then((r) => r.status);
@@ -1036,18 +995,6 @@ async function tablePeer(v: string, tok: Uint8Array, migrated: boolean) {
 	return peer;
 }
 
-async function budget(peer: Awaited<ReturnType<typeof tablePeer>>, writes: number) {
-	peer.send({ t: "migrationEstimate", writes });
-	const answer = await peer.next();
-	assert.deepEqual(answer,{ t:"migrationBudget", allowed:true });
-}
-
-// A single-row part for fixtures that stage rows individually.
-async function onePart(f: Extract<ClientFrame, {t: "stageRow"}>): Promise<ClientFrame> {
-	const [data] = await Array.fromAsync(packGenesis([f]));
-	return { t: "stagePart", part: f.row.seq, data: data! };
-}
-
 test("packed genesis streams across frame and length boundaries", async () => {
 	const row = { file: doc(1), version: null, pathkey: name(2), seq: 1, deleted: null, record: new Uint8Array(GENESIS_PART_BYTES + 1) };
 	const frames = [1, 2].map(seq => ({ t: "stageRow" as const, expectedChunks: null, row: { ...row, seq } }));
@@ -1059,519 +1006,232 @@ test("packed genesis streams across frame and length boundaries", async () => {
 	assert.throws(() => [...unpackGenesis(parts.slice(0, -1))], /truncated/);
 });
 
-test("packed genesis pays only for parts, the format flag and required note indexes", async () => {
-	for (const deleted of [null, 1]) {
-		const v = vault(), tok = token(), a = await tablePeer(v,tok,false), count = 20000;
-		const host = `http://localhost:${PORT}`;
-		try {
-			const rows = function* () {
-				for (let seq = 1; seq <= count; seq++) {
-					const file = doc(0), pathkey = name(0);
-					new DataView(file.buffer).setUint32(0, seq);
-					new DataView(pathkey.buffer).setUint32(0, seq);
-					const row = { file, pathkey, seq, deleted, version: null, record: new Uint8Array(deleted ? 124 : 108) };
-					yield { t: "stageRow" as const, expectedChunks: null, row };
-				}
-			};
-			const writes = async () => (await stats(host,v)).rowsWrittenToday;
-			const estimate = await estimateGenesis(rows()); await budget(a,estimate);
-			const before = await writes();
-			let part = 0;
-			for await (const data of packGenesis(rows())) {
-				a.send({ t: "stagePart", part: ++part, data });
-				assert.deepEqual(await a.next(), { t: "stagedPart", seq: part });
-			}
-			a.send({ t: "genesis", base: 0, rows: count });
-			assert.deepEqual(await a.next(), { t: "format", table: true });
-			assert.equal(part, 4);
-			assert.equal(await writes() - before, estimate);
-			assert.equal(estimate, count * (deleted ? 2 : 3) + 2 * part + 2);
-		} finally {
+test("a table-negotiated legacy session's staging and genesis frames close update-needed", async () => {
+	const v = vault(), tok = token();
+	let a = await tablePeer(v, tok, false);
+	try {
+		const rows = function* () {
+			for (let seq = 1; seq <= 3; seq++) yield { t: "stageRow" as const, expectedChunks: null, row: { file: doc(seq), version: null, pathkey: name(seq), seq, deleted: null, record: bytes("sealed") } };
+		};
+		for (const f of rows()) {
+			a.send(f);
+			assert.equal(await a.closed, CLOSE.updateNeeded, f.t);
+			const b = await tablePeer(v, tok, false);
 			a.ws.close();
-			// Tear down the measured vault so the next independent measurement
-			// has room under the dashboard's shared Free plan allowance.
-			assert.ok((await fetch(host + "/vault/" + v + "/delete",{method:"POST",body:tok})).ok);
+			a = b;
 		}
+		const [data] = await Array.fromAsync(packGenesis([{ t: "stageRow", expectedChunks: null, row: { file: doc(1), version: null, pathkey: name(1), seq: 1, deleted: null, record: bytes("sealed") } }]));
+		a.send({ t: "stagePart", part: 1, data: data! });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		a = await tablePeer(v, tok, false);
+		a.ws.close();
+		a = await tablePeer(v, tok, false);
+		a.send({ t: "genesis", base: 0, rows: 1 });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		// The in-place migration is retired (plan 023 Phase 1): the vault stays unmigrated.
+		a = await tablePeer(v, tok, false);
+		a.ws.close();
+	} finally {
+		a.ws.close();
 	}
 });
 
-test("migration budget subtracts writes already used and a refusal stages nothing", async () => {
-	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
-	const a = await tablePeer(v,tok,false);
-	try {
-		const host = `http://localhost:${PORT}`, other = await connect(vault(),token());
-		try {
-			await other.catchUp(0);
-			const overview = await ownerOverview(host);
-			const needed = overview.limits.rowsWrittenPerDay - overview.usage.rowsWrittenToday;
-			await budget(a,needed); // exactly fits
-			await other.publish(doc(1),"another vault spends from the same daily allowance");
-			a.send({ t: "migrationEstimate", writes: needed });
-			assert.deepEqual(await a.next(),{ t:"migrationBudget", allowed:false });
-			assert.equal((await ownerOverview(host)).vaults.find(row => row.id === v)?.migrationNeedsWrites,needed);
-		} finally { other.ws.close(); }
-		a.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
-		assert.deepEqual(await a.next(),{ t: "migrationFailed", reason: "migration estimate required before staging" });
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n,0);
-		assert.equal(await legacy.publish(doc(1),"still on legacy sync"),1);
-	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
-});
-
-test("a failed genesis write leaves legacy sync active and exposes no partial table", async () => {
+test("migration estimate and staging close update-needed and stage nothing", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const a = await tablePeer(v, tok, false);
 	try {
-		const frames = [1, 2].map(seq => ({ t: "stageRow" as const, expectedChunks: null, row: {
-			file: doc(seq), version: null, pathkey: name(seq), seq, deleted: null, record: bytes("sealed")
-		} }));
-		const [data] = await Array.fromAsync(packGenesis(frames));
-		const part = { t: "stagePart" as const, part: 1, data: data! };
-		db.exec("CREATE TRIGGER no_stage BEFORE INSERT ON genesis_parts BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
-		await budget(a,genesisWrites(2,0,1));
-		a.send(part); assert.deepEqual(await a.next(), { t: "migrationWriteFailed" });
-		db.exec("DROP TRIGGER no_stage");
-		await budget(a,genesisWrites(2,0,1));
-		a.send(part); assert.deepEqual(await a.next(), { t: "stagedPart", seq: 1 });
-		db.exec("CREATE TRIGGER no_commit BEFORE INSERT ON settings WHEN NEW.key='attachmentTable' BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
+		a.send({ t: "migrationEstimate", writes: 1 });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		const b = await tablePeer(v, tok, false);
+		b.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
+		assert.equal(await b.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
+		// Legacy sync is what the refusal says it is: the vault's sessions are readers now.
+		const writer = await connect(v, tok);
+		writer.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("still on legacy sync") });
+		assert.equal(await writer.closed, CLOSE.updateNeeded);
+		writer.ws.close();
+	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
+});
+
+test("a refused genesis leaves no partial table and no failure marker", async () => {
+	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
+	const a = await tablePeer(v, tok, false);
+	try {
 		a.send({ t: "genesis", base: 0, rows: 2 });
-		assert.deepEqual(await a.next(), { t: "migrationWriteFailed" });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()!.n, 0);
 		assert.equal(db.prepare("SELECT value FROM settings WHERE key='attachmentTable'").get(), undefined);
-		assert.equal((await (await fetch(`http://localhost:${PORT}/test-stats/${v}`)).json()).migration, "failedToday");
-		assert.equal(await legacy.publish(doc(3), "still legacy"), 1);
-		db.exec("DROP TRIGGER no_commit");
-		await budget(a,genesisWrites(2,0,1));
-		a.send({ t: "genesis", base: 0, rows: 2 });
-		assert.deepEqual(await a.next(), { t: "format", table: false });
-		await budget(a,genesisWrites(2,0,1));
-		a.send(part); assert.deepEqual(await a.next(), { t: "stagedPart", seq: 1 });
-		a.send({ t: "genesis", base: 1, rows: 2 });
-		assert.deepEqual(await a.next(), { t: "format", table: true });
-		assert.equal(await legacy.closed, CLOSE.updateNeeded);
+		assert.notEqual((await (await fetch(`http://localhost:${PORT}/test-stats/${v}`)).json()).migration, "failedToday");
 	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
 });
 
-test("a returning connection reclaims abandoned genesis parts and preserves a live contender", async () => {
+test("a returning connection finds nothing to reclaim: staging closes update-needed", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
-	const a = await tablePeer(v,tok,false), b = await tablePeer(v,tok,false);
+	const a = await tablePeer(v, tok, false), b = await tablePeer(v, tok, false);
 	try {
-		const frame = { t: "stagePart" as const, part: 1, data: Uint8Array.of(0) };
-		for (const peer of [a,b]) { await budget(peer,genesisWrites(1,0,1)); peer.send(frame); assert.equal((await peer.next()).t,"stagedPart"); }
-		db.exec("CREATE TRIGGER no_delete BEFORE DELETE ON genesis_parts BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
-		a.send({ t: "genesis", base: 0, rows: 1 });
-		assert.deepEqual(await a.next(),{ t: "migrationFailed", reason: "invalid staged migration data" });
-		a.ws.close(); await a.closed;
-		const count = () => db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n;
-		assert.equal(count(),2);
-		db.exec("DROP TRIGGER no_delete");
-		const c = await tablePeer(v,tok,false);
-		try {
-			assert.equal(count(),1);
-			assert.notEqual((await (await fetch(`http://localhost:${PORT}/test-stats/${v}`)).json()).migration,"failedToday");
-			b.send(frame);
-			assert.deepEqual(await b.next(),{ t: "migrationFailed", reason: "conflicting staged rows or parts" });
-		} finally { c.ws.close(); }
-	} finally { db.close(); a.ws.close(); b.ws.close(); legacy.ws.close(); }
+		for (const peer of [a, b]) {
+			peer.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
+			assert.equal(await peer.closed, CLOSE.updateNeeded);
+		}
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
+		const c = await tablePeer(v, tok, false);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
+		c.ws.close();
+	} finally { db.close(); legacy.ws.close(); }
 });
 
-test("genesis checks the legacy head and complete row count, switches once and closes old devices", async () => {
+test("genesis closes update-needed on a legacy vault, whatever its head or row count", async () => {
 	const v = vault(), tok = token();
 	const legacy = await connect(v, tok), a = await tablePeer(v, tok, false), b = await tablePeer(v, tok, false);
-	const row = { file: doc(1), version: name(2), pathkey: name(3), record: bytes("sealed"), deleted: null, seq: 1 };
 	try {
-		const stage = async () => {
-			await budget(a,genesisWrites(1,0,1));
-			a.send(await onePart({ t: "stageRow", expectedChunks: null, row }));
-			assert.deepEqual(await a.next(), { t: "stagedPart", seq: 1 });
-		};
-		await stage();
-		const base = await legacy.publish(doc(8), "a note changed");
-		a.send({ t: "genesis", base: 0, rows: 1 });
-		assert.deepEqual(await a.next(), { t: "format", table: false });
-		await budget(a,genesisWrites(1,0,1));
-		a.send({ t: "genesis", base, rows: 1 });
-		assert.deepEqual(await a.next(), { t: "migrationFailed", reason: "incomplete genesis" });
-		await stage();
-		a.send({ t: "genesis", base, rows: 1 });
-		assert.deepEqual(await a.next(), { t: "format", table: true });
-		assert.deepEqual(await b.next(), { t: "format", table: true });
-		assert.equal(await legacy.closed, CLOSE.updateNeeded);
-		b.send({ t: "genesis", base, rows: 0 }); // the loser's import can't replace the winner's
-		assert.deepEqual(await b.next(), { t: "format", table: true });
-		b.send({ t: "since", after: 0 });
-		assert.deepEqual(await b.next(), { t: "row", row });
-		assert.deepEqual(await b.next(), { t: "tableSynced", seq: 1 });
-		assert.deepEqual((await a.catchUp(0)).got, ["1:8:u:a note changed"]);
-		const old = await connect(v, tok);
-		old.send({ t: "subscribe", after: 0 });
-		assert.equal(await old.closed, CLOSE.updateNeeded);
-	} finally { legacy.ws.close(); a.ws.close(); b.ws.close(); }
-});
-
-test("notes share path CAS and keep text across deletion, replay and restore", async () => {
-	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
-	const a = await tablePeer(v, tok, false);
-	const send = async (f: ClientFrame) => { a.send(f); return a.next(); };
-	const note = { file: doc(1), version: null, pathkey: name(1), record: bytes("sealed note identity and path"), seq: 1, deleted: null };
-	const deleted = { ...note, file: doc(2), record: bytes("sealed prior deletion vector"), seq: 2, deleted: 123 };
-	try {
-		const head = await legacy.publish(doc(22), "original Yjs state");
-		await budget(a,genesisWrites(1,1,2));
-		for (const row of [note, deleted])
-			assert.deepEqual(await send(await onePart({ t: "stageRow", expectedChunks: null, row })), { t: "stagedPart", seq: row.seq });
-		assert.deepEqual(await send({ t: "genesis", base: head, rows: 2 }), { t: "format", table: true });
-		assert.equal(await legacy.closed, CLOSE.updateNeeded);
-		const peer = await tablePeer(v, tok, true);
-		try {
-			peer.send({ t: "since", after: 0 });
-			for (const row of [note, deleted]) assert.deepEqual(await peer.next(), { t: "row", row });
-			assert.deepEqual(await peer.next(), { t: "tableSynced", seq: 2 });
-			const set = { t: "set", file: doc(3), req: doc(3), base: null, expectedChunks: null, version: null,
-				pathkey: note.pathkey, record: bytes("independently created note") } as const;
-			const refused = (req: Uint8Array, row: typeof note | typeof deleted) => ({ t: "refused", row, req, missing: false });
-			assert.deepEqual(await send(set), refused(set.req, note));
-			assert.deepEqual(await send({ ...set, version: name(4), expectedChunks: 0 }), refused(set.req, note));
-			const pathkey = name(3);
-			assert.deepEqual(await send({ ...set, pathkey }), { t: "ok", req: set.req, seq: 3 });
-			const created = { ...note, file: set.file, pathkey, record: set.record, seq: 3 };
-			assert.deepEqual(await peer.next(), { t: "row", row: created });
-			// A file ID has one kind for life. Only attachments declare chunks.
-			const rename = { ...set, req: doc(4), base: 3, pathkey: name(4), record: bytes("sealed new path") };
-			assert.deepEqual(await send({ ...rename, expectedChunks: 0 }), refused(rename.req, created));
-			assert.deepEqual(await send({ ...rename, expectedChunks: 0, version: name(4) }), refused(rename.req, created));
-			assert.deepEqual(await send(rename), { t: "ok", req: rename.req, seq: 4 });
-			const live = { ...created, seq: 4, pathkey: rename.pathkey, record: rename.record };
-			assert.deepEqual(await peer.next(), { t: "row", row: live });
-			const del = { t: "del", file: live.file, req: doc(5), base: 4 } as const;
-			assert.deepEqual(await send(del), refused(del.req, live));
-			const tombstone = { ...del, record: bytes("sealed note identity, path and deleter vector") };
-			const ok = { t: "ok", req: del.req, seq: 5 };
-			assert.deepEqual(await send(tombstone), ok);
-			assert.deepEqual(await send(tombstone), ok);
-			const gone = await peer.next();
-			assert.ok(gone.t === "row" && typeof gone.row.deleted === "number");
-			assert.deepEqual(gone.row, { ...live, seq: 5, record: tombstone.record, deleted: gone.row.deleted });
-			assert.equal((await send({ ...rename, base: 5, req: doc(6) })).t, "refused");
-			await a.publish(doc(22), "concurrent Yjs update");
-			const restore = { t: "restore", req: doc(7), file: live.file, pathkey: live.pathkey, record: live.record, base: 5, expectedChunks: null } as const;
-			assert.deepEqual(await send(restore), { t: "ok", req: restore.req, seq: 6 });
-			assert.deepEqual(await peer.next(), { t: "row", row: { ...live, seq: 6 } });
-			assert.deepEqual(await send({ ...restore, req: doc(8) }), refused(doc(8), { ...live, seq: 6 }));
-			assert.deepEqual((await a.catchUp(0)).got, ["1:22:u:original Yjs state", "2:22:u:concurrent Yjs update"]);
-			assert.equal(db.prepare("SELECT COUNT(*) AS n FROM versions").get()!.n, 0);
-		} finally { peer.ws.close(); }
-	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
-});
-
-test("a recently seen legacy client does not block genesis", async () => {
-	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
-	const a = await tablePeer(v, tok, false);
-	try {
-		legacy.send({t:"status", id:doc(1).slice(0,4), version:"0.2.5", conflicts:0});
 		await legacy.catchUp(0);
-		await budget(a, genesisWrites(0,0,0));
-		a.send({t:"genesis", base:0, rows:0});
-		assert.deepEqual(await a.next(), {t:"format", table:true});
-		assert.equal(await legacy.closed, CLOSE.updateNeeded);
-	} finally { a.ws.close(); legacy.ws.close(); db.close(); }
+		a.send({ t: "genesis", base: 0, rows: 1 });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		b.send({ t: "genesis", base: 0, rows: 0 });
+		assert.equal(await b.closed, CLOSE.updateNeeded);
+		// An old device's read still works: every legacy session is a moveReader now, in everything but name.
+		const old = await connect(v, tok);
+		assert.deepEqual((await old.catchUp(0)).got, []);
+		old.ws.close();
+	} finally { legacy.ws.close(); }
 });
 
-test("table CAS includes renames, replays exact answers and distinguishes restoring from reviving", async () => {
+
+test("set, del and restore frames close update-needed: the table's CAS is the engine's now", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const a = await tablePeer(v, tok, false);
 	try {
-		await budget(a,genesisWrites(0,0,0));
-		a.send({ t: "genesis", base: 0, rows: 0 });
-		assert.deepEqual(await a.next(), { t: "format", table: true });
-		assert.equal(await legacy.closed, CLOSE.updateNeeded);
-		for (const n of [10, 11, 12]) {
-			a.send({ t: "vput", tag: name(n), name: name(n + 10), envelope: bytes("chunk") });
-			assert.deepEqual(await a.next(), { t: "stored", name: name(n + 10) });
-		}
-		const change = async (f: ClientFrame) => { a.send(f); return a.next(); };
-		const set = { t: "set", expectedChunks: 1, req: doc(1), file: doc(3), base: null, version: name(10), pathkey: name(4), record: bytes("original") } as const;
-		const ok = (req: number, seq: number) => ({ t: "ok", req: doc(req), seq });
-		db.exec("CREATE TRIGGER fail_answer BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT, 'storage full'); END");
-		assert.deepEqual(await change(set), { t: "refused", missing: true, row: null, req: set.req });
-		assert.equal(db.prepare("SELECT 1 FROM attachments").get(), undefined);
-		db.exec("DROP TRIGGER fail_answer");
-		assert.deepEqual(await change(set), ok(1, 1));
-		const rename = { ...set, req: doc(2), base: 1, pathkey: name(5), record: bytes("renamed") };
-		assert.deepEqual(await change(rename), ok(2, 2));
-		const stale = { ...set, req: doc(3), base: 1, version: name(11), record: bytes("edit before rename") };
-		const row = { file: set.file, version: set.version, pathkey: rename.pathkey, record: rename.record, deleted: null, seq: 2 };
-		const refusal = { t: "refused", req: stale.req, missing: false, row };
-		assert.deepEqual(await change(stale), refusal);
-		assert.deepEqual(await change({ ...set, file: doc(8), pathkey: rename.pathkey, req: doc(4) }), { ...refusal, req: doc(4) });
-		const monitor = await connect(v + "?multipart&deviceUpdates", tok);
-		monitor.send({t:"table"}); assert.equal((await monitor.next()).t,"multipart"); assert.equal((await monitor.next()).t,"format");
-		const outdated = await tablePeer(v, tok, true);
-		const reason = new Promise<string>(resolve => outdated.ws.addEventListener("close", event => resolve(event.reason), {once:true}));
-		outdated.send(status(9, 0, "0.2.6"));
-		outdated.send({ t: "del", req: doc(5), file: set.file, base: 2 });
-		assert.equal(await outdated.closed, CLOSE.updateNeeded);
-		assert.equal(await reason, "update needed for attachment deletion");
-		assert.equal((await stats("http://localhost:"+PORT, v)).devices.find(d => d.id === "ABCD0009")?.updateNeeded, true);
-		const warning = {t:"deviceUpdateNeeded",id:Uint8Array.of(0xab,0xcd,0,9),needed:true};
-		assert.deepEqual(await monitor.next(),warning);
-		const names = async () => (await (await fetch("http://localhost:"+PORT+"/vault/"+v+"/names", {
-			method:"POST", body:Buffer.concat([tok,bytes("{}")])})).json() as {updateNeeded:string[]}).updateNeeded;
-		assert.deepEqual(await names(), ["ABCD0009"]);
-		monitor.send(status(9,0,"0.2.7"));
-		assert.deepEqual(await monitor.next(), {...warning,needed:false});
-		assert.deepEqual(await names(), []);
-		monitor.ws.close();
-		assert.deepEqual(await change(stale), refusal);
-		const del = { t: "del", req: doc(5), file: set.file, base: 2, record: bytes("sealed deletion") } as const;
-		assert.deepEqual(await change(del), ok(5, 3));
-		const restore = { t: "restore", expectedChunks: 1, req: doc(6), file: set.file, base: 3, pathkey: rename.pathkey, record: rename.record } as const;
-		assert.deepEqual(await change(restore), ok(6, 4));
-		assert.deepEqual(await change(del), ok(5, 3));
-		assert.deepEqual(await change(stale), { ...refusal, row: { ...row, seq: 4 } });
-		assert.deepEqual(await change(set), ok(1, 1));
-		assert.deepEqual(await change({ ...del, req: doc(7) }), { ...refusal, req: doc(7), row: { ...row, seq: 4 } });
-		assert.deepEqual(await change({ t: "forget", req: set.req }), { t: "forgotten", req: set.req });
-		assert.equal(db.prepare("SELECT 1 FROM attachment_answers WHERE req = ?").get(set.req), undefined);
-		assert.equal(db.prepare("SELECT 1 FROM attachment_answers WHERE req = ?").get(stale.req), undefined);
-		assert.equal((await change(set)).t, "refused");
-		assert.deepEqual(await change({ ...set, req: doc(19), file: doc(20), base: 1, pathkey: rename.pathkey }), { t: "refused", req: doc(19), missing: false, row: null });
-		const vb = db.prepare("SELECT retired_at FROM versions WHERE tag = ?");
-		assert.equal(vb.get(set.version)!.retired_at, null);
-		assert.deepEqual(await change({ ...del, req: doc(8), base: 4 }), ok(8, 5));
-		const retired = vb.get(set.version)!.retired_at;
-		assert.equal(typeof retired, "number");
-		assert.deepEqual(await change({ ...set, version: name(11), req: doc(9), base: 5 }), ok(9, 6));
-		assert.equal(vb.get(set.version)!.retired_at, retired);
-		assert.equal(vb.get(name(11))!.retired_at, null);
-		const returning = await tablePeer(v, tok, true);
-		try {
-			returning.send(restore);
-			assert.deepEqual(await returning.next(), ok(6, 4)); // lost answer, after a different version revived the file
-		} finally { returning.ws.close(); }
-		const year = new Date().getUTCFullYear() - 1, at = Date.UTC(year, 0, 2);
-		db.prepare("UPDATE versions SET retired_at = ? WHERE tag = ?").run(at, set.version);
-		db.prepare("UPDATE chunks SET uploaded_at = ?").run(at);
-		assert.deepEqual(await cleanupSizes(v), [{ at, old: 5, deleted: 5 }]);
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at, at + 1]], zone: "UTC", months: 1 }), { removed: 2, more: false });
-		assert.equal(db.prepare("SELECT count(*) AS n FROM chunks WHERE name = ?").get(name(21))!.n, 1);
-		const missing = { ...set, version: name(12), base: 6, req: doc(10) };
-		const noChunk = await change(missing);
-		assert.equal(noChunk.t === "refused" && noChunk.missing, true);
-		a.send({ t: "vput", tag: name(12), name: name(22), envelope: bytes("chunk") });
-		await a.next();
-		assert.deepEqual(await change(missing), ok(10, 7));
-		assert.deepEqual(await change({ ...del, req: doc(12), base: 7 }), ok(12, 8));
-		db.prepare("UPDATE versions SET retired_at = ? WHERE tag = ?").run(at, name(12));
-		assert.deepEqual(await cleanupPost(v, { ranges: [[at, at + 1]], zone: "UTC", months: 1 }), { removed: 1, more: false });
-		const gone = await change({ ...restore, req: doc(13), base: 8 });
-		assert.equal(gone.t === "refused" && gone.missing && gone.row?.seq, 8);
-		assert.equal(vb.get(name(12))!.retired_at, at);
-		const reseal = { t: "reseal", req: doc(14), file: set.file, base: 8, record: bytes("sealed tombstone") } as const;
-		const limit = (await ownerOverview(`http://localhost:${PORT}`)).limits.rowsWrittenPerDay;
-		const exhaust = db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES ('testRowsWrittenToday',?)");
-		const replenish = db.prepare("DELETE FROM settings WHERE key='testRowsWrittenToday'");
-		exhaust.run(limit);
-		assert.deepEqual(await change(reseal), { ...gone, req: reseal.req });
-		await a.publish(doc(18), "user edit before background maintenance");
-		replenish.run();
-		db.exec("CREATE TRIGGER no_reseal BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
-		assert.deepEqual(await change(reseal), { ...gone, req: reseal.req });
-		db.exec("DROP TRIGGER no_reseal");
-		db.exec("CREATE TRIGGER busy_reseal BEFORE INSERT ON attachment_answers BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");
-		const transient = { t:"refused", req:reseal.req, row:null, missing:true };
-		assert.deepEqual(await change(reseal), transient);
-		db.exec("DROP TRIGGER busy_reseal");
-		const directory = join(dev.persistDir, "v3/do/ownsync-Owner");
-		const ownerDb = new DatabaseSync(join(directory,readdirSync(directory).find(file => /^[a-f0-9]{64}\.sqlite$/.test(file))!));
-		ownerDb.exec("ALTER TABLE vaults RENAME TO unavailable_vaults");
-		try { assert.deepEqual(await change(reseal), transient); }
-		finally { ownerDb.exec("ALTER TABLE unavailable_vaults RENAME TO vaults"); ownerDb.close(); }
-		assert.deepEqual(await change(reseal), ok(14, 9));
-		exhaust.run(limit);
-		assert.deepEqual(await change(reseal), ok(14, 9));
-		replenish.run();
-		assert.ok(gone.t === "refused" && gone.row);
-		assert.deepEqual(await change({ ...reseal, req: doc(15) }), { t: "refused", req: doc(15), missing: false,
-			row: { ...gone.row, seq: 9, record: reseal.record } });
-		assert.equal(vb.get(name(12))!.retired_at, at);
-		const live = { ...set, req: doc(16), file: doc(16), expectedChunks: 0, version: name(16) };
-		assert.deepEqual(await change(live), ok(16, 10));
-		assert.deepEqual(await change({ ...reseal, file: live.file, base: 10, req: doc(17) }), ok(17, 11));
-		assert.equal(vb.get(live.version)!.retired_at, null);
-	} finally { db.close(); legacy.ws.close(); a.ws.close(); }
+		a.send({ t: "set", req: doc(1), file: doc(3), base: null, expectedChunks: null, version: null, pathkey: name(1), record: bytes("independently created note") });
+		assert.equal(await a.closed, CLOSE.updateNeeded);
+		const b = await tablePeer(v, tok, false);
+		b.send({ t: "del", req: doc(2), file: doc(3), base: 1 });
+		assert.equal(await b.closed, CLOSE.updateNeeded);
+		const c = await tablePeer(v, tok, false);
+		c.send({ t: "restore", req: doc(3), file: doc(3), base: 1, expectedChunks: null, pathkey: name(1), record: bytes("sealed") });
+		assert.equal(await c.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()!.n, 0);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachment_answers").get()!.n, 0);
+		// What the same vault's sessions can still do: read, and report a device.
+		const reader = await connect(v, tok);
+		reader.send({ t: "table" });
+		assert.deepEqual(await reader.next(), { t: "format", table: false });
+		reader.send(status(11, 0, "0.2.7"));
+		await statsUntil(v, (s) => s.devices.some((d) => d.id === "ABCD000B"));
+		reader.ws.close();
+	} finally { db.close(); legacy.ws.close(); }
 });
 
-test("scoped declarations distinguish partial uploads, complete uploads and empty files", async () => {
-	const peer = await tablePeer(vault(), token(), false);
-	const send = async (f: ClientFrame) => { peer.send(f); return peer.next(); };
-	const set = { t: "set", req: doc(1), file: doc(2), base: null, version: name(3), pathkey: name(4), expectedChunks: 2, record: bytes("sealed") } as const;
+
+test("table CAS writes close update-needed; a 0.2.6-status device is marked update-needed on its refusal", async () => {
+	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
+	const a = await tablePeer(v, tok, false);
 	try {
-		await budget(peer,genesisWrites(0,0,0));
-		await send({ t: "genesis", base: 0, rows: 0 });
-		assert.deepEqual(await send({ t: "vput", tag: set.version, name: name(1), envelope: bytes("a") }), { t: "stored", name: name(1) });
-		const refused = { t: "refused", req: set.req, row: null, missing: true };
-		assert.deepEqual(await send(set), refused);
-		assert.deepEqual(await send({ t: "vput", tag: set.version, name: name(2), envelope: bytes("b") }), { t: "stored", name: name(2) });
-		assert.deepEqual(await send(set), { t: "ok", req: doc(1), seq: 1 });
-		assert.deepEqual(await send({ t: "vput", tag: set.version, name: name(3), envelope: bytes("extra") }), { t: "missing", name: name(3) });
-		assert.deepEqual(await send({ ...set, req: doc(3), base: 1, version: name(5), expectedChunks: 0 }), { t: "ok", req: doc(3), seq: 2 });
-		const unscoped = await send({ ...set, req: doc(4), base: 2, expectedChunks: null, version: name(6) });
-		assert.equal(unscoped.t, "refused");
+		const monitor = await connect(v + "?multipart&deviceUpdates", tok);
+		try {
+			monitor.send({t:"table"}); assert.equal((await monitor.next()).t,"multipart"); assert.equal((await monitor.next()).t,"format");
+			a.send(status(9, 0, "0.2.6"));
+			const reason = new Promise<string>(resolve => a.ws.addEventListener("close", event => resolve((event as CloseEvent).reason), {once:true}));
+			a.send({ t: "del", req: doc(5), file: doc(1), base: 2 });
+			assert.equal(await a.closed, CLOSE.updateNeeded);
+			assert.equal(await reason, "update needed"); // the legacy close, not the attachment-deletion one
+			assert.equal((await stats("http://localhost:"+PORT, v)).devices.find(d => d.id === "ABCD0009")?.updateNeeded, true);
+			const warning = {t:"deviceUpdateNeeded",id:Uint8Array.of(0xab,0xcd,0,9),needed:true};
+			assert.deepEqual(await monitor.next(),warning);
+			const names = async () => (await (await fetch("http://localhost:"+PORT+"/vault/"+v+"/names", {
+				method:"POST", body:Buffer.concat([tok,bytes("{}")])})).json() as {updateNeeded:string[]}).updateNeeded;
+			assert.deepEqual(await names(), ["ABCD0009"]);
+			monitor.send(status(9,0,"0.2.7"));
+			assert.deepEqual(await monitor.next(), {...warning,needed:false});
+			assert.deepEqual(await names(), []);
+		} finally { monitor.ws.close(); }
+		// The rest of the CAS family closes the same way.
+		for (const f of [
+			{ t: "vput", tag: name(10), name: name(20), envelope: bytes("chunk") },
+			{ t: "reseal", req: doc(14), file: doc(1), base: 1, record: bytes("sealed tombstone") },
+			{ t: "forget", req: doc(1) },
+		] as ClientFrame[]) {
+			const b = await tablePeer(v, tok, false);
+			b.send(f);
+			assert.equal(await b.closed, CLOSE.updateNeeded, f.t);
+		}
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachment_answers").get()!.n, 0);
+	} finally { db.close(); legacy.ws.close(); }
+});
+
+
+test("scoped declarations are the engine's now: vput and set close update-needed", async () => {
+	const peer = await tablePeer(vault(), token(), false);
+	try {
+		peer.send({ t: "vput", tag: name(3), name: name(1), envelope: bytes("a") });
+		assert.equal(await peer.closed, CLOSE.updateNeeded);
 	} finally { peer.ws.close(); }
 });
 
-test("genesis checks scoped live versions, preserves cleaned tombstones, and grants the legacy exception only to imported versions", async () => {
+test("genesis closes update-needed before any scoped or tombstone check", async () => {
 	const { v, tok, a: old, db } = await snapshotVaultWithDb();
 	const peer = await tablePeer(v, tok, false);
-	const send = async (f: ClientFrame) => { peer.send(f); return peer.next(); };
-	const scoped = { file: doc(1), version: name(2), pathkey: name(3), record: bytes("scoped"), seq: 1, deleted: null };
-	const legacy = { ...scoped, file: doc(4), version: name(5), pathkey: name(6), record: bytes("legacy"), seq: 2 };
-	const past = Date.UTC(new Date().getUTCFullYear() - 1, 0, 1);
-	const tombstone = { ...scoped, file: doc(7), version: name(8), pathkey: name(9), seq: 3, deleted: past };
-	const stage = async () => {
-		await budget(peer,genesisWrites(2,2,4));
-		for (const [row, expectedChunks] of [[scoped, 2], [legacy, null], [tombstone, 1]] as const) {
-			assert.deepEqual(await send(await onePart({ t: "stageRow", row, expectedChunks })), { t: "stagedPart", seq: row.seq });
-		}
-		assert.deepEqual(await send(await onePart({ t:"stageRow", row:{...tombstone,file:doc(20),version:name(21),seq:4,deleted:null},
-			expectedChunks:1,dateAtCommit:true })), {t:"stagedPart",seq:4});
-	};
 	try {
-		old.send({ t: "put", name: name(10), envelope: bytes("old-style bytes") });
-		assert.equal((await old.next()).t, "stored");
-		old.send({ t: "vput", tag: scoped.version, name: name(11), envelope: bytes("a") });
-		assert.equal((await old.next()).t, "stored");
-		await stage();
-		assert.deepEqual(await send({ t: "genesis", base: 0, rows: 4 }), { t: "migrationFailed", reason: "incomplete genesis version" });
-		old.send({ t: "vput", tag: scoped.version, name: name(12), envelope: bytes("b") });
-		assert.equal((await old.next()).t, "stored");
-		await stage();
-		const before = Date.now();
-		assert.deepEqual(await send({ t: "genesis", base: 0, rows: 4 }), { t: "format", table: true });
-		const at = Number(db.prepare("SELECT deleted FROM attachments WHERE file = ?").get(doc(20))!.deleted);
-		assert.ok(at >= before && at <= Date.now());
-		assert.equal(db.prepare("SELECT retired_at FROM versions WHERE tag = ?").get(name(21))!.retired_at,at);
-		assert.equal(await old.closed, CLOSE.updateNeeded);
-
-		const restore = { t: "restore", req: doc(13), base: tombstone.seq, file: tombstone.file, pathkey: tombstone.pathkey, record: tombstone.record } as const;
-		for (const [req, expectedChunks] of [[13, 0], [14, 1], [15, null]] as const) {
-			assert.deepEqual(await send({ ...restore, req: doc(req), expectedChunks }), { t: "refused", missing: true, req: doc(req), row: tombstone });
-		}
-		assert.deepEqual(await send({ t: "set", req: doc(16), file: legacy.file, version: legacy.version, pathkey: name(14), record: legacy.record, base: 2, expectedChunks: null }), { t: "ok", req: doc(16), seq: 5 });
-		assert.deepEqual(await send({ t: "del", req: doc(17), file: legacy.file, base: 5, record: bytes("sealed deletion") }), { t: "ok", req: doc(17), seq: 6 });
-		db.prepare("UPDATE chunks SET uploaded_at = ?").run(past);
-		db.prepare("UPDATE versions SET retired_at = ? WHERE tag = ?").run(past, legacy.version);
-		assert.deepEqual(await cleanupPost(v, { ranges: [[past, past + 1]], zone: "UTC", months: 1 }), { removed: 0, more: false });
-		assert.deepEqual(await send({ t: "get", name: name(10) }), { t: "chunk", name: name(10), envelope: bytes("old-style bytes") });
-		assert.deepEqual(await send({ ...restore, req: doc(18), file: legacy.file, base: 6, expectedChunks: null, pathkey: legacy.pathkey, record: legacy.record }), { t: "ok", req: doc(18), seq: 7 });
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM version_chunks WHERE tag = ?").get(legacy.version)!.n, 0);
-	} finally { db.close(); old.ws.close(); peer.ws.close(); }
+		peer.send({ t: "genesis", base: 0, rows: 4 });
+		assert.equal(await peer.closed, CLOSE.updateNeeded);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()!.n, 0);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
+		old.ws.close();
+	} finally { db.close(); peer.ws.close(); }
 });
 
-test("table paging resumes after the last row even when the reader changes a row between pages", async () => {
+
+test("a legacy del closes update-needed; since on an unmigrated vault still wants the table", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const peer = await tablePeer(v, tok, false);
 	try {
-		await budget(peer,genesisWrites(0,0,0));
-		peer.send({ t: "genesis", base: 0, rows: 0 }); await peer.next();
-		const ins = db.prepare("INSERT INTO attachments(file, version, pathkey, record, seq) VALUES (?, ?, ?, ?, ?)");
-		const key = (i: number) => { const id = doc(0); new DataView(id.buffer).setUint32(0, i); return id; };
-		const count = 402;
-		for (let i = 1; i <= count; i++) {
-			const pathkey = name(0);
-			new DataView(pathkey.buffer).setUint32(0, i);
-			ins.run(key(i), name(1), pathkey, bytes("sealed"), i);
-		}
-		peer.send({ t: "since", after: 0 });
-		let last = 0;
-		for (;;) {
-			const f = await peer.next();
-			if (f.t === "tableMore") { assert.equal(f.seq, last); break; }
-			assert.equal(f.t, "row"); if (f.t === "row") assert.equal(f.row.seq, ++last);
-		}
-		peer.send({ t: "del", req: doc(2), file: key(1), base: 1, record: bytes("sealed deletion") });
-		assert.deepEqual(await peer.next(), { t: "ok", req: doc(2), seq: count + 1 });
-		peer.send({ t: "since", after: last });
-		for (let i = last + 1; i <= count + 1; i++) {
-			const f = await peer.next();
-			assert.equal(f.t === "row" && f.row.seq, i);
-		}
-		assert.deepEqual(await peer.next(), { t: "tableSynced", seq: count + 1 });
-		peer.send({ t: "del", req: doc(3), file: key(2), base: 2, record: bytes("sealed deletion") });
-		assert.deepEqual(await peer.next(), { t: "ok", req: doc(3), seq: count + 2 });
-		const live = await peer.next();
-		assert.equal(live.t === "row" && live.row.seq, count + 2);
+		peer.send({ t: "del", req: doc(2), file: doc(1), base: 1, record: bytes("sealed deletion") });
+		assert.equal(await peer.closed, CLOSE.updateNeeded);
+		const reader = await tablePeer(v, tok, false);
+		reader.send({ t: "since", after: 0 });
+		assert.equal(await reader.closed, CLOSE.badMessage); // the vault never migrated: no attachment table
+		reader.ws.close();
 	} finally { db.close(); legacy.ws.close(); peer.ws.close(); }
 });
 
-test("multipart waits for a recent named peer to update and installs complete snapshots atomically", async () => {
-	const v = vault(), tok = token(), old = await tablePeer(v, tok, false);
-	await budget(old, genesisWrites(0, 0, 0));
-	old.send({ t: "genesis", base: 0, rows: 0 });
-	assert.deepEqual(await old.next(), { t: "format", table: true });
-	const modern = async (enabled: boolean) => {
-		const peer = await connect(v + "?multipart&deviceUpdates", tok);
-		peer.send({ t: "table" });
-		assert.deepEqual(await peer.next(), { t: "multipart", enabled });
-		assert.deepEqual(await peer.next(), { t: "format", table: true });
-		return peer;
-	};
-	const a = await modern(false);
-	await old.catchUp(0);
-	assert.equal(await old.publish(doc(1), "old text"), 1);
-	old.send(status(7, 0, "0.2.6"));
-	await fetch("http://localhost:"+PORT+"/vault/"+v+"/names", { method:"POST", body:new Uint8Array([...tok, ...bytes(JSON.stringify({device:"ABCD0007", name:"iPad"}))]) });
-	a.send({ t: "enableMultipart" });
-	assert.deepEqual(await a.next(), { t: "multipartBlocked", device: "iPad" });
-	assert.equal(await old.publish(doc(2), "still syncing"), 2);
-	old.ws.close(); await old.closed;
-	const upgraded = await modern(false);
-	upgraded.send(status(7, 0, "0.2.7"));
-	assert.deepEqual(await a.next(), { t: "multipart", enabled: true });
-	upgraded.ws.close(); await upgraded.closed;
-	assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
-	assert.equal((await a.next()).t, "unidentifiedUpdate");
-	const stage = async (peer: typeof a, index: number, value: string) => {
-		peer.send({ t: "stageUpdate", index, envelope: bytes(value) });
-		assert.deepEqual(await peer.next(), { t: "partStored" });
-	};
-	await stage(a, 0, "interrupted");
-	a.ws.close(); await a.closed;
-	const b = await modern(true);
-	try {
-		assert.deepEqual((await b.catchUp(0)).got, ["1:1:u:old text", "2:2:u:still syncing"]);
-		await stage(b, 0, "first"); await stage(b, 1, "last");
-		b.send({ t: "finishUpdate", count: 2, doc: doc(1), base: 1, publish: null });
-		assert.deepEqual(await b.next(), { t: "partStored" });
-		assert.deepEqual((await b.catchUp(0)).got, ["2:2:u:still syncing", "3:1:S:first", "4:1:S:last"]);
-	} finally { b.ws.close(); }
+
+test("the multipart reply says off on a legacy vault; its handshake and update frames close update-needed", async () => {
+	const v = vault(), tok = token();
+	// A ?multipart import reader still gets its negotiation answer: the frame is kept.
+	const a = await connect(v + "?multipart&deviceUpdates", tok);
+	a.send({ t: "table" });
+	assert.deepEqual(await a.next(), { t: "multipart", enabled: false });
+	assert.deepEqual(await a.next(), { t: "format", table: false });
+	for (const f of [
+		{ t: "enableMultipart" },
+		{ t: "stageUpdate", index: 0, envelope: bytes("part") },
+		{ t: "finishUpdate", count: 1, doc: doc(1), base: 0, publish: null },
+	] as ClientFrame[]) {
+		const b = await connect(v + "?multipart", tok);
+		b.send(f);
+		assert.equal(await b.closed, CLOSE.updateNeeded, f.t);
+	}
+	a.ws.close();
 });
 
-test("a device that disconnects or leaves releases the waiting upload without another request", async () => {
-	const recentWindow = 30 * 24 * 60 * 60 * 1000;
-	for (const exit of ["expire", "leave"]) {
+
+test("a legacy device that disconnects or leaves changes no negotiation state; its upload frames close update-needed", async () => {
+	for (const exit of ["close", "leave"]) {
 		const {v,tok,a:legacy,db} = await snapshotVaultWithDb();
 		const old = await tablePeer(v,tok,false);
 		let modern: Awaited<ReturnType<typeof connect>> | undefined;
 		try {
-			await budget(old,genesisWrites(0,0,0));
-			old.send({t:"genesis",base:0,rows:0});
-			assert.deepEqual(await old.next(),{t:"format",table:true});
-			await legacy.closed;
 			old.send(status(9,0,"0.2.6"));
 			await statsUntil(v,s => s.devices.some(d => d.id === "ABCD0009"));
 			modern = await connect(v+"?multipart&deviceUpdates",tok);
 			modern.send({t:"table"});
 			assert.deepEqual(await modern.next(),{t:"multipart",enabled:false});
-			assert.deepEqual(await modern.next(),{t:"format",table:true});
+			assert.deepEqual(await modern.next(),{t:"format",table:false});
+			// The waiting list is unreachable now: enableMultipart itself closes.
 			modern.send({t:"enableMultipart"});
-			assert.deepEqual(await modern.next(),{t:"multipartBlocked",device:"ABCD0009"});
-			if (exit === "expire") {
-				// Compress the device's existing 30-day age at the close write. The
-				// production alarm must schedule itself and fire without a new frame.
-				db.exec(`CREATE TRIGGER age_device AFTER UPDATE OF last_online ON devices
-					WHEN NEW.id='ABCD0009' AND NEW.last_online >= OLD.last_online
-					BEGIN UPDATE devices SET last_online=NEW.last_online-${recentWindow}+1000 WHERE id=NEW.id; END`);
+			assert.equal(await modern.closed, CLOSE.updateNeeded);
+			modern = undefined;
+			if (exit === "close") {
 				old.ws.close(); await old.closed;
 			} else {
 				const home = "http://localhost:"+PORT, device = Uint8Array.of(0xab,0xcd,0,9);
@@ -1580,10 +1240,16 @@ test("a device that disconnects or leaves releases the waiting upload without an
 				const reply = await fetch(home+"/vault/"+v+"/leave", {method:"POST",body:Buffer.concat([proof,device])});
 				assert.equal(reply.status, 200);
 			}
-			assert.deepEqual(await modern.next(),{t:"multipart",enabled:true});
+			// The exit itself is uneventful: a fresh reader still negotiates the same off answer.
+			const fresh = await connect(v+"?multipart",tok);
+			fresh.send({t:"table"});
+			assert.deepEqual(await fresh.next(),{t:"multipart",enabled:false});
+			assert.deepEqual(await fresh.next(),{t:"format",table:false});
+			fresh.ws.close();
 		} finally { db.close(); modern?.ws.close(); old.ws.close(); legacy.ws.close(); }
 	}
 });
+
 
 test("an unidentified 4005 records and announces the first authenticated refusal of each UTC day", async () => {
 	const {v, tok, a, db} = await snapshotVaultWithDb();
@@ -1594,20 +1260,21 @@ test("an unidentified 4005 records and announces the first authenticated refusal
 		monitor.send({t:"table"});
 		assert.deepEqual(await monitor.next(), {t:"multipart",enabled:false});
 		assert.deepEqual(await monitor.next(), {t:"format",table:false});
-		await budget(monitor, genesisWrites(0,0,0));
-		monitor.send({t:"genesis",base:0,rows:0});
-		assert.deepEqual(await monitor.next(), {t:"format",table:true});
-		monitor.send({t:"enableMultipart"});
-		assert.deepEqual(await monitor.next(), {t:"multipart",enabled:true});
 		const names = async () => (await (await fetch(home+"/vault/"+v+"/names", {
 			method:"POST", body:Buffer.concat([tok,bytes("{}")])
 		})).json()) as {unidentifiedUpdateAt:number|null;updateNeeded:string[]};
+		// An unidentified session's refused write is what the gate closes on now.
+		const refused = async () => {
+			const writer = await connect(v, tok);
+			writer.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("x") });
+			assert.equal(await writer.closed, CLOSE.updateNeeded);
+		};
 		assert.equal(await (await connect(v, token())).closed, CLOSE.unauthorized);
 		assert.equal((await names()).unidentifiedUpdateAt, null);
 		assert.equal((await stats(home,v)).unidentifiedUpdateAt, null);
 		let previous = 0;
 		for (let i = 0; i < 2; i++) {
-			assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+			await refused();
 			const report = await names(), at = report.unidentifiedUpdateAt;
 			assert.ok(at !== null && Number.isSafeInteger(at) && at > previous);
 			assert.deepEqual(report.updateNeeded, []);
@@ -1618,11 +1285,8 @@ test("an unidentified 4005 records and announces the first authenticated refusal
 			assert.equal(dashboard?.unidentifiedUpdateAt, at);
 			assert.deepEqual(overview.devices, []);
 			previous = at;
-			assert.equal(await (await connect(v, tok)).closed, CLOSE.updateNeeded);
+			await refused();
 			assert.equal((await names()).unidentifiedUpdateAt, at, "dismissal survives repeated refusals on the same UTC day");
-			monitor.send({t:"table"});
-			assert.deepEqual(await monitor.next(), {t:"multipart", enabled:true});
-			assert.deepEqual(await monitor.next(), {t:"format", table:true});
 			if (!i) {
 				const yesterday = new Date(at);
 				yesterday.setUTCDate(yesterday.getUTCDate() - 1);
