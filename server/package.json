@@ -12,7 +12,6 @@
 		"typecheck": "wrangler types && tsc -p ."
 	},
 	"devDependencies": {
-		"@cloudflare/workers-types": "^5.20261113.1",
 		"esbuild": "0.28.2",
 		"fake-indexeddb": "6.2.8",
 		"miniflare": "5.20261110.2-beta",
