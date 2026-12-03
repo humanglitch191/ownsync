@@ -19,7 +19,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | IN PROGRESS (ruling recorded; bundled with 023) |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | DONE (f37445b; two-model verify trail — 6.1 full pass found the drop-result defect, 6.2 verified the fix and signed MERGE-READY) |
-| 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | TODO |
+| 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | IN PROGRESS (investigation-first; REJECTED-with-evidence is a valid outcome) |
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | DONE (92668e2; workerd SQLite caps statements at 100 bound params — batch size recorded in code) |
@@ -33,7 +33,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | IN PROGRESS (Phase 1 gate; Phase 2 deferred one release) |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | (before/with 023) | TODO |
 | 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
-| 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | TODO |
+| 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | IN PROGRESS |
 | 027 | Remove keys.remove()/nextRecovery | P2 | M | — | DONE (482632b+9d9a5fb; one two-rotation test case deleted, named in the commit) |
 | 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4) | TODO |
 | 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | DONE (bc96efd+e0caf9a; real-Worker move test with sensitivity check; fixture extended at runtime only) |
