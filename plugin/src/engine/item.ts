@@ -120,12 +120,17 @@ export type MergeStrategy<C> = (base: C, mine: C, theirs: C) => {
 const newest = <T>(list?: T[]) => list?.[list.length - 1];
 const id = () => crypto.randomUUID().replace(/-/g, '');
 export interface ItemSession { generation?: number; absence?: "ask" | "gone" }
+// The incoming head cannot belong to this item's state: unsupported format, wrong vault,
+// item, incarnation or kind. Deterministic per delivery, never resolved by a retry.
+export class MismatchedHeader extends Error {
+    constructor() { super('Unsupported or mismatched item header'); }
+}
 export class Item<B extends Header, C> {
     constructor(private readonly device: string, private readonly store: Store<B, C>, private readonly link: WorkerLink<B, C>, private readonly adapter: Adapter<B, C>, private readonly merge: MergeStrategy<C>, private readonly equal: (a: C, b: C) => boolean = Object.is, private readonly session: ItemSession = {}) { }
     private check(base: B, head: B) {
         if (!this.link.supports(head) || head.version !== 1 || head.vault !== base.vault || head.item !== base.item ||
             head.incarnation !== base.incarnation || head.kind !== base.kind)
-            throw Error('Unsupported or mismatched item header');
+            throw new MismatchedHeader();
     }
     private draft(s: State<B, C>, value: C) {
         return this.link.seal({ ...s.base, epoch: this.link.epoch(), op: id(), deleted: false }, value, this.link.last(s.base));
@@ -388,6 +393,7 @@ export class Item<B extends Header, C> {
                 s.placement = { ...s.placement, id: id(), shown: attempt.mine, path, deleted: false };
             }
             else if (reply.reason === 'epoch' && p.epoch !== this.link.epoch()) attempt.sending = false;
+            else attempt.sending = false; // An answer with no matching branch: never resend blindly; the next prepare() re-decides.
         });
     }
     pull(head: B) {
