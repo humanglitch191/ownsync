@@ -83,6 +83,14 @@ export class VaultClient {
     // items skip the oversize re-read until the budget generation changes.
     private fitItems=new Set<string>();
     private lastBudget=0;
+    // The reconnect gate: every mutation path marks its item here, and after the
+    // first full post-startup pass the sweep revisits only inbox rows and marked
+    // items. flush() marks as well — Obsidian's host events mutate through
+    // LocalItem methods (diskSaved/outsideSave/diskRemoved/retry) whose only
+    // engine entry point is flush(), so without marking there a reconnect would
+    // skip their persisted pending attempts.
+    private touchedItems=new Set<string>();
+    private settledOnce=false;
     private generation=0;
     private status:Status="offline";
     private readonly screen=fresh();
@@ -247,6 +255,7 @@ export class VaultClient {
         return pending;
     }
     async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
+        this.touchedItems.add(item);
         checkPath(path);
         const local=await this.open({...this.initial(item,inc,kind),path});
         await local.retry({path,deleted:false});
@@ -388,6 +397,7 @@ export class VaultClient {
         return local;
     }
     async answerMissing(item:string,answer:"delete everywhere"|"bring back",expected?:{op:string;path:string},absent?:()=>Promise<boolean>){
+        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
             const local=await this.item(item);
             const state=await local.state();
@@ -416,9 +426,11 @@ export class VaultClient {
     }
     resumePending(){return this.recover()}
     private async recover(){
+        const full=!this.settledOnce;
         const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+','), inbox=this.prefix+"in/";
         const pendingKeys=await this.db.keys(inbox);
-        const ids=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
+        const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
+        const ids=new Set(inboxItems);
         const rows=new Map(localKeys.map(key=>[JSON.parse(key.slice(5))[1] as string,key]));
         for(const item of rows.keys())ids.add(item);
         if(this.status==="synced"){
@@ -429,13 +441,25 @@ export class VaultClient {
         }
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
             if(await this.sizePaused(item))return;
-            if(rows.has(item))await this.storedItem(item,rows.get(item));
-            await this.drain(item);await this.publish(item);
+            if(inboxItems.has(item)){
+                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                await this.drain(item);await this.publish(item);return;
+            }
+            // The first pass after startup is full by design — persisted pending
+            // offline edits flush there; later passes trust that any mutation goes
+            // through a marking path, flush() included.
+            if(full){
+                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                await this.publish(item);return;
+            }
+            if(this.touchedItems.has(item))await this.publish(item);
         }));
+        if(full){this.settledOnce=true;this.touchedItems.clear()}
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
         if(f.t==="item"){
+            this.touchedItems.add(f.item);
             await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
             this.failed.delete(f.item);
             if(this.status==="synced" || this.status==="daily limit")
@@ -553,6 +577,7 @@ export class VaultClient {
         return (await this.sessions.get(item))?.missing?"missing on this device":"ready";
     }
     async retryItem(item:string){
+        this.touchedItems.add(item);
         this.noRoom.delete(item);
         await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
         this.oversized.delete(item);this.fitItems.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
@@ -698,6 +723,7 @@ export class VaultClient {
                 row.base.op===state.base.op && !row.pins.length && !row.attempts?.length && !row.replacement),state.base.epoch);
     }
     async flush(item:string){
+        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
             const empty=await this.drain(item);
             await this.publish(item);
@@ -768,6 +794,7 @@ export class VaultClient {
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
+        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
             const local=await this.item(item);
             const accepted=await local.replace(value,screen,op,release);
@@ -777,10 +804,12 @@ export class VaultClient {
     }
     async resolve(item:string,screen:Sample<string>,op:string,range:readonly [number,number]|null,
                   observed:string,choice:string,release:VersionKey[]){
+        this.touchedItems.add(item);
         const result=resolveRange(screen.value,range,observed,choice);
         return result!==null && this.replace(item,result,screen,op,release);
     }
     async restoreVersion(item:string,key:VersionKey,screen:Sample<Value>,op:string){
+        this.touchedItems.add(item);
         const source=await this.version(item,key);
         if(source.deleted || source.content===null)throw Error("Version has no content");
         const target=await (await this.item(item)).state();
