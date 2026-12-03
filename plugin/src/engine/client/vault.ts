@@ -79,6 +79,10 @@ export class VaultClient {
     private failed = new Set<string>();
     private blocked = new Set<string>();
     private oversized=new Map<string,number>();
+    // Negative size cache: items known to fit the current budget, so ordinary
+    // items skip the oversize re-read until the budget generation changes.
+    private fitItems=new Set<string>();
+    private lastBudget=0;
     private generation=0;
     private status:Status="offline";
     private readonly screen=fresh();
@@ -117,6 +121,7 @@ export class VaultClient {
             read:(n,stage)=>chunkStore(db.update<Uint8Array,Uint8Array|undefined>(this.prefix+"chunk/"+stage+"/"+n,x=>({result:x}))),
             write:(n,b,stage)=>chunkStore(db.update(this.prefix+"chunk/"+stage+"/"+n,()=>({put:b,result:undefined})))
         },budget,(epoch,head,slot,owner)=>this.permits(epoch,head,slot,owner));
+        this.lastBudget=this.codec.allowance.bytes;
         const sink:ConnectionSink={
             cursor:async()=>{
                 let seq=await db.update<number,number>(this.prefix+"cursor",v=>({result:v??0}));
@@ -520,9 +525,14 @@ export class VaultClient {
     }
     private async sizePaused(item:string){
         if(this.oversized.get(item)===this.codec.allowance.bytes)return true;
+        if(this.codec.allowance.bytes===this.lastBudget && this.fitItems.has(item))return false;
         const limit=await this.db.update<number,number|undefined>(this.prefix+"oversize/"+item,n=>({result:n}));
-        if(limit!==this.codec.allowance.bytes)return false;
-        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");return true;
+        if(limit!==this.codec.allowance.bytes){
+            if(this.codec.allowance.bytes===this.lastBudget)this.fitItems.add(item);
+            return false;
+        }
+        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");
+        this.fitItems.delete(item);return true;
     }
     private async pauseSize(item:string){
         this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");
@@ -545,7 +555,7 @@ export class VaultClient {
     async retryItem(item:string){
         this.noRoom.delete(item);
         await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
-        this.oversized.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
+        this.oversized.delete(item);this.fitItems.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
         this.inflight.delete(item);
         await this.serialize(item,async()=>{
             await this.storedItem(item);
@@ -555,6 +565,7 @@ export class VaultClient {
     async changeBudget(bytes:number){
         if(bytes===this.codec.allowance.bytes)return;
         this.codec.allowance.resize(bytes);
+        this.fitItems.clear();this.lastBudget=bytes;
         await this.retrySizePaused();
     }
     async retrySizePaused(){
