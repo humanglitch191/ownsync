@@ -5,6 +5,8 @@ import { listEntryBytes, openHeadList, publicationEntry, sealHeadList, type Head
 interface RotationWire { send(bytes: Uint8Array): void; read(): Promise<Uint8Array> }
 type Opened = Awaited<ReturnType<typeof openHeadList>>;
 type ChainKeys = { vmk: Uint8Array; opening: string };
+type ChainEntry = Pick<HeadListRef, "epoch" | "opening">;
+type Remember = Parameters<typeof openHeadList>[5];
 
 async function answer(w: RotationWire, includeHeads = false) {
     // A subscribed scanner can receive item broadcasts between request and reply.
@@ -67,7 +69,7 @@ export async function stage(w: RotationWire, vault: Uint8Array, vmk: Uint8Array,
     }, pages(w), check);
 }
 
-async function lookup(w: RotationWire) {
+export async function lookup(w: RotationWire) {
     w.send(encodeRotation({t:"rotationList"}));
     const reply = await answer(w);
     if (reply.t !== "rotationList" && reply.t !== "noList") throw Error("Rotation lookup failed");
@@ -79,6 +81,11 @@ export async function install(w: RotationWire, ref: HeadListRef) {
     if (winner.t !== "rotationList" || winner.activeEpoch !== ref.epoch || winner.epoch !== ref.epoch)
         throw Error("Rotation publication refused");
     return winner;
+}
+// Kept (the 026 sweep's grep covered only the plugin tree): the server's cross-package tests
+// read the winning rotation list through this wrapper.
+export function openWinner(w: RotationWire, vault: Uint8Array, vmk: Uint8Array, ref: HeadListRef, verified: ChainEntry, remember: Remember) {
+    return openHeadList(vault, vmk, ref, pages(w), verified, remember);
 }
 // latest and remember use durable device storage, scoped to this vault. keysFor uses the verified membership chain.
 export async function publishIfMissing(w: RotationWire, vault: Uint8Array, epoch: number,
