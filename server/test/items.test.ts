@@ -17,7 +17,7 @@ const resolver = registerHooks({
 	},
 });
 const {HISTORY_COUNT}=await import("../src/itemsHistory.ts");
-const { decodeItemServer, encodeItemClient, decodeItemClient, snapshotPages } = await import("../src/itemsWire.ts").finally(() => resolver.deregister());
+const { decodeItemServer, encodeItemClient, decodeItemClient, encodeVersionsPage, PAGE_ROWS, snapshotPages } = await import("../src/itemsWire.ts").finally(() => resolver.deregister());
 
 // startDev uses a fixed entry point. Give it a separate tree so its build and this fixture cannot affect the deployed entry point.
 const serverRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -75,8 +75,9 @@ function vault(t: TestContext) {
 			return queue.shift()!;
 		}
 		function send(f: ItemClientFrame) { ws.send(encodeItemClient(f)); }
+		function raw(bytes: Uint8Array) { ws.send(bytes); }
 		return {
-			next, send, hello: () => ws.send(encodeClient({ t: "hello", token: new Uint8Array(32) })), ask: async (f: ItemClientFrame) => {
+			next, send, raw, hello: () => ws.send(encodeClient({ t: "hello", token: new Uint8Array(32) })), ask: async (f: ItemClientFrame) => {
 				send(f);
 				return next();
 			}, closed, close: () => ws.close(), queue
@@ -274,6 +275,37 @@ test("the 50-version cap excludes unresolved copies; the byte cap counts chunk b
 		assert.equal((await a.ask(put(61 + i, i, { item, path, chunks: Array(13).fill(chunk) }))).t, "ok");
 	}
 	assert.equal(await list(item), 1);
+});
+test("a cursor-carrying versions request pages under the row budget; a plain request streams everything in one turn", { timeout: 20000 }, async t => {
+	const v = vault(t), a = await v.connect(), p = put(1, 0);
+	assert.equal((await a.ask(p)).t, "ok");
+	// One put keeping a page plus one copies makes that many never-pruned clash rows.
+	const copies = Array.from({ length: PAGE_ROWS + 1 }, () => ({ head: body("kept"), chunks: [] }));
+	assert.equal((await a.ask(put(2, 1, { keep: copies }))).t, "ok");
+	// The old wire: no cursor, one synchronous turn, no versionsMore — old plugins are unaffected.
+	a.send({ t: "versions", item: p.item });
+	let plain = 0;
+	for (;;) {
+		const f = await a.next();
+		if (f.t === "versionsDone") break;
+		assert.equal(f.t, "versionInfo");
+		plain++;
+	}
+	assert.equal(plain, PAGE_ROWS + 1);
+	// The paged wire: a page of rows, then versionsMore carrying the last row sent as the cursor.
+	// The listing runs newest first, so a fresh page starts above the newest row.
+	a.raw(encodeVersionsPage({ item: p.item, rev: Number.MAX_SAFE_INTEGER, n: Number.MAX_SAFE_INTEGER }));
+	let rows = 0;
+	for (;;) {
+		const f = await a.next();
+		if (f.t === "versionsDone") break;
+		if (f.t === "versionInfo") { rows++; continue; }
+		assert.equal(f.t, "versionsMore");
+		assert.equal(rows, PAGE_ROWS);
+		assert.deepEqual(f, { t: "versionsMore", item: p.item, rev: 2, n: 2 });
+		a.raw(encodeVersionsPage({ item: f.item, rev: f.rev, n: f.n }));
+	}
+	assert.equal(rows, PAGE_ROWS + 1);
 });
 test("an admitted peer's encrypted head carries the outcome of a delayed put past a later edit", { timeout: 15000 }, async t => {
 	const v = vault(t), a = await v.connect(), key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
