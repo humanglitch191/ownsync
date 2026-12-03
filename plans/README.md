@@ -16,7 +16,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 006 | Unicode format-char sanitizer for stored names | P1 | S | — | DONE (96d5a44; classes identical to memberSettings) |
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | DONE (225e2aa; stash-verified the new test fails without the fix) |
 | 008 | Owner code into secret storage | P2 | S | — | DONE (348368f; one-time localStorage migration in start()) |
-| 009 | Page the versions listing | P2 | S–M | — | TODO |
+| 009 | Page the versions listing | P2 | S–M | — | IN PROGRESS (bundled with the 025 unblock: the copy-list word + tsconfig + five workers-types casts from the recorded recipe, then digest/b64url/leaveProof; independent verify planned) |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | DONE (c748c1a; ruling recorded as decision 4; refreshMultipart lazy on connect/close/leave/names; Pairing alarm kept and extended by 005) |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | DONE (f37445b; two-model verify trail — 6.1 full pass found the drop-result defect, 6.2 verified the fix and signed MERGE-READY) |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | DONE (1e5580d; CONFIRMED by repro on unmodified code, then fixed — sessions and put replies route by the frame's own incarnation, in-flight ops bound to their sending session, refused heads of other incarnations quarantined+reported, never inboxed; 2 verify rounds) |
