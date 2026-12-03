@@ -83,8 +83,8 @@ export default {
 			const deployed = Date.parse(env.CF_VERSION_METADATA?.timestamp ?? "") || 0; // missing: the window is long shut
 			if (req.method !== "POST" || req.headers.get("origin") !== url.origin) return Response.json({ error: "wrong origin" }, { status: 403 });
 			if (!key) return Response.json({ error: "no setup key" }, { status: 503 });
-			const proof = await req.text();
-			if (proof.length > 1024) return Response.json({ error: "wrong key" }, { status: 400 });
+		const proof = new TextDecoder().decode(await boundedBody(req, 1024));
+		if (proof.length > 1024) return Response.json({ error: "wrong key" }, { status: 400 });
 			const expected = hex(await digest(`ownsync-setup\n${url.origin}\n${env.SETUP_KEY}`));
 			// Wrong tries are counted per connection, so a stranger's guesses lock out only the stranger. Kept as a hash
 			// keyed with the setup key, never the address itself.
@@ -1659,7 +1659,7 @@ type Box = { sealed?: Uint8Array; expires: number; used: boolean };
 
 export class Pairing extends DurableObject<Env> {
 	async fetch(req: Request): Promise<Response> {
-		const body = req.method === "PUT" ? new Uint8Array(await req.arrayBuffer()) : null; // before reading state, so no await splits check and write
+		const body = req.method === "PUT" ? await boundedBody(req, 1024) : null; // before reading state, so no await splits check and write
 		const box = await this.ctx.storage.get<Box>("box");
 		if (body) {
 			if (body.length === 0 || body.length > 1024) return new Response("bad size", { status: 400 });
