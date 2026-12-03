@@ -87,13 +87,13 @@ Invalidate in `changeBudget` (`fitItems.clear(); this.lastBudget=bytes;`) and in
 ### Step 2: The corrected gate — `touched`, with the first post-startup pass full
 
 1. Add `private touchedItems=new Set<string>()` and `private settledOnce=false`.
-2. Mark `touched` at: `create`, `replace`, `resolve`, `restoreVersion`, `answerMissing`, `retryItem`, and in `receive`'s item-frame branch (items with inbox rows are processed anyway, but marking keeps them safe if their row is removed by a successor).
+2. Mark `touched` at: `create`, `replace`, `resolve`, `restoreVersion`, `answerMissing`, `retryItem`, in `receive`'s item-frame branch, **and at the top of `flush()`** (the universal post-mutation trigger for all host-side LocalItem flows). Amendment (2026-12-03, executor-discovered): the client mutation methods alone are NOT a complete marking list — Obsidian's host events (modify/delete/rename/typing) mutate items through `LocalItem` methods (`diskRemoved`/`outsideSave`/`diskSaved`/`retry`) that reach the engine only via `flush()`, persisting a `sending` attempt with no inbox row; gating without marking `flush` stalls offline edits (empirical repro: an offline save calls zero of the client mutation methods, and today's sweep is the only thing that re-sends it). The cost of marking at `flush`'s entry is bounded over-marking (focus-close flushes mark their focused items).
 3. Rewrite `recover()`:
    - Inbox items: always `storedItem` + `drain` + `publish` (unchanged — the delivery-recovery path).
    - Non-inbox items: if `!this.settledOnce` → full treatment (`storedItem` + `publish`) — this is the restart flush of persisted pending offline edits. If `this.settledOnce` → `publish` **only if `touchedItems.has(item)`**; skip otherwise.
    - When a full pass completes (the `!settledOnce` branch runs to the end of its iteration): set `this.settledOnce=true; this.touchedItems.clear();` — the settle point. Subsequent reconnect sweeps then cost only inbox + touched items.
    - Record as a comment at the skip site: *the first pass after startup is full by design — persisted pending edits flush there; later passes trust that any mutation goes through a marking path.*
-4. `publish` and `drain` must NOT mark `touched` themselves (they run for already-touched/inbox items; self-marking would make the set grow to everything).
+4. `publish` and `drain` must NOT mark `touched` themselves (they run for already-touched/inbox items; self-marking would make the set grow to everything). `flush` DOES mark — at its entry, before it calls drain/publish — because flush is the choke point host mutations reach first.
 
 **Verify**: `cd plugin && npx tsc -noEmit` → exit 0.
 
@@ -102,7 +102,7 @@ Invalidate in `changeBudget` (`fitItems.clear(); this.lastBudget=bytes;`) and in
 Add to `vault.test.ts`:
 1. **Pending offline edits survive restart**: seed a persisted attempt (`attempts` with `sending`) for an item, construct a FRESH client (simulating restart), connect, and assert the pending edit publishes on the first sweep.
 2. **Second reconnect skips untouched items**: after a full pass with no mutations, drive a second `synced` transition with the instrumented db from Step 0 and assert zero `state()`/`turn` reads for the untouched majority (and no behavioral change — all items still reported ready).
-3. **Touched items still publish on reconnect**: mutate one item in-session (without awaiting its publish), force a disconnect/reconnect, assert it publishes.
+3. **Host-mutation flow publishes on reconnect**: this is the executor-discovered case (amendment above) — simulate an Obsidian-style offline save through the LocalItem path (`local.outsideSave` or equivalent, spying that NONE of create/replace/resolve/restoreVersion/answerMissing/retryItem is called), confirm a `sending` attempt persists with no inbox row, then disconnect/reconnect and assert the attempt re-sends (puts 0→1). This test is the gating's fourth and most important regression case.
 4. Existing reconnect/replay/restart cases pass unchanged — especially any that pin retry-on-reconnect behavior.
 
 **Verify**: `cd plugin && npm test` → all pass including the three new cases; re-run the Step-0 bench and record the after-table.
