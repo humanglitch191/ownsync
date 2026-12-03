@@ -1,6 +1,6 @@
 import {FileSystemAdapter,Platform,type App,type DataAdapter,type TFile} from 'obsidian';
 import type {Adapter,Header,Projection,Sample} from '../engine/item.ts';
-import {editNote,hasOpenNote,sourceEditor} from './editor.ts';
+import {hasOpenNote} from './editor.ts';
 
 export type Install = {kind:'installed'|'changed'} | {kind:'blocked';reason:string}
     | {kind:'unfinished'|'no-room';reason:string;reopen:true};
@@ -179,21 +179,4 @@ export class ProjectionPort<B extends Header,C> implements Adapter<B,C>{
         const result=this.work.result;this.work=undefined;
         return result.kind==='unfinished'||result.kind==='no-room'?'blocked':result.kind;
     }
-}
-
-type Host<B extends Header,C>=Pick<Adapter<B,C>,'sample'|'alternatePath'>;
-export function notePort<B extends Header>(app:App,file:TFile,host:Host<B,string>){
-    const files=new Files(app);
-    return new ProjectionPort<B,string>(host.sample,host.alternatePath,q=>{
-        const path=file.path;
-        if(q.base.path!==path||q.base.deleted)return Promise.resolve(blocked('Placement requires the core'));
-        return hasOpenNote(app,path)?Promise.resolve(editNote(()=>sourceEditor(app,path),q.sample.value,q.target)):
-            files.note(file,q.sample.value,q.target);
-    });
-}
-export function attachmentPort<B extends Header>(app:App,file:TFile,host:Host<B,Uint8Array>){
-    const files=new Files(app);
-    return new ProjectionPort<B,Uint8Array>(host.sample,host.alternatePath,q=>
-        q.base.path!==file.path||q.base.deleted?Promise.resolve(blocked('Placement requires the core')):
-        files.attachment(file,q.sample.value,q.target),equal);
 }

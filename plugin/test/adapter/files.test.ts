@@ -13,7 +13,8 @@ import {Item,type Header,type State} from '../../src/engine/item.ts';
 
 const stub=fileURLToPath(new URL('./obsidian-api.cjs',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{obsidian:stub}});
-const {Files,notePort,attachmentPort,inspectPath}=jiti('../../src/adapter/files.ts') as typeof import('../../src/adapter/files.ts');
+const {Files,inspectPath}=jiti('../../src/adapter/files.ts') as typeof import('../../src/adapter/files.ts');
+const {notePort,attachmentPort}=jiti('./ports.ts') as typeof import('./ports.ts');
 const {editNote,hasOpenNote,openNotePaths}=jiti('../../src/adapter/editor.ts') as typeof import('../../src/adapter/editor.ts');
 const {FileSystemAdapter}=jiti(stub);
 const {Transaction}=jiti('@codemirror/state') as typeof import('@codemirror/state');
