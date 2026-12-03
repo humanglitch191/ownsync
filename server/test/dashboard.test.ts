@@ -4,7 +4,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, webcrypto } from "node:crypto";
-import { decodeServer, encodeClient } from "../src/wire.ts";
+import { boundedBody, decodeServer, encodeClient } from "../src/wire.ts";
 import { SETUP_KEY, startDev } from "./devServer.ts";
 
 const dev = await startDev();
@@ -205,4 +205,26 @@ test("a new setup key (the owner redeployed) replaces every passkey and ends eve
 	assert.equal((await call("/api/login/verify", { response: await OWNER_KEY.get((await call("/api/login/options", {})).body as { challenge: string }) })).status, 401);
 	assert.deepEqual((await call("/api/overview", undefined, { cookie: done.cookie! })).body.passkeys.map((p: { id: string }) => p.id), [fresh.id]);
 	assert.deepEqual((await setup(NEW, { newKey: NEW })).body, { error: "used" });
+});
+
+test("a body over 64 KB without a Content-Length is still refused, and boundedBody reads at most limit + 1 bytes", async () => {
+	// Chunked (no Content-Length), so the old header check never saw it: the cap is on bytes actually read.
+	const tooBig = new Uint8Array(64 * 1024 + 1);
+	const streamed = await fetch(`${ORIGIN}/api/vault-code`, {
+		method: "POST",
+		headers: { origin: ORIGIN },
+		body: new ReadableStream({ start(c) { c.enqueue(tooBig); c.close(); } }),
+		duplex: "half",
+	});
+	assert.equal(streamed.status, 413);
+	assert.deepEqual((await streamed.json().catch(() => ({}))), { error: "too large" });
+
+	// The reader every route now shares: a 1 MB stream yields its first 1025 bytes and nothing more.
+	const mega = new Uint8Array(1024 * 1024).fill(7);
+	const overflowing = new Request("http://x/", { method: "POST", body: new ReadableStream({ start(c) { c.enqueue(mega); } }), duplex: "half" });
+	const capped = await boundedBody(overflowing, 1024);
+	assert.equal(capped.length, 1025);
+	assert.deepEqual(capped, mega.subarray(0, 1025));
+	// A body under the limit arrives whole.
+	assert.deepEqual(await boundedBody(new Request("http://x/", { method: "POST", body: new Uint8Array([1, 2, 3]) }), 1024), new Uint8Array([1, 2, 3]));
 });
