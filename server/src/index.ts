@@ -269,8 +269,9 @@ export class Vault extends DurableObject<Env> {
 				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown; removedDevice?: unknown };
 				try { n = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
 				if (this.frozen && (!n || typeof n !== "object" || Object.keys(n).length)) return new Response("Move in progress", { status: 409 });
-				// No control characters: kept to printable text.
-				const clean = (x: unknown) => (typeof x === "string" ? Array.from(x).filter((c) => c >= " " && c !== "\u007f").join("").trim().slice(0, 40) : "");
+			// No control or format characters (bidi overrides, zero-width marks, surrogates,
+			// line/paragraph separators): kept to printable text, as the plugin's own display path does.
+			const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, "").trim().slice(0, 40) : "");
 				const device = typeof n.device === "string" && /^[0-9A-F]{8}$/.test(n.device) ? n.device : null;
 				if (device) this.write("INSERT INTO devices (id, last_online, version, conflicts, name) VALUES (?, ?, '', 0, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name", device, Date.now(), clean(n.name));
 				const removedDevice = typeof n.removedDevice === "string" && /^[0-9A-F]{8}$/.test(n.removedDevice) && n.removedDevice !== device ? n.removedDevice : undefined;

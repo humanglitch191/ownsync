@@ -344,6 +344,23 @@ test("devices report a status: one short ID per connection, last online from the
 	assert.ok(!s.devices.some((d) => d.id === "ABCD0001"), "the device seen longest ago went");
 });
 
+test("names with bidi overrides and zero-width characters are stored stripped, as the plugin's own display path does", async () => {
+	const v = vault(), tok = token();
+	const a = await connect(v, tok);
+	await a.catchUp(0);
+	try {
+		const names = (json: unknown) => fetch(`http://localhost:${PORT}/vault/${v}/names`, { method: "POST", body: new Uint8Array([...tok, ...bytes(JSON.stringify(json))]) });
+		const home = `http://localhost:${PORT}`;
+		// A bidi override (U+202E), a zero-width joiner (U+200D) and a normal word: only the word is stored.
+		const spoofed = await names({ device: "ABCD0666", name: "\u202EP\u200Dixel\u202E", vault: "Perso\u202Enal" });
+		assert.equal(spoofed.status, 200);
+		assert.deepEqual(((await spoofed.json()) as { names?: Record<string, string> }).names, { ABCD0666: "Pixel" });
+		const again = await names({ device: "ABCD0666", name: "\u202EP\u200Dixel", vault: "Perso\u202Enal" });
+		assert.deepEqual(((await again.json()) as { names?: Record<string, string> }).names, { ABCD0666: "Pixel" });
+		assert.equal((await stats(home, v)).name, "Personal");
+	} finally { a.ws.close(); }
+});
+
 test("leaving reports just this installation on the dashboard and keeps the vault token and log", async () => {
 	const v = vault(), tok = token(), home = `http://localhost:${PORT}`;
 	const leaving = await connect(v, tok), remaining = await connect(v, tok);
