@@ -1,9 +1,11 @@
 // Ownsync protocol v1, reference implementation of docs/PROTOCOL.md.
-// Web platform APIs, so the same file runs in Node, Obsidian desktop and iOS.
+// Web platform APIs, so the same file runs in Node, Obsidian desktop and iOS. The few
+// bare `crypto` uses and casts below keep one source compiling under both the DOM lib
+// (plugin) and the Workers runtime types (server), which spell some members differently.
 
 export { leaveProof } from "../server/src/leaveProof.ts";
 
-const subtle = globalThis.crypto.subtle;
+const subtle = crypto.subtle;
 const te = new TextEncoder();
 
 export const VERSION = 1;
@@ -54,7 +56,7 @@ export const sha256 = async (b: Uint8Array) => new Uint8Array(await subtle.diges
 
 /** What the dashboard sends for the setup key (POST /api/setup): the key bound to the Worker's origin, never the key. */
 export const setupProof = async (origin: string, setupKey: string) => hex(await sha256(new TextEncoder().encode(`ownsync-setup\n${origin}\n${setupKey}`)));
-export const randomBytes = (n: number) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+export const randomBytes = (n: number) => crypto.getRandomValues(new Uint8Array(n));
 
 async function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array): Promise<Uint8Array> {
 	const k = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
@@ -83,13 +85,15 @@ export function importPrivate(d: Uint8Array, pub: Uint8Array): Promise<CryptoKey
 }
 async function ecdh(priv: CryptoKey, pub: Uint8Array): Promise<Uint8Array> {
 	const p = await subtle.importKey("raw", pub, { name: "ECDH", namedCurve: "P-256" }, false, []);
-	return new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: p }, priv, 256));
+	// The Workers types spell the peer key field $public; the cast covers both spellings.
+	return new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: p } as Parameters<typeof subtle.deriveBits>[0], priv, 256));
 }
 export async function generateKeyPair(): Promise<{ d: Uint8Array; pub: Uint8Array }> {
 	const kp = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
-	const jwk = await subtle.exportKey("jwk", kp.privateKey);
+	// The Workers types give exportKey a single-signature union; the casts pick the branches.
+	const jwk = await subtle.exportKey("jwk", kp.privateKey) as JsonWebKey;
 	const d = Uint8Array.from(atob(jwk.d!.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-	return { d, pub: new Uint8Array(await subtle.exportKey("raw", kp.publicKey)) };
+	return { d, pub: new Uint8Array(await subtle.exportKey("raw", kp.publicKey) as ArrayBuffer) };
 }
 
 // --- key schedule (all from the epoch's VMK, salt = vaultId) ---

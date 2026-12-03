@@ -24,7 +24,7 @@ const serverRoot = fileURLToPath(new URL("..", import.meta.url));
 const fixtureRoot = mkdtempSync(join(tmpdir(), "ownsync-items-"));
 const dev = await (async () => {
 	try {
-		for (const path of ["src", "public", "scripts", "wrangler.toml", "package.json"])
+		for (const path of ["src", "../protocol", "public", "scripts", "wrangler.toml", "package.json"])
 			cpSync(join(serverRoot, path), join(fixtureRoot, path), { recursive: true });
 		symlinkSync(join(serverRoot, "node_modules"), join(fixtureRoot, "node_modules"), "dir");
 		mkdirSync(join(fixtureRoot, "test"));
