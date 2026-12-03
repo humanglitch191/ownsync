@@ -51,6 +51,10 @@ Branch `plan/017-status-panel-incremental`. Commit per step; plain imperative su
 
 ## Steps
 
+### Step 0: Measure the panel scan before touching it
+
+Before any change, capture status-panel timings with the same instrumentation pattern as plan 016's reconnect bench (test-tree instrumentation of the `ClientDatabase` — no production counters): with the panel open over a seeded vault (N = 2,000 synthetic items), record item count, per-item `sizePaused`/`state()` read counts, and elapsed ms for one `refreshStatus` pass — and the displayed counts (`waiting`, `missingFiles`, `unsavedOffers`) the pass produces. Record the same numbers after your change and confirm the displayed counts are IDENTICAL before vs after (the incremental path must reproduce the same rows). Put both tables in your handoff. If the before-measurement shows the open-panel pass is already sub-second at N=2,000, report the numbers and mark the plan REJECTED-with-evidence instead of proceeding.
+
 ### Step 1: Build the waiting/missing map once per panel open, then update it incrementally
 
 - Keep the existing full pass as the **initial** build when the panel opens (`openStatus` → `refreshStatus` with an empty cache).

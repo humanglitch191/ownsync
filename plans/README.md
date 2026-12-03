@@ -23,7 +23,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | IN PROGRESS |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | IN PROGRESS |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | IN PROGRESS |
-| 016 | Reconnect sweep: negative cache + gating | P1 | M | 011 | TODO |
+| 016 | Reconnect sweep — REVISED: measure first, then `touched`-set gating (first post-startup pass full) | P1 | M | 011, 013/014 | TODO |
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
 | 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
