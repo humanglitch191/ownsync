@@ -246,6 +246,59 @@ test("a legacy bare-Head quarantine record parses conservatively and needs two m
     await db.close();
 });
 
+test("two incarnations of one item id misroute the open session and seed a poison refusal head",async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{void db.close()});
+    const item=id();
+    // The [0] row pick is the lexicographically first key, so fix the incarnations' order.
+    const incA="0".repeat(31)+"1",incB="f".repeat(32);
+    // Incarnation A: a settled row with a persisted pending attempt (an unacknowledged put).
+    await seedNote(v,db,texts,item,incA,"a.md","A text","A pending edit");
+    // Incarnation B: a second stored row for the SAME item id at a HIGHER revision.
+    const baseB:Opened={...v["initial"](item,incB,"note"),deleted:false,path:"b.md",rev:5,op:id(),content:"B text"};
+    await LocalItem.open(db,{device:"gate",initialBase:baseB,link:v["link"],
+        adapter:{sample:()=>({value:"B text",generation:0,diskGeneration:0}),prepare(){},
+            install(){return "installed" as const},alternatePath:()=>baseB.path!},
+        merge:()=>assert.fail("unexpected merge")},"B text");
+    // storedState's [0] pick ignores the higher revision: the item-id lookup opens incarnation A.
+    const opened=await v.item(item);
+    const openState=await opened.state();
+    assert.equal(openState.base.incarnation,incA);
+    assert.equal(openState.base.rev,1);
+    // The server refuses A's pending put and attaches incarnation B's current head.
+    const rowA="item/"+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    const op=stored!.attempts![0]!.put.op;
+    v["inflight"].set(item,op);
+    const seal=async(rev:number,content:string,seq:number):Promise<Head>=>{
+        const h:Opened={...baseB,rev,op:id(),content};
+        const saved=await v.codec.put({head:h,item,inc:incB,op:h.op,epoch:h.epoch,expect:h.rev-1,
+            path:h.path,deleted:false,hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail("inline note"));
+        return {...saved,rev,seq,at:0};
+    };
+    const refusal=await seal(6,"B refusal head",20);
+    await v["receive"]({t:"refused",op,reason:"rev",head:refusal});
+    await v.settled();
+    // The head is seeded into the inbox before the session's incarnation check throws: a poison row.
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[v["inbox"](refusal)]);
+    assert.ok(problems.some(p=>p.includes("mismatched item header")));
+    // An ordinary delivery for incarnation B, higher-rev than the stored A row, misroutes the same way.
+    const frame=await seal(6,"B frame",30);
+    await v["receive"]({t:"item",...frame});
+    await v["drain"](item);
+    const mismatched=()=>problems.filter(p=>p.includes("mismatched item header")).length;
+    assert.equal(mismatched(),3,"the refusal and both deliveries routed to incarnation A's session");
+    assert.equal(texts.get(item),"A pending edit","the newer incarnation never applied");
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,2);
+    // Plan 011's mitigation: three honest cycles quarantine the unappliable rows — recoverable, not permanent.
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:20},{item,seq:30}]);
+    assert.equal((await v.recoverUnreadable(item,20)).content,"B refusal head");
+});
+
 test("an abandoned snapshot ID restarts the same pointer list under a fresh ID",async()=>{
     const {client,db}=rig(),c=client(100000),old=id(),item=id(),attempts:string[]=[];
     c["snapshotRows"]=async()=>[];
