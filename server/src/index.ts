@@ -99,7 +99,13 @@ export default {
 		if (vault) return env.VAULT.get(env.VAULT.idFromName(vault[1]!)).fetch(req);
 		// The room is a hash of the pairing code, so the server can't open what it holds.
 		const pair = path.match(/^\/pair\/([0-9a-f]{32})$/);
-		if (pair) return env.PAIRING.get(env.PAIRING.idFromName(pair[1]!)).fetch(req);
+		if (pair) {
+			// The PUT is unauthenticated, so the gate runs here, before the room's object exists: a flood of random
+			// ids must not burn the account's row-write quota or leave objects that never go away.
+			if (req.method === "PUT" && !(await owner(env).pairingPut(network(req.headers.get("CF-Connecting-IP")), pair[1]!)))
+				return new Response("try again later", { status: 429 });
+			return env.PAIRING.get(env.PAIRING.idFromName(pair[1]!)).fetch(req);
+		}
 		return new Response("not found", { status: 404 });
 	},
 };
@@ -1578,6 +1584,8 @@ export class Owner extends DurableObject<Env> {
 		this.sql.exec(`
 			CREATE TABLE IF NOT EXISTS codes (code_hash BLOB PRIMARY KEY, expires INTEGER NOT NULL);
 			CREATE TABLE IF NOT EXISTS vaults (id TEXT PRIMARY KEY, created INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '');
+			CREATE TABLE IF NOT EXISTS pair_puts (who TEXT PRIMARY KEY, at INTEGER NOT NULL, count INTEGER NOT NULL);
+			CREATE TABLE IF NOT EXISTS pair_rooms (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 		`);
 		this.dashboard = new Dashboard(
 			this.sql,
@@ -1600,6 +1608,22 @@ export class Owner extends DurableObject<Env> {
 
 	setup(given: Uint8Array, expected: Uint8Array, setupKey: Uint8Array, who: Uint8Array, deployed: number, origin: string) {
 		return this.dashboard.setup(given, expected, setupKey, who, deployed, origin);
+	}
+
+	/** Whether this network may PUT this pairing room now: the per-network cap and the live-room cap, kept like `tries`. */
+	async pairingPut(who: string, room: string): Promise<boolean> {
+		const now = Date.now();
+		// Legitimate pairing is 1 PUT per device: 20 an hour per /64 leaves headroom for a household's bad network
+		// plus retries, while making random-id spraying cost one Owner round-trip per attempt.
+		this.sql.exec("DELETE FROM pair_puts WHERE at < ?", now - PAIRING_PUTS_MS);
+		this.sql.exec("DELETE FROM pair_rooms WHERE at < ?", now - PAIRING_TOMBSTONE_MS);
+		const mine = this.sql.exec<{ count: number }>("SELECT count FROM pair_puts WHERE who = ?", who).toArray()[0]?.count ?? 0;
+		if (mine >= PAIRING_PUTS_MAX) return false;
+		// Live boxes at once, whatever the flood's footprint: no more than this many 2-minute mailboxes can be stacked.
+		if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pair_rooms WHERE at > ?", now - PAIRING_TTL_MS).one().n >= PAIRING_ROOMS_MAX) return false;
+		this.sql.exec("INSERT INTO pair_puts (who, at, count) VALUES (?, ?, 1) ON CONFLICT(who) DO UPDATE SET at = excluded.at, count = count + 1", who, now);
+		this.sql.exec("INSERT OR REPLACE INTO pair_rooms (id, at) VALUES (?, ?)", room, now);
+		return true;
 	}
 
 	/** A new owner code, for the dashboard's Connect a vault. */
@@ -1653,9 +1677,13 @@ export class Owner extends DurableObject<Env> {
 }
 
 const PAIRING_TTL_MS = 2 * 60 * 1000;
+// How long a room's tombstone outlives its box before the alarm wipes the room entirely; the PUT caps: per
+// connecting network per hour, and live rooms at once (a distributed flood's ceiling).
+const PAIRING_TOMBSTONE_MS = 7 * 24 * 60 * 60 * 1000, PAIRING_PUTS_MS = 60 * 60 * 1000, PAIRING_PUTS_MAX = 20, PAIRING_ROOMS_MAX = 1000;
 
-// Single-use mailbox for one pairing: PUT the sealed VMK once, GET it once, gone after 2 minutes.
-// The room is never reusable: a used or expired room keeps a tombstone, so an old link can't be refilled.
+// Single-use mailbox for one pairing: PUT the sealed VMK once, GET it once, gone after 2 minutes. A used or
+// expired room keeps a tombstone for 7 days — an old link can't be refilled while it could still matter — and
+// then the alarm returns the room to pristine nothing.
 type Box = { sealed?: Uint8Array; expires: number; used: boolean };
 
 export class Pairing extends DurableObject<Env> {
@@ -1680,9 +1708,19 @@ export class Pairing extends DurableObject<Env> {
 		return new Response("method not allowed", { status: 405 });
 	}
 
-	// Expiry drops the sealed key but keeps the tombstone.
+	// Expiry drops the sealed key and keeps the tombstone; the firing a week later wipes the room. The room becomes
+	// refillable 7 days after expiry, which is acceptable because a pairing link is consumed within minutes of being
+	// shown: the code the room hashes is single-use and short-lived, so a 7-day-old link is dead by the pairing
+	// flow's own rules. The phase is told by the clock, not the box: a room taken by a GET has no sealed key at
+	// its first firing, and it keeps its tombstone the same seven days.
 	async alarm(): Promise<void> {
 		const box = await this.ctx.storage.get<Box>("box");
-		if (box?.sealed) await this.ctx.storage.put("box", { expires: box.expires, used: box.used } satisfies Box);
+		if (!box) return;
+		if (Date.now() < box.expires + PAIRING_TOMBSTONE_MS / 2) {
+			await this.ctx.storage.put("box", { expires: box.expires, used: box.used } satisfies Box);
+			await this.ctx.storage.setAlarm(Date.now() + PAIRING_TOMBSTONE_MS);
+		} else {
+			await this.ctx.storage.deleteAll();
+		}
 	}
 }
