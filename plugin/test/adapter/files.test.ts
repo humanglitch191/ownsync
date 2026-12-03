@@ -14,7 +14,7 @@ import {Item,type Header,type State} from '../../src/engine/item.ts';
 const stub=fileURLToPath(new URL('./obsidian-api.cjs',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{obsidian:stub}});
 const {Files,notePort,attachmentPort,inspectPath}=jiti('../../src/adapter/files.ts') as typeof import('../../src/adapter/files.ts');
-const {editNote}=jiti('../../src/adapter/editor.ts') as typeof import('../../src/adapter/editor.ts');
+const {editNote,hasOpenNote,openNotePaths}=jiti('../../src/adapter/editor.ts') as typeof import('../../src/adapter/editor.ts');
 const {FileSystemAdapter}=jiti(stub);
 const {Transaction}=jiti('@codemirror/state') as typeof import('@codemirror/state');
 const text=new TextEncoder(), decode=(b:ArrayBuffer)=>new TextDecoder().decode(b);
@@ -359,6 +359,30 @@ test('an older read completing after another writer failed cannot clear its miss
     assert.equal((await p.files.attachment(file,old,new Uint8Array(5*1024*1024))).kind,'unfinished');
     release();assert.equal((await delayed).kind,'changed');
     assert.equal(await inspectPath(p.app.vault.adapter,file.path),'missing-after-write');
+});
+
+test('a deferred note stays open when another note holds an unresolved embed',()=>{
+    const doc={querySelectorAll:()=>[]};
+    const embed={parentElement:{closest:()=>null},getAttribute:()=>null};
+    const leaves=[
+        {isDeferred:true,getViewState:()=>({type:'markdown',state:{file:'deferred.md'}}),
+            view:{containerEl:{ownerDocument:doc,querySelectorAll:()=>[]}}},
+        {isDeferred:false,getViewState:()=>({type:'markdown',state:{file:'host.md'}}),
+            view:{file:{path:'host.md'},containerEl:{ownerDocument:doc,
+                querySelectorAll:(selector:string)=>selector==='.markdown-embed'?[embed]:[]}}}
+    ];
+    const app={workspace:{activeEditor:null,rootSplit:{doc},
+        iterateAllLeaves:(visit:(leaf:unknown)=>void)=>leaves.forEach(visit)},
+        metadataCache:{getFirstLinkpathDest:()=>null}} as unknown as App;
+    // hasOpenNote answers through the deferred pass; the collector must agree.
+    assert.equal(hasOpenNote(app,'deferred.md'),true);
+    const open=openNotePaths(app,['deferred.md']);
+    assert.equal(open.has('deferred.md'),true);
+    assert.equal(open.has('host.md'),true);
+    // Without the deferred view the same unresolved embed opens nothing.
+    leaves.splice(0,1);
+    assert.equal(hasOpenNote(app,'deferred.md'),false);
+    assert.equal(openNotePaths(app,['deferred.md']).has('deferred.md'),false);
 });
 
 for(const type of ['backlink','outgoing-link','outline'])

@@ -10,7 +10,7 @@ import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type
 import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
-import {noteEditors,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
+import {noteEditors,openNotePaths,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
 import {TypingCopy,TypingStore} from './adapter/typingCopy';
 import {markdownStrategy} from './merge/markdown';
 import {createLiveLetters,createLiveSession,type LiveEditFrame,type ParagraphFrame} from './ui/live';
@@ -32,6 +32,9 @@ export class VaultSession extends Component {
     readonly client:VaultClient;
     readonly live:ReturnType<typeof createLiveLetters>;
     private paths=new Map<string,Location>();
+    // Shadow indexes of paths and loc.disk: every mutation must maintain them (see move and setDisk).
+    private byItem=new Map<string,string>();
+    private byDisk=new Map<string,string>();
     private files:Files;
     private buffered:(()=>Promise<void>)[]|undefined=[];
     private closed=false;
@@ -71,12 +74,15 @@ export class VaultSession extends Component {
             attach:(head,_read,stored,lock)=>this.attach(head,stored,lock),
             pathExists:path=>this.app.vault.adapter.exists(path),
             readAttachment:async ref=>{
-                for(const loc of this.paths.values()){
-                    if(!loc.path||!loc.disk||!equal(loc.disk,ref))continue;
-                    if((await this.app.vault.adapter.stat(loc.path))?.size!==ref.size)continue;
-                    this.budget.check(ref.size);
-                    return this.files.read(loc.path);
+                const cached=this.byDisk.get(`${ref.hash}:${ref.size}`);
+                if(cached!==undefined){
+                    const loc=this.paths.get(cached);
+                    if(loc?.path&&loc.disk&&equal(loc.disk,ref)&&(await this.app.vault.adapter.stat(loc.path))?.size===ref.size){
+                        this.budget.check(ref.size);
+                        return this.files.read(loc.path);
+                    }
                 }
+                return this.scanForAttachment(ref);
             },
             committed:(item,error)=>{
                 this.committed(item,error);
@@ -124,7 +130,7 @@ export class VaultSession extends Component {
     discardTyping(offer:Parameters<TypingStore['discard']>[0]){return this.typing.discard(offer)}
     absent(path:string){return inspectPath(this.app.vault.adapter,path).then(condition=>condition==='missing')}
     itemAt(path:string){return this.paths.get(path)?.item}
-    pathOf(item:string){for(const loc of this.paths.values())if(loc.item===item)return loc.path}
+    pathOf(item:string){return this.byItem.get(item)}
     private localLimit(f:TFile){
         if(f.extension.toLowerCase()==='md')return;
         if(this.limits?.attachments===false)return 'Attachments are switched off on this device. It stays here.';
@@ -152,9 +158,27 @@ export class VaultSession extends Component {
         return visiblePath(path)&&path!==config&&!path.startsWith(config+'/');
     }
     private move(loc:Location,path:string|null){
+        this.unindex(loc);
         if(loc.path && this.paths.get(loc.path)===loc)this.paths.delete(loc.path);
         if(path)this.paths.set(path,loc);
         loc.path=path;
+        this.index(loc);
+    }
+    private index(loc:Location){
+        if(!loc.path)return;
+        this.byItem.set(loc.item,loc.path);
+        if(typeof loc.disk==='object')this.byDisk.set(`${loc.disk.hash}:${loc.disk.size}`,loc.path);
+    }
+    private unindex(loc:Location){
+        if(this.byItem.get(loc.item)===loc.path)this.byItem.delete(loc.item);
+        if(loc.path&&typeof loc.disk==='object'&&this.byDisk.get(`${loc.disk.hash}:${loc.disk.size}`)===loc.path)
+            this.byDisk.delete(`${loc.disk.hash}:${loc.disk.size}`);
+    }
+    private setDisk(loc:Location,disk:Value|undefined){
+        if(loc.path&&typeof loc.disk==='object'&&this.byDisk.get(`${loc.disk.hash}:${loc.disk.size}`)===loc.path)
+            this.byDisk.delete(`${loc.disk.hash}:${loc.disk.size}`);
+        loc.disk=disk;
+        if(loc.path&&typeof disk==='object')this.byDisk.set(`${disk.hash}:${disk.size}`,loc.path);
     }
     private sample(loc:Location){
         const views=loc.path && loc.kind==='note'?noteEditors(this.app,loc.path):undefined;
@@ -179,6 +203,16 @@ export class VaultSession extends Component {
             if(!matchOnly)return this.client.codec.stageAttachment(bytes,lock);
         },owner);
     }
+    // Fallback for readAttachment when the byDisk shadow is stale or misses; a hit here
+    // means shadow maintenance has a bug — fix the maintenance, never delete this scan.
+    private async scanForAttachment(ref:Attachment){
+        for(const loc of this.paths.values()){
+            if(!loc.path||!loc.disk||!equal(loc.disk,ref))continue;
+            if((await this.app.vault.adapter.stat(loc.path))?.size!==ref.size)continue;
+            this.budget.check(ref.size);
+            return this.files.read(loc.path);
+        }
+    }
     private async parent(path:string){
         const split=path.lastIndexOf('/');
         if(split<0)return;
@@ -201,7 +235,7 @@ export class VaultSession extends Component {
             if(!this.joining || this.closed || this.paths.has(path) || vault.getFileByPath(path)!==file ||
                 file.stat.mtime!==mtime || file.stat.size!==size)return;
             if(typeof disk==='string' && [...noteEditors(this.app,path)].some(view=>view.state.doc.toString()!==disk))return;
-            this.move(loc,path);loc.disk=disk;
+            this.move(loc,path);this.setDisk(loc,disk);
             return disk;
         };
     }
@@ -222,7 +256,7 @@ export class VaultSession extends Component {
         const localNote=!stored && !h.rev && h.kind==='note' ? path : null;
         const file=localNote && this.app.vault.getFileByPath(localNote);
         const disk=path?await this.read(path,h.kind,owner,stored?.disk??stored?.base.content):undefined;
-        loc.disk=disk;
+        this.setDisk(loc,disk);
         // A native save retries enrollment. Bind only when startup can see that same text.
         const bind=localNote ? ()=>{
             if(this.closed || this.paths.has(localNote) || !file || this.app.vault.getFileByPath(localNote)!==file ||
@@ -251,12 +285,12 @@ export class VaultSession extends Component {
         if(current && from && (q.base.deleted || from!==to)){
             const disk=await this.read(from,loc.kind,undefined,q.sample.value);
             if(disk===undefined||!equal(disk,q.sample.value)||!same()||current.path!==from){
-                loc.disk=disk;loc.diskGeneration++;return {kind:'changed'};
+                this.setDisk(loc,disk);loc.diskGeneration++;return {kind:'changed'};
             }
             if(q.base.deleted){
                 try{await vault.delete(current)}catch(error){return failed(error,true)}
                 if(await inspectPath(vault.adapter,from)!=='missing')return {kind:'unfinished',reopen:true,reason:'Delete incomplete'};
-                this.move(loc,null);loc.disk=undefined;loc.generation++;return {kind:'installed'};
+                this.move(loc,null);this.setDisk(loc,undefined);loc.generation++;return {kind:'installed'};
             }
             if(!to||await vault.adapter.exists(to))return {kind:'blocked',reason:'Occupied destination'};
             await this.parent(to);
@@ -267,7 +301,7 @@ export class VaultSession extends Component {
         }
         if(q.base.deleted){
             if(from && await inspectPath(vault.adapter,from)!=='missing')return {kind:'blocked',reason:'Unconfirmed deletion'};
-            this.move(loc,null);loc.disk=undefined;return {kind:'installed'};
+            this.move(loc,null);this.setDisk(loc,undefined);return {kind:'installed'};
         }
         if(!to)throw Error('Missing target path');
         let file=vault.getFileByPath(to);
@@ -334,7 +368,7 @@ export class VaultSession extends Component {
         }else throw Error('Item kind changed');
         const unchangedNote=from===to&&typeof q.target==='string'&&q.target===q.sample.value&&loc.disk===q.target;
         if(result.kind==='installed'){
-            loc.disk=q.target;
+            this.setDisk(loc,q.target);
             if(!unchangedNote)loc.diskGeneration++;
         }
         if(result.kind==='changed'){
@@ -343,7 +377,7 @@ export class VaultSession extends Component {
             // though the disk and editors already agree. Keep that sample valid.
             if(unchangedNote && disk===q.target && same())
                 return {kind:'installed'};
-            loc.disk=disk;loc.diskGeneration++;
+            this.setDisk(loc,disk);loc.diskGeneration++;
         }
         return result;
     }
@@ -372,7 +406,7 @@ export class VaultSession extends Component {
             const condition=await inspectPath(this.app.vault.adapter,path);
             if(condition==='missing' && kind==='delete'){
                 const sample=this.sample(loc);await local.diskRemoved(sample);
-                this.move(loc,null);loc.disk=undefined;
+                this.move(loc,null);this.setDisk(loc,undefined);
             }else if(condition==='present'){
                 const editorOpen=loc.kind==='note' && noteEditors(this.app,path).size>0;
                 const sample=this.sample(loc),stamp=local.captureDiskSave(),value=await this.read(path,loc.kind,undefined,loc.disk);
@@ -386,7 +420,7 @@ export class VaultSession extends Component {
                         return;
                     }
                 }
-                loc.disk=value;loc.diskGeneration++;
+                this.setDisk(loc,value);loc.diskGeneration++;
                 if(loc.path && loc.kind==='note' && noteEditors(this.app,path).size &&
                     !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
                     await local.outsideSave(value);
@@ -439,8 +473,11 @@ export class VaultSession extends Component {
         for(const loc of this.paths.values())if(loc.path && loc.kind==='note')for(const view of noteEditors(this.app,loc.path))this.watch(view,view.state.doc);
         const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
         const focused=async()=>{
+            const known:string[]=[];
+            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note')known.push(loc.path);
+            const open=openNotePaths(this.app,known);
             const ids=new Set<string>();
-            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&hasOpenNote(this.app,loc.path))ids.add(loc.item);
+            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&open.has(loc.path))ids.add(loc.item);
             await this.client.focusItems(ids);
         };
         this.registerEvent(workspace.on('file-open',()=>this.event(focused)));

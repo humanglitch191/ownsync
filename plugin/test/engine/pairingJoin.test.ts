@@ -24,7 +24,7 @@ function fixture(content:Value,bytes:Uint8Array,budget=1000){
     const paths=new Map(),editors:{view:object;getViewState():{type:string;state:{file:string}}}[]=[],doc={querySelectorAll:()=>[]};
     let reads=0,mtime=file.stat.mtime,afterRead=()=>{};
     const session=Object.assign(Object.create(VaultSession.prototype),{
-        joining:true,paths,budget:new OpenBudget(budget),
+        joining:true,paths,byItem:new Map(),byDisk:new Map(),budget:new OpenBudget(budget),
         app:{vault:{configDir:'.obsidian',getFileByPath:()=>file,adapter:{stat:async()=>({type:'file',size:bytes.length,mtime})}},
             workspace:{rootSplit:{doc},iterateAllLeaves:(visit:(leaf:object)=>void)=>editors.forEach(visit)}},
         files:{read:async()=>{reads++;afterRead();return bytes}},
