@@ -28,7 +28,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
 | 020 | Snapshot day-check cache | P2 | S–M | — | DONE (7ef42bc; key spelled snapshot-days to dodge recover()'s snapshot/ scan; "day" refusal self-heals the cache) |
-| 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | TODO |
+| 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | IN PROGRESS |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | TODO |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | (before/with 023) | TODO |
