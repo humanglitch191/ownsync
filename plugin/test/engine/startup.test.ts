@@ -14,6 +14,7 @@ import test from 'node:test';
 import {Item} from '../../src/engine/item.ts';
 import type {Header,State} from '../../src/engine/item.ts';
 import {markdownStrategy} from '../../src/merge/markdown.ts';
+import {conflictName} from '../../src/core/places';
 type B=Header&{payload:string;last?:Record<string,string>};
 for(const stage of ['accepted','unanswered','incoming'])for(const outside of [false,true]){
  test(stage+' before host autosave, outside edit '+outside,()=>{
@@ -232,4 +233,51 @@ test('an incoming frame for an item mid-reconciliation lands once, behind its op
     assert.equal(decoded.mock.callCount(),1,'the sealed frame is decoded exactly once');
     assert.equal(adopted.mock.callCount(),1,'the frame is adopted onto the item exactly once');
     assert.equal(db.inboxRemovals,1,'the buffered frame is removed exactly once');
+});
+
+// The displaced-copy deadlock pin. serialize() chains by item id alone while
+// stored rows key by (item, incarnation), so openKnown's displaced-copy lookup
+// can meet its own outer chain: the conflict-named copy can be a SECOND
+// INCARNATION of the same item id. The same-id read must stay inline in the
+// already-held chain. If this test times out, the lookup re-entered serialize
+// for the same item id and openKnown deadlocked on itself.
+test('openKnown completes when the displaced copy is a second incarnation of the same item id',{timeout:30000}, async t => {
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new ClientDatabase(crypto.randomUUID());
+    t.after(async()=>{await db.close()});
+    const item='ab'.repeat(16),inc1='11'.repeat(16),inc2='22'.repeat(16);
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={
+        status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            const text=disk.get(h.incarnation);
+            return {disk:text,adapter:{sample:()=>({value:text??'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed'}},
+                merge:()=>assert.fail('unexpected merge')};
+        }
+    };
+    const v=new VaultClient('',keys,db,adapter,'bench',new OpenBudget(100000));
+    v.connection.send=()=>true;
+    const content='moved head text',path='Moved.md',conflict=conflictName(path,item);
+    const base=(inc:string,at:string):Opened=>({...v['initial'](item,inc,'note'),
+        deleted:false,path:at,rev:1,op:randomBytes(16).toString('hex'),content});
+    const rowKey=(inc:string)=>'item/'+JSON.stringify([v.codec.vault,item,inc]);
+    // The live head at the original path is gone from disk; the displaced copy
+    // at the conflict name is a second incarnation of the SAME item, present.
+    await db.update(rowKey(inc1),()=>({put:{base:base(inc1,path),pins:[],writer:'bench'},result:undefined}));
+    await db.update(rowKey(inc2),()=>({put:{base:base(inc2,conflict),pins:[],writer:'bench'},result:undefined}));
+    disk.set(inc2,content);
+    await v.openKnown(); // the pin: this call must complete
+    assert.deepEqual(problems,[]);
+    assert.equal(v['sessions'].size,2,'both incarnations opened, one session each');
+    const head=await v['storedItem'](item,rowKey(inc1));
+    assert.ok(head);
+    assert.equal(head.missing,false,'the matching copy brought the head back');
+    // The bring-back is an intent until the head's own dispatch installs it;
+    // publish routes by the last-opened incarnation, so drive the head directly.
+    await head.dispatch();await head.finish();
+    assert.equal(disk.get(inc1),content);
+    assert.equal(disk.get(inc2),content);
 });

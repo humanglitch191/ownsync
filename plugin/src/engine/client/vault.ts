@@ -368,26 +368,37 @@ export class VaultClient {
                 // name while leaving this accepted head at the original path.
                 if(base.rev!==1 || Object.keys(base.last).length || typeof base.content!=='string' ||
                     state.mine!==undefined || state.placement || state.intent || state.attempts?.length)return;
-                // The copy is opened and read under the COPY's own chain, not just
-                // the revived item's: with the connection opening before openKnown
+                // The displaced copy is read under the COPY's own chain when it is
+                // a different item: with the connection opening before openKnown
                 // finishes, a receipt for the copy can arrive while this open is in
                 // flight, and the sessions promise-dedupe alone does not order
-                // same-item work. Taking the copy's chain while holding the
-                // original's cannot cycle: the only nested serializations anywhere
-                // are enrollment (item -> 'path/<path>' -> a freshly generated item)
-                // and this wrap (original -> copy), and nothing done inside a
-                // copy's chain (storedItem/open/state/sample) ever acquires another
-                // chain — the acquisition graph is a DAG, so no waiter can be
-                // queued behind a chain its holder is waiting on.
-                const copy=await this.serialize(copyItem,async()=>{
-                    const copy=await this.storedItem(copyItem,copyKey);
-                    if(!copy||copy.missing)return undefined;
-                    const content=(await copy.state()).base.content;
-                    return content===base.content && copy.sample().value===base.content?copy:undefined;
-                });
+                // same-item work. But two stored incarnations of one item id make
+                // the copy the SAME item, and serialize chains by item id alone —
+                // re-entering it here would enqueue behind the very callback
+                // awaiting it — so the same-id read runs inline in the already-
+                // held chain of the revived head, which orders it just the same.
+                // No cycle either way: the only nested serializations anywhere are
+                // enrollment (item -> 'path/<path>' -> a freshly generated item)
+                // and the distinct-id branch here (original -> copy), and nothing
+                // done inside a copy's chain (storedItem/open/state/sample) ever
+                // acquires another chain; same-id copies never take a second
+                // chain at all. The acquisition graph stays a DAG.
+                const copy=await (copyItem===item
+                    ?this.readDisplacedCopy(copyItem,copyKey,base.content)
+                    :this.serialize(copyItem,()=>this.readDisplacedCopy(copyItem,copyKey,base.content)));
                 if(copy)await local.answerMissing('bring back');
             });
         }
+    }
+    /** The displaced-copy match the revived head can bring back: the copy's row
+     * opened, not missing, and holding exactly the head's content on disk. The
+     * caller supplies the ordering — the copy's chain for a distinct id, the
+     * already-held head chain for a same-id second incarnation. */
+    private async readDisplacedCopy(copyItem:string,copyKey:string,content:Value|null){
+        const copy=await this.storedItem(copyItem,copyKey);
+        if(!copy||copy.missing)return undefined;
+        const stored=(await copy.state()).base.content;
+        return stored===content && copy.sample().value===content?copy:undefined;
     }
     private samePathRevival(s:State<Opened,Value>){
         return s.base.kind==='note' && s.base.deleted && !!s.base.path && s.placement?.revival===true &&
