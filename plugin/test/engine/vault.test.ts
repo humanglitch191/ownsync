@@ -1029,25 +1029,28 @@ test('a put refused at its first dispatch re-sends on reconnect and retires afte
     t.after(async()=>{v.disconnect();await db.close()});
     const item=id(),inc=id();
     await seedNote(v,db,texts,item,inc,'fail.md','saved','saved typed offline before the drop');
-    const puts:{op:string;expect:number}[]=[];
+    const puts:{op:string;expect:number;refused:boolean}[]=[];
     // The settling pass prepares the put but the connection refuses the frame:
     // no dispatch, no inflight — and the settle clear already ran before it.
     let refuse=true;
-    v.connection.send=f=>{if(f.t==='put'){if(refuse)return false;puts.push({op:f.op,expect:f.expect})}return true};
+    v.connection.send=f=>{if(f.t==='put'){puts.push({op:f.op,expect:f.expect,refused:refuse});if(refuse)return false}return true};
     await v.openKnown();
     const passes=t.mock.method(v,'syncPass');
     const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
         await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
     await sweep(); // the settling pass: preparation mark, dispatch refused
-    assert.equal(puts.length,0);
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.refused,true,'the settling-pass dispatch was refused');
     assert.equal(v['settledOnce'],true);
     assert.equal(v['touchedItems'].has(item),true,'the preparation mark survives the refused dispatch');
-    // The gated reconnect re-sends the same operation.
+    // The gated reconnect re-sends the SAME operation, not a new one.
     refuse=false;
     await sweep();
-    assert.equal(puts.length,1);
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.refused,false);
+    assert.equal(puts[1]!.op,puts[0]!.op,'the gated sweep retries the refused op');
     // The acknowledgement clears the attempt and retires the mark.
-    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
     await v.settled();
     assert.equal(await (await v.item(item)).enqueue(),undefined);
     assert.equal(v['touchedItems'].has(item),false,'a clean acknowledgement retires the mark');
@@ -1056,4 +1059,37 @@ test('a put refused at its first dispatch re-sends on reconnect and retires afte
     await sweep();
     assert.equal(db.itemReads,0);
     assert.deepEqual(problems,[]);
+});
+
+test('a chunk refusal keeps the pending put marked so reconnect re-sends it',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'chunk.md','saved','saved typed offline before the refusal');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass sends the put
+    assert.equal(puts.length,1);
+    // The worker answers with a chunk refusal: the attempt stays pending, the
+    // item is blocked, and the answer's retire check must keep the mark.
+    await v['receive']({t:'refused',op:puts[0]!.op,reason:'chunk',head:null});
+    await v.settled();
+    assert.equal(v['touchedItems'].has(item),true,'a refusal keeping work keeps the mark');
+    const pending=await (await v.item(item)).enqueue();
+    assert.ok(pending && pending.op===puts[0]!.op,'the attempt stays pending');
+    // Reconnect clears the block; the gated sweep re-sends the SAME operation.
+    await sweep();
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.op,puts[0]!.op);
+    // The acknowledgement then clears the attempt and retires the mark.
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,['Error: Put refused: chunk']);
 });
