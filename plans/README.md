@@ -20,8 +20,8 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | TODO |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | TODO |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | TODO |
-| 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | IN PROGRESS |
-| 014 | pathOf/readAttachment indexes | P1 | S | — | IN PROGRESS |
+| 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
+| 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | IN PROGRESS |
 | 016 | Reconnect sweep — REVISED: measure first, then `touched`-set gating (first post-startup pass full) | P1 | M | 011, 013/014 | TODO |
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
