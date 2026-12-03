@@ -18,7 +18,7 @@ export type Replay =
     | {kind:'left in place';cut:CutRecord;agrees:boolean}
     | {kind:'private file';path:string;bytes:Uint8Array}
     | {kind:'private editor';path:string;text:string};
-export interface ReturnPort {
+interface ReturnPort {
     source:LegacyPrivateSource; destination:BackupDestination; keys:VaultKeys;
     // Membership and epoch at status.cut.membership, verified from the existing chain.
     epoch:number; roster:Parameters<typeof memberProof>[4];
@@ -43,7 +43,7 @@ export async function returnDevice(port:ReturnPort) {
 }
 // The claimant already verified the full backup and delta. It seeds the same
 // ordinary item records before the host enumerates existing files.
-export async function recoverCut(port:Pick<ReturnPort,'source'|'epoch'|'keys'|'list'|'read'|'submit'>,s:MoveStatus){
+async function recoverCut(port:Pick<ReturnPort,'source'|'epoch'|'keys'|'list'|'read'|'submit'>,s:MoveStatus){
     const codec=new MoveCuts(port.keys,s.generation,port.epoch);
     const records=new Map<string,CutRecord>();
     let after='';

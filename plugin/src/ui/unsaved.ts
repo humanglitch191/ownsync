@@ -12,7 +12,7 @@ export interface Unsaved {
 	damaged?: boolean;
 }
 
-export interface UnsavedHost {
+interface UnsavedHost {
 	offers(): readonly Unsaved[];
 	restore(offer: Unsaved): Promise<Result>;
 	copy(offer: Unsaved): Promise<Result>;

@@ -6,11 +6,11 @@ const survivingText=(draft:unknown)=>typeof draft==='string'?draft:
     draft&&typeof draft==='object'&&'text' in draft&&typeof draft.text==='string'?draft.text:undefined;
 const counter=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)?value:undefined;
 export type Missing = {start:number;removed:string;inserted:string};
-export type Offer = {session:IDBValidKey;item?:string;incarnation?:string;change?:number;missing:Missing[];damaged?:{text?:string}};
+type Offer = {session:IDBValidKey;item?:string;incarnation?:string;change?:number;missing:Missing[];damaged?:{text?:string}};
 
 // Only give recovery a version the person can open. Read its actual content
 // through the same opener used by recovery UI; an expired reference returns undefined.
-export interface RecoveryVersion {open():Promise<string|undefined>}
+interface RecoveryVersion {open():Promise<string|undefined>}
 
 // Two rows per editor session. Base and draft change atomically, while the
 // unchanged reference consumes no writes on subsequent keystrokes.

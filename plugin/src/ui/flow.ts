@@ -1,7 +1,7 @@
 // One thing at a time: a screen shows what the host has now, one action runs, then the list is read again.
 // The host keeps one flow per screen, so a running action outlives the window that started it.
 export type Result = "done" | "changed" | "failed" | "no room" | "offline" | { partly: readonly string[] };
-export type ResultCode = Exclude<Result, { partly: readonly string[] }>;
+type ResultCode = Exclude<Result, { partly: readonly string[] }>;
 export type Page<T> = readonly T[] | { items: readonly T[]; next?: string };
 
 export interface Action<T> {

@@ -24,7 +24,7 @@ test('Plan on disk contributes zero edits after Plan plus paragraph reached the 
     const { reader } = await device('incoming');
     try {
         const note = await reader.note(id);
-        const result = planNote(note, disk('Plan'), { id, state: fixture.cut, file: note.entry!.file, path: 'Plan.md', deleted: false });
+        const result = await planNote(note, disk('Plan'), { id, state: fixture.cut, file: note.entry!.file, path: 'Plan.md', deleted: false });
         assert.equal(result.confirmed, 'Plan');
         assert.equal(result.localText, 'Plan plus paragraph');
         assert.equal(result.fileEdit, 'none');
@@ -214,12 +214,12 @@ test('a matching hash can identify an otherwise missing disk baseline, a contrad
     try {
         const s = await reader.note(id);
         const without = { ...s, entry: { ...s.entry!, baseState: undefined } };
-        const r = planNote(without, disk('Plan'), mapped(fixture.base));
+        const r = await planNote(without, disk('Plan'), mapped(fixture.base));
         assert.equal(r.confirmed, 'Plan');
         assert.equal(r.fileEdit, 'none');
         assert.deepEqual(r.action, { kind: 'edit', base: 'Plan', text: 'My Plan', revive: false });
         const mismatch = { ...s, entry: { ...s.entry!, baseStat: { ...s.entry!.baseStat!, hash: 'different' } } };
-        assert.equal(planNote(mismatch, missing, mapped(fixture.base)).action.kind, 'no provable base: clash copy');
+        assert.equal((await planNote(mismatch, missing, mapped(fixture.base))).action.kind, 'no provable base: clash copy');
     } finally { reader.close() }
 });
 test('a reset to an independent document under the same ID keeps both original texts', async () => {
@@ -228,7 +228,7 @@ test('a reset to an independent document under the same ID keeps both original t
         const before = await reader.note(id);
         const [created] = (await other.reader.catalog()).noteIds;
         const unrelated = await other.reader.note(created!);
-        const r = planNote({ ...before, body: unrelated.body }, disk('Plan'), mapped(fixture.base));
+        const r = await planNote({ ...before, body: unrelated.body }, disk('Plan'), mapped(fixture.base));
         assert.equal(r.action.kind, 'no provable base: clash copy');
         if (r.action.kind === 'no provable base: clash copy') {
             assert.ok(r.action.texts.includes('Private')); assert.ok(r.action.texts.includes('Plan'));
@@ -257,7 +257,7 @@ test('a missing Yjs prefix recoverable from the saved disk agreement replays exa
     try {
         const source = await reader.note(id);
         const partial = { ...source, body: source.queue[0]!.data };
-        const result = planNote(partial, disk('Plan'), mapped(fixture.cut));
+        const result = await planNote(partial, disk('Plan'), mapped(fixture.cut));
         assert.deepEqual(result.action, { kind: 'edit', base: 'Plan plus paragraph', text: 'My Plan plus paragraph', revive: false });
     } finally { reader.close() }
 });

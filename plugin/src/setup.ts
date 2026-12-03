@@ -8,7 +8,7 @@ import { RecoverModal, type DevicesHost } from "./devices";
 import { paramsOfPairLink, parseVaultCode, trimHost } from "./links";
 import { type PairingHost, attachmentsToggle, handlePairLink, showPairingCode } from "./pairing";
 
-export type SetupHost = PairingHost & DevicesHost & { status: string; leave(): Promise<void> };
+type SetupHost = PairingHost & DevicesHost & { status: string; leave(): Promise<void> };
 
 type Screen = "choose" | "first" | "join" | "done";
 

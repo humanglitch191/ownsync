@@ -184,7 +184,7 @@ export async function moveVault(host:MoveHost) {
                         // A still-running released client may have advanced during staging.
                         // The delta backup starts at the cursors in the original verified backup.
                         const cursor=async(key:string)=>{
-                            const row=JSON.parse(new TextDecoder().decode(await opened!.read('queues/'+noteHash(key)+'.json')));
+                            const row=JSON.parse(new TextDecoder().decode(await opened!.read('queues/'+await noteHash(key)+'.json')));
                             if(row.key!==key || !Number.isSafeInteger(row.value?.cursor) || row.value.cursor<0)
                                 throw Error('Invalid stream position in the verified backup.');
                             return row.value.cursor as number;
@@ -205,9 +205,9 @@ export async function moveVault(host:MoveHost) {
                 }
                 const source=host.source(s,reader?.chunk);
                 const backup=opened;
-                const attachment=(row:Row)=>{
+                const attachment=async (row:Row)=>{
                     requireBody(source,row);
-                    const ref=row.bytes,key=noteHash(JSON.stringify([ref.h,ref.n,ref.c,ref.s,ref.s===1?ref.u:undefined]));
+                    const ref=row.bytes,key=await noteHash(JSON.stringify([ref.h,ref.n,ref.c,ref.s,ref.s===1?ref.u:undefined]));
                     const path='attachments/'+key+'.bin';
                     return backup.inventory.attachments?.has(path)?backup.read(path):source.attachment(ref);
                 };

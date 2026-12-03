@@ -28,7 +28,7 @@ export type WaitingReason =
 	| "can't be read"
 	| "can't be opened";
 
-export type OpenTarget = "clashes" | "unsavedOffers" | "missingFiles";
+type OpenTarget = "clashes" | "unsavedOffers" | "missingFiles";
 
 export interface WaitingItem {
 	id: string;
@@ -38,12 +38,12 @@ export interface WaitingItem {
 	detail?: string;
 }
 
-export interface OldDeviceInfo {
+interface OldDeviceInfo {
 	name: string;
 	lastSeenLabel: string;
 }
 
-export interface DeviceInfo {
+interface DeviceInfo {
 	id: string;
 	name: string;
 	here: boolean;
@@ -61,7 +61,7 @@ export interface SyncStatusState {
 	devices: DeviceInfo[];
 }
 
-export interface StatusCallbacks {
+interface StatusCallbacks {
 	open: (what: OpenTarget) => void;
 	retryNow: () => Promise<unknown>;
 	copyDetails: () => Promise<unknown>;
@@ -69,7 +69,7 @@ export interface StatusCallbacks {
 	onOpenPanel?: () => void;
 }
 
-export interface WaitingRow {
+interface WaitingRow {
 	id: string;
 	name: string;
 	sinceLabel: string;
@@ -78,7 +78,7 @@ export interface WaitingRow {
 	canDownload: boolean;
 }
 
-export interface StatusSummary {
+interface StatusSummary {
 	valid: boolean;
 	connection: ConnectionState | "unknown";
 	icon: string;

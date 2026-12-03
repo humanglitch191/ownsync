@@ -7,14 +7,14 @@ import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from 
 import { createAvatars, person, textColour, type Person } from "./avatars";
 import { LIVE_MS, PRESENCE_MS } from "../core/liveTiming";
 
-export type LiveRev = string | number;
-export interface LiveSession {
+type LiveRev = string | number;
+interface LiveSession {
 	readonly session: string;
 	nextN(): number;
 }
 type Cursor = { anchor: number; head: number; edit?: number };
 type NamedFrame = { name?: string; cursor?: Cursor };
-export type CursorPresence = { baseRev: LiveRev; cursor: Cursor } | { cursor: null };
+type CursorPresence = { baseRev: LiveRev; cursor: Cursor } | { cursor: null };
 export interface LiveEditFrame extends NamedFrame {
 	baseRev: LiveRev;
 	session: string;
@@ -62,7 +62,7 @@ export function createLiveSession(session: string = crypto.randomUUID()): LiveSe
 	return { session, nextN: () => ++n };
 }
 
-export const defaultLiveSession = createLiveSession();
+const defaultLiveSession = createLiveSession();
 export const remoteChangeAnnotation = Annotation.define<boolean>();
 
 function limitedInsert(text: string): string | null {
@@ -632,4 +632,4 @@ export function createLiveLetters(config: LiveLettersConfig) {
 	};
 }
 
-export type LiveLettersHandle = ReturnType<typeof createLiveLetters>;
+type LiveLettersHandle = ReturnType<typeof createLiveLetters>;

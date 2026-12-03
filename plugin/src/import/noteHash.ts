@@ -1,3 +1,2 @@
-import { digest } from "lib0/hash/sha256";
-import { hex } from "../../../protocol/ownsync";
-export const noteHash = (text: string) => hex(digest(new TextEncoder().encode(text)));
+import { hex, sha256 } from "../../../protocol/ownsync";
+export const noteHash = async (text: string) => hex(await sha256(new TextEncoder().encode(text)));

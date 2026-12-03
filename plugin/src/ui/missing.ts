@@ -2,7 +2,7 @@ import type { List, Result } from "./flow";
 
 /** Notes whose file is gone from this device. Nothing is deleted anywhere until the person says so. */
 export interface Missing { item: string; rev: number; path: string; changed: string }
-export interface MissingHost {
+interface MissingHost {
 	missing(): readonly Missing[];
 	bringBack(items: readonly Missing[]): Promise<Result>;
 	deleteEverywhere(items: readonly Missing[]): Promise<Result>;

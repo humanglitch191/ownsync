@@ -2,14 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
+import type { App, Modal } from "obsidian";
 import type { FakeEl } from "./ui-small-obsidian";
-import type { Result } from "../src/ui/flow";
+import { Flow, type List, type Result } from "../src/ui/flow";
 import type { DeletedItem, HistoryVersion, RecoveryHost, SnapshotNote, SnapshotSummary } from "../src/ui/recovery";
 
 const stub = fileURLToPath(new URL("./ui-small-obsidian.ts", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { obsidian: stub }, tryNative: false });
 const { LOAD_FAILED, OFFLINE, UNKNOWN } = jiti("../src/ui/flow.ts") as typeof import("../src/ui/flow");
-const { createRecoveryFlow, recoveryModal } = jiti("../src/ui/recovery.ts") as typeof import("../src/ui/recovery");
+const { historyList, recoveryTabs } = jiti("../src/ui/recovery.ts") as typeof import("../src/ui/recovery");
+const { ListModal } = jiti("../src/ui/listModal.ts") as typeof import("../src/ui/listModal");
+
+const createRecoveryFlow = (host: RecoveryHost, tell: (msg: string) => void): Flow<unknown> =>
+	new Flow(historyList(host) as List<unknown>, tell);
+
+const recoveryModal = (app: App, flow: Flow<unknown>, host: RecoveryHost): Modal =>
+	new ListModal(app, flow, recoveryTabs(host));
 
 const tick = () => new Promise(r => setImmediate(r));
 

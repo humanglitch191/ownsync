@@ -7,13 +7,13 @@ import { combinedState, compareStates, coversDiskBase, hasDeletions, outsideDele
 export type FileObservation = { kind: 'text'; text: string } | { kind: 'missing' | 'unreadable' };
 export interface NoteCut { id: string; file: string; path: string; deleted: boolean; state: Uint8Array; snapshot?:string; vector?:string }
 export type Placement = { kind: 'create' | 'rename' | 'restore' | 'recorded deletion'; path: string };
-export type PlacementPlan = { kind: 'none' } | { kind: 'rename'; from: string; to: string } |
+type PlacementPlan = { kind: 'none' } | { kind: 'rename'; from: string; to: string } |
 { kind: 'restore'; path: string } | { kind: 'confirm recorded deletion' | 'placement clash'; path: string };
-export type NoteAction = { kind: 'none' } | { kind: 'create'; path: string; text: string } |
+type NoteAction = { kind: 'none' } | { kind: 'create'; path: string; text: string } |
 { kind: 'edit'; base: string; text: string; revive: boolean } |
 { kind: 'no provable base: clash copy'; reason: string; texts: string[] };
 // null is a verified absence from the map; undefined is an unavailable cutover record.
-export function planNote(source: NoteSource, file: FileObservation, cut: NoteCut | null | undefined, editors: readonly string[] = []) {
+export async function planNote(source: NoteSource, file: FileObservation, cut: NoteCut | null | undefined, editors: readonly string[] = []) {
     const { entry, body } = source, change = entry?.change ?? entry?.inFlight?.change;
     const placement: Placement | undefined = change && {
         path: change.path, kind: change.t === 'del' ? 'recorded deletion' :
@@ -36,8 +36,8 @@ export function planNote(source: NoteSource, file: FileObservation, cut: NoteCut
         let mismatchedBaseline = false;
         if (base) {
             const text = noteText(base); copies.add(text);
-            mismatchedBaseline = !!baseHash && noteHash(text) !== baseHash;
-            if ((entry?.baseState && !source.oldMeta?.writing || baseHash) && (!baseHash || noteHash(text) === baseHash)) result.confirmed = text;
+            mismatchedBaseline = !!baseHash && await noteHash(text) !== baseHash;
+            if ((entry?.baseState && !source.oldMeta?.writing || baseHash) && (!baseHash || await noteHash(text) === baseHash)) result.confirmed = text;
         }
         const intended = entry?.intended ? noteText(entry.intended) :
             source.intendedWrite?.kind === 'write' ? source.intendedWrite.text : undefined;
@@ -57,10 +57,10 @@ export function planNote(source: NoteSource, file: FileObservation, cut: NoteCut
         if (result.confirmed === undefined && baseHash) {
             // A hash alone cannot reconstruct text. An independently readable
             // candidate with the recorded digest can.
-            result.confirmed = [...copies].find(text => noteHash(text) === baseHash);
+            for (const text of copies) if (await noteHash(text) === baseHash) { result.confirmed = text; break }
         }
         const unchanged = file.kind === 'missing' || (file.kind === 'text' && (file.text === result.confirmed ||
-            file.text === intended && (!entry?.intendedHash || noteHash(file.text) === entry.intendedHash)));
+            file.text === intended && (!entry?.intendedHash || await noteHash(file.text) === entry.intendedHash)));
         if (unchanged) result.fileEdit = 'none';
         else if (file.kind === 'text' && result.confirmed !== undefined) result.fileEdit = 'changed';
         if (file.kind === 'unreadable') return clash('File could not be read');

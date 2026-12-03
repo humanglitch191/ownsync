@@ -1,7 +1,7 @@
 import {openBackup,type BackupDestination,type BackupDirectory} from './writer';
 
 type Output=Awaited<ReturnType<BackupDestination['begin']>>;
-export interface FolderPort {
+interface FolderPort {
     containers():Promise<string[]>;
     createContainer(name:string):Promise<string>;
     exists(path:string):Promise<boolean>;

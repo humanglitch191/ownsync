@@ -1,5 +1,5 @@
 // Adding a field here requires adding it to `hunksEqual` below.
-export type Hunk = {
+type Hunk = {
     start: number;
     end: number;
     base: string;

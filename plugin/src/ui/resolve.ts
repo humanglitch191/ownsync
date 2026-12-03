@@ -13,7 +13,7 @@ export interface ResolvePart {
 	line?: number;
 }
 
-export interface ResolveHost {
+interface ResolveHost {
 	parts(): Promise<readonly ResolvePart[]>;
 	done?(parts:readonly ResolvePart[]):Promise<Result>;
 	resolve(part: ResolvePart, choice: ResolveChoice): Promise<Result>;

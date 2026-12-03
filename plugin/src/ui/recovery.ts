@@ -1,6 +1,5 @@
-import { Modal, type App } from "obsidian";
-import { Flow, type List, type Page, type Result } from "./flow";
-import { ListModal, type Tab } from "./listModal";
+import { type List, type Page, type Result } from "./flow";
+import { type Tab } from "./listModal";
 
 export interface HistoryVersion {
 	id: string;
@@ -146,9 +145,3 @@ export const recoveryTabs = (host: RecoveryHost): readonly Tab<unknown>[] => [
 	{ label: "Recently deleted", list: () => deletedList(host) as List<unknown> },
 	{ label: "Snapshots", list: () => snapshotsList(host) as List<unknown> },
 ];
-
-export const createRecoveryFlow = (host: RecoveryHost, tell: (msg: string) => void): Flow<unknown> =>
-	new Flow(historyList(host) as List<unknown>, tell);
-
-export const recoveryModal = (app: App, flow: Flow<unknown>, host: RecoveryHost): Modal =>
-	new ListModal(app, flow, recoveryTabs(host));
