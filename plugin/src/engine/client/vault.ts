@@ -358,6 +358,7 @@ export class VaultClient {
             const key=live.get(path);
             if(!key)continue;
             const item=JSON.parse(key.slice(5))[1] as string;
+            const copyItem=JSON.parse(copyKey.slice(5))[1] as string;
             await open(item,async()=>{
                 const local=await this.storedItem(item,key);
                 if(!local?.missing)return;
@@ -367,9 +368,24 @@ export class VaultClient {
                 // name while leaving this accepted head at the original path.
                 if(base.rev!==1 || Object.keys(base.last).length || typeof base.content!=='string' ||
                     state.mine!==undefined || state.placement || state.intent || state.attempts?.length)return;
-                const copy=await this.storedItem(JSON.parse(copyKey.slice(5))[1],copyKey);
-                if(copy && !copy.missing && (await copy.state()).base.content===base.content && copy.sample().value===base.content)
-                    await local.answerMissing('bring back');
+                // The copy is opened and read under the COPY's own chain, not just
+                // the revived item's: with the connection opening before openKnown
+                // finishes, a receipt for the copy can arrive while this open is in
+                // flight, and the sessions promise-dedupe alone does not order
+                // same-item work. Taking the copy's chain while holding the
+                // original's cannot cycle: the only nested serializations anywhere
+                // are enrollment (item -> 'path/<path>' -> a freshly generated item)
+                // and this wrap (original -> copy), and nothing done inside a
+                // copy's chain (storedItem/open/state/sample) ever acquires another
+                // chain — the acquisition graph is a DAG, so no waiter can be
+                // queued behind a chain its holder is waiting on.
+                const copy=await this.serialize(copyItem,async()=>{
+                    const copy=await this.storedItem(copyItem,copyKey);
+                    if(!copy||copy.missing)return undefined;
+                    const content=(await copy.state()).base.content;
+                    return content===base.content && copy.sample().value===base.content?copy:undefined;
+                });
+                if(copy)await local.answerMissing('bring back');
             });
         }
     }

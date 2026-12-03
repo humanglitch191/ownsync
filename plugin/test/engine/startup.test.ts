@@ -152,11 +152,27 @@ for (const [ending, remaining] of [
 // Plan 019: the connection now opens before openKnown finishes, so an incoming
 // frame can arrive for an item whose reconciliation is still mid-flight. The
 // per-item serialize chains must order that frame behind the open, apply it
-// exactly once, and leave one deduped session.
+// exactly once, and leave one deduped session. Exactly-once is COUNTED, not
+// inferred from final state: this database classifies the inbox row's writes
+// (the durable inbox keys are prefix+"in/<item>/<seq>"; a bare '/in/' match
+// would also catch the codec's "chunk/in/<n>" staging keys), and the client's
+// openCurrent/adopt are watched with node:test mocks that keep the originals.
+class InboxCountingDatabase extends ClientDatabase{
+    inboxPuts=0;inboxRemovals=0;
+    async update<T,R>(key:string,change:(old:T|undefined)=>{put?:T;remove?:true;result:R}):Promise<R>{
+        if(!/\/in\/[^/]+\/\d+$/.test(key))return super.update<T,R>(key,change);
+        return super.update<T,R>(key,old=>{
+            const applied=change(old);
+            if(applied.remove===true)this.inboxRemovals++;
+            else if('put' in applied)this.inboxPuts++; // drain's read-through is neither
+            return applied;
+        });
+    }
+}
 test('an incoming frame for an item mid-reconciliation lands once, behind its open', async t => {
     const key=randomBytes(32);
     const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
-    const db=new ClientDatabase(crypto.randomUUID());
+    const db=new InboxCountingDatabase(crypto.randomUUID());
     t.after(async()=>{await db.close()});
     const a=randomBytes(16).toString('hex'),b=randomBytes(16).toString('hex');
     const texts=new Map<string,string>(),problems:string[]=[];
@@ -187,6 +203,9 @@ test('an incoming frame for an item mid-reconciliation lands once, behind its op
     await seed(a,'settled a');
     const baseB=await seed(b,'settled b');
     const opening=v.openKnown();
+    const decoded=t.mock.method(v as unknown as {openCurrent(wire:unknown,slot:number,
+        fetch:(id:string)=>Promise<Uint8Array>,owner?:symbol):Promise<Opened>},'openCurrent');
+    const adopted=t.mock.method(v as unknown as {adopt(local:unknown,h:Opened,owner?:symbol):Promise<void>},'adopt');
     await inB; // openKnown is mid-flight inside b's chain.
     // The connection goes live the way the reordered start() allows, then a
     // frame for the half-opened item arrives.
@@ -207,4 +226,10 @@ test('an incoming frame for an item mid-reconciliation lands once, behind its op
     assert.equal(texts.get(b),'frame text');
     assert.equal(v['sessions'].size,2,'one session per item, never two for the raced open');
     assert.deepEqual(await db.keys(v['prefix']+'in/'),[],'the buffered frame is consumed exactly once');
+    // The exactly-once counts across the whole gated-connection scenario: one
+    // inbox write, one decode, one adoption, one removal.
+    assert.equal(db.inboxPuts,1,'the frame is buffered durably once');
+    assert.equal(decoded.mock.callCount(),1,'the sealed frame is decoded exactly once');
+    assert.equal(adopted.mock.callCount(),1,'the frame is adopted onto the item exactly once');
+    assert.equal(db.inboxRemovals,1,'the buffered frame is removed exactly once');
 });
