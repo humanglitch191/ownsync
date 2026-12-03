@@ -14,7 +14,7 @@ import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentA
 import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
 import { DAY, DELETED_DAYS } from "./itemsHistory";
 import { decodeRotation, encodeRotationAnswer, isRotation } from "./itemsCodec";
-import { dispatchItemFrame, encodeItemServer, isItemClientFrame, itemEngineOffered, sendToOtherDevices } from "./itemsWire";
+import { dispatchItemFrame, encodeItemServer, isItemClientFrame, itemEngineOffered, PAGE_BYTES, PAGE_ROWS, sendToOtherDevices } from "./itemsWire";
 
 interface Env {
 	VAULT: DurableObjectNamespace<Vault>;
@@ -53,18 +53,14 @@ type Row = { seq: number; doc: ArrayBuffer; snapshot: number; envelope: ArrayBuf
 const LEGACY_CHUNKS = -1;
 class IncompleteGenesis extends Error {}
 
-// One catch-up page. Small enough to stay well inside a Worker's time and memory for one event.
-const PAGE_ROWS = 400;
-const PAGE_BYTES = 4 * 1024 * 1024;
 // Devices kept for the dashboard, and how often the day's counters are written (each write is itself a row).
 const MAX_DEVICES = 64;
 const FLUSH_MS = 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
 // How many days of usage the dashboard shows.
 const HISTORY_DAYS = 14;
 const MAX_HISTORY_ENVELOPE = 1024 * 1024 + CHUNK_OVERHEAD;
 const MAX_HISTORY_BYTES = 50 * 1024 * 1024;
-const HISTORY_RETENTION_MS = 30 * DAY_MS;
+const HISTORY_RETENTION_MS = 30 * DAY;
 const SNAPSHOT_ID_BYTES = 16;
 const SNAPSHOT_PART_HEADER = SNAPSHOT_ID_BYTES + 4;
 const MAX_SNAPSHOT_PARTS = 512;
@@ -73,7 +69,7 @@ const MAX_SNAPSHOT = 50 * 1024 * 1024; // one snapshot; the vault keeps SNAPSHOT
 const SNAPSHOT_LEASE_MS = 60 * 60 * 1000;
 // Version-scoped chunks (DESIGN.md section 10): devices this recent must all run 0.2.0 or later before any device
 // uploads them, and Clean up removes at most this many chunks a request (the dashboard asks again for the rest).
-const SCOPED_SINCE_MS = 30 * DAY_MS;
+const SCOPED_SINCE_MS = 30 * DAY;
 const CLEANUP_PER_REQUEST = 2000;
 type VaultSnapshot = { id: number; day: number; parts: number; received: number; size: number };
 
@@ -509,11 +505,11 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	private expireSnapshots(now: number): void {
-		this.write("DELETE FROM removed_snapshots WHERE at <= ?", now - SNAPSHOT_DAYS * DAY_MS);
+		this.write("DELETE FROM removed_snapshots WHERE at <= ?", now - SNAPSHOT_DAYS * DAY);
 		this.dropSnapshots(now, "WHERE received < parts AND at <= ?", now - SNAPSHOT_LEASE_MS);
 		// The last 30 days, even when no device uploads any more.
 		const rows = this.sql.exec<{ id: number; day: number; size: number; complete: number }>("SELECT id, day, size, received = parts AS complete FROM snapshots").toArray();
-		for (const row of snapshotsToPrune(rows, Math.floor(now / DAY_MS))) this.dropSnapshots(now, "WHERE id = ?", row.id);
+		for (const row of snapshotsToPrune(rows, Math.floor(now / DAY))) this.dropSnapshots(now, "WHERE id = ?", row.id);
 	}
 
 	private snapshot(operation: string | undefined, body: Uint8Array, now = Date.now()): Response {
@@ -557,7 +553,7 @@ export class Vault extends DurableObject<Env> {
 		if (!envelope.length || envelope.length > MAX_SNAPSHOT_ENVELOPE) return Response.json({ error: "bad envelope size" }, { status: 413 });
 
 		const saved = this.storedSnapshot(snapshot);
-		const today = Math.floor(now / DAY_MS);
+		const today = Math.floor(now / DAY);
 		const day = saved?.day ?? today;
 		if (!saved && part !== 0) return Response.json({ error: "restart" }, { status: 409 });
 		if (!saved && this.sql.exec("SELECT 1 FROM snapshots WHERE day = ?", day).toArray().length) return Response.json({ error: "taken" }, { status: 409 });
@@ -1169,7 +1165,7 @@ export class Vault extends DurableObject<Env> {
 		if (!s.device && s.token !== null && s.token === this.token) {
 			const at = Date.now();
 			const previous = this.unidentifiedUpdateAt();
-			if (previous === null || Math.floor(at / DAY_MS) > Math.floor(previous / DAY_MS)) {
+			if (previous === null || Math.floor(at / DAY) > Math.floor(previous / DAY)) {
 				this.write("INSERT OR REPLACE INTO settings(key,value) VALUES('unidentifiedUpdateAt',?)", at);
 				this.announceDeviceStatus({ t: "unidentifiedUpdate", at });
 			}
@@ -1541,7 +1537,7 @@ export class Vault extends DurableObject<Env> {
 }
 
 const owner = (env: Env) => env.OWNER.get(env.OWNER.idFromName("owner"));
-const today = () => Math.floor(Date.now() / DAY_MS); // days since the epoch, so a new one starts at 00:00 UTC
+const today = () => Math.floor(Date.now() / DAY); // days since the epoch, so a new one starts at 00:00 UTC
 /** The known vault settings in `given` that are booleans; anything else is ignored. */
 const settingsIn = (given: unknown) => (["snapshots", "historyBackup"] as const).flatMap((key) => {
 	const value = (given as Record<string, unknown> | null | undefined)?.[key];

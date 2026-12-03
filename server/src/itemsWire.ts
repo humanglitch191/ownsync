@@ -3,7 +3,9 @@ import { ItemStore, storageRefusal, type RecoveryPolicy } from "./items";
 import { decodeClashPage, decodeItemClient, encodeItemServer, ItemSizeError, writeRefusal, type ItemServerFrame } from "./itemsCodec";
 export * from "./itemsCodec";
 
-const PAGE_ROWS = 400; // Same page allowance as the existing Vault.
+// One catch-up page (rows and bytes), shared by the Vault's records and the item engine's lists.
+export const PAGE_ROWS = 400;
+export const PAGE_BYTES = 4 * 1024 * 1024;
 const ITEM_HEADER_BYTES = 1 + 3 * 16 + 32 + 1 + 4 * 8 + 2 * 4;
 export const itemEngineOffered = (r: Request) => new URL(r.url).searchParams.get("engine") === "2";
 export function requireItemEngine(engineVault: boolean, r: Request, ws: WebSocket) {
