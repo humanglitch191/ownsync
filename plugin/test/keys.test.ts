@@ -71,7 +71,7 @@ const opens = async (env: Uint8Array, k: VaultKeys) => new TextDecoder().decode(
 test("the dashboard removal is queued only after the selected rotation is accepted", async () => {
 	const {log, devs: [a, b, c]} = await vault(3);
 	const id = b!.keys.me.id, reported = P.hex(id.subarray(0, 4)).toUpperCase();
-	await a!.keys.remove(id);
+	await a!.keys.removeFromEngine(id);
 	assert.equal(a!.keys.state.dashboardRemovals?.length ?? 0, 0);
 	await settle(log, [a!, b!, c!]);
 	assert.deepEqual(a!.keys.state.dashboardRemovals, [reported]);
@@ -141,7 +141,7 @@ test("removing a device: a new epoch for the others, nothing new for the removed
 	const { log, devs: [a, b, c] } = await vault(3);
 	const fromCBefore = await seal(c!.keys, "before");
 	const oldToken = await a!.keys.token(), vmk0 = a!.keys.vmk;
-	await a!.keys.remove(c!.keys.me.id);
+	await a!.keys.removeFromEngine(c!.keys.me.id);
 	await settle(log, [a!, b!, c!]);
 	assert.equal(a!.keys.epoch, 1);
 	assert.equal(b!.keys.epoch, 1);
@@ -176,32 +176,15 @@ test("removing a device: a new epoch for the others, nothing new for the removed
 	assert.equal(b!.keys.state.fork, undefined);
 	assert.equal(b!.keys.state.head!.number, rotation.number);
 	assert.equal(b!.alerts.filter((m) => /competing with one this device already accepted/.test(m)).length, 1);
-	await assert.rejects(c!.keys.remove(a!.keys.me.id), /busy/); // a removed device writes nothing
+	await assert.rejects(c!.keys.removeFromEngine(a!.keys.me.id), /busy/); // a removed device writes nothing
 	assert.deepEqual([...a!.problems, ...b!.problems], []);
-});
-
-test("removing a lost device: the new recovery key follows in a second rotation, under a key the removed device lacks", async () => {
-	const r1 = await newRecovery(vaultId), r2 = await newRecovery(vaultId);
-	const { log, devs: [a, b, c] } = await vault(3, r1);
-	await a!.keys.remove(c!.keys.me.id, r2);
-	await settle(log, [a!, b!, c!]);
-	assert.equal(a!.keys.epoch, 2, "a removal, then a recovery-key change");
-	assert.deepEqual(b!.keys.state.head!.recoveryPub, r2.pub);
-	assert.equal(c!.keys.epoch, 0);
-	// The removal record, which the removed device can read, still names the old recovery key; the new one is only
-	// in the record after, sealed under epoch 1.
-	const [removal, change] = log.records.slice(-2).map((r) => P.peekRecord(P.unpackStored(r.blob).record));
-	assert.deepEqual([removal!.epoch, change!.epoch], [1, 2]);
-	await assert.rejects(P.decodeRecord(P.unpackStored(log.records[log.records.length - 1]!.blob).record, vaultId, (e) => (e === 0 ? c!.keys.keyFor(0) : undefined)));
-	assert.equal(a!.keys.state.nextRecovery, undefined);
-	assert.deepEqual([...a!.alerts, ...b!.alerts, ...a!.problems, ...b!.problems], []);
 });
 
 test("a record no device should accept, after the head, is reported once and drops a change that can't land", async () => {
 	const { log, devs: [a, b] } = await vault(2);
 	const h = b!.keys.state.head!;
 	const junk: Stored = { number: h.number + 1, blob: P.randomBytes(200) };
-	await a!.keys.remove(b!.keys.me.id);
+	await a!.keys.removeFromEngine(b!.keys.me.id);
 	assert.ok(a!.keys.state.pending);
 	await a!.keys.receive([...log.records, junk]);
 	await a!.keys.receive([...log.records, junk]);
@@ -218,14 +201,14 @@ test("an existing device's entry can't be rewritten, and no pairing code is hand
 	await a!.keys.receive([...log.records, relabel]);
 	assert.deepEqual(a!.keys.state.head, h);
 	assert.match(a!.problems.join("\n"), /existing device's entry/);
-	await a!.keys.remove(b!.keys.me.id);
+	await a!.keys.removeFromEngine(b!.keys.me.id);
 	assert.equal(a!.keys.pairingPayload(), null);
 });
 
 test("recovery: a new device opens the newest key with the code alone, removes the rest and replaces the code", async () => {
 	const r1 = await newRecovery(vaultId);
 	const { log, devs: [a, b] } = await vault(2, r1);
-	await a!.keys.remove(b!.keys.me.id); // epoch 1, wrapped to the recovery key too
+	await a!.keys.removeFromEngine(b!.keys.me.id); // epoch 1, wrapped to the recovery key too
 	await settle(log, [a!, b!]);
 	const n = await dev(new Map()), r2 = await newRecovery(vaultId);
 	await assert.rejects(n.keys.recover(r2.code, log.recovery, log.records, r2), /doesn't open/);
@@ -291,7 +274,6 @@ test("engine removal carries the saved replacement kit once, including after a l
     const pending = a!.keys.state.pending!;
     assert.deepEqual(pending.recovery, kit.sealed);
     assert.deepEqual(a!.keys.state.head!.recoveryPub,old.pub);
-    assert.equal(a!.keys.state.nextRecovery,undefined);
     const start = log.records.length;
     log.offer(a!.keys); log.offer(a!.keys);
     assert.deepEqual(await hashOf(log.records[start]!),pending.hash);
@@ -382,4 +364,15 @@ test("removal confirmation names the recovery kit of the final accepted head", a
 	await owner!.keys.receive(log.records, true);
 	assert.deepEqual(owner!.keys.state.head!.recoveryPub, newer.pub);
 	assert.equal(owner!.alerts[owner!.alerts.length - 1], "Device removed. A newer recovery kit is in force.");
+});
+
+test("a state from an older build with a stale nextRecovery opens clean, and the field is dropped", async () => {
+	const { devs: [a] } = await vault(1);
+	const stale = structuredClone(a!.keys.state) as KeyState & { nextRecovery?: unknown };
+	stale.nextRecovery = { pub: P.randomBytes(32), sealed: P.randomBytes(16) };
+	const keys = await VaultKeys.open(VAULT, {
+		load: async () => stale, save: async () => {}, loadRing: () => JSON.stringify({ 0: P.hex(a!.keys.vmk) }), saveRing() {},
+	});
+	assert.deepEqual(keys.state.head, a!.keys.state.head);
+	assert.equal("nextRecovery" in (keys.state as object), false);
 });
