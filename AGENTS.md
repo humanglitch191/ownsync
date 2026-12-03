@@ -36,6 +36,7 @@ One-command verification from the repo root: `npm run verify`.
 - Every disk write goes through the exact-text writer in `plugin/src/adapter/files.ts` or the editor-diff path.
 - No Worker background timers: all pruning is lazy, inside ordinary writes.
 - Keep memory and message sizes bounded (per-file limits plus a total decrypt budget).
+- A new protocol codec adds its vector case in the same commit (`protocol/vectors.test.ts`; regenerate `protocol/vectors.json` with `npm run vectors --prefix protocol`, never by hand).
 
 ## Git
 
