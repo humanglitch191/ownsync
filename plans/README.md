@@ -12,9 +12,9 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 002 | Dependency/lockfile hygiene | P1 | S | (001) | TODO |
 | 003 | Release pipeline: test gate, caching, action pinning | P1 | S | — | DONE (f9c86b8..2332b58; suites gate Build/attest/publish on the tagged commit) |
 | 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | DONE (2ca33e8..8a1d5eb; 130/130 server tests) |
-| 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | IN PROGRESS |
-| 006 | Unicode format-char sanitizer for stored names | P1 | S | — | IN PROGRESS |
-| 007 | Setup lock: correct proofs always enrol | P2 | S | — | IN PROGRESS |
+| 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | DONE (70846ee; alarm branches on time-since-expiry — the plan's sealed-presence branch would have wiped used rooms at 2 min) |
+| 006 | Unicode format-char sanitizer for stored names | P1 | S | — | DONE (96d5a44; classes identical to memberSettings) |
+| 007 | Setup lock: correct proofs always enrol | P2 | S | — | DONE (225e2aa; stash-verified the new test fails without the fix) |
 | 008 | Owner code into secret storage | P2 | S | — | DONE (348368f; one-time localStorage migration in start()) |
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | TODO |
