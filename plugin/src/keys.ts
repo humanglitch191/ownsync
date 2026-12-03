@@ -39,11 +39,6 @@ export interface KeyState {
 	mine: string[]; // hashes of the records this device wrote
 	alerted: string[];
 	pending?: Pending;
-	/**
-	 * A recovery key to put in place once the removal waiting in `pending` has landed. Not in the same record: that
-	 * is sealed under the old epoch, which the removed device can read. (The code itself is never stored.)
-	 */
-	nextRecovery?: { pub: Uint8Array; sealed: Uint8Array };
 	removed?: string; // why this device is no longer in the vault
 	dashboardRemovals?: string[]; // explicitly removed IDs still to clear from the Worker's reporting list
 	fork?: Candidate[];
@@ -259,23 +254,15 @@ export class VaultKeys extends EventTarget {
 		return this.queue(this.s.head, { epoch: 0, senderId: me.id, members: [this.self(me.id)], removed: [], recoveryPub: recovery?.pub }, recovery && { vmk: this.vmk, sender: me }, recovery?.sealed);
 	}
 
-	/**
-	 * Removes a device: a new epoch whose key goes to every other device. A new recovery key, if given, follows in
-	 * a second rotation once this one has landed, under a key the removed device doesn't have.
-	 */
-	remove(id: Uint8Array, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
-		return this.queueRemoval(id, undefined, recovery);
-	}
-
 	/** Engine removal includes the already-confirmed kit in the one pending record. */
 	removeFromEngine(id: Uint8Array, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
 		return this.queueRemoval(id, recovery);
 	}
 
-	private async queueRemoval(id: Uint8Array, kit?: Pick<Recovery, "pub" | "sealed">, legacyNext?: Pick<Recovery, "pub" | "sealed">) {
+	private async queueRemoval(id: Uint8Array, kit?: Pick<Recovery, "pub" | "sealed">) {
 		const h = this.ready();
 		if (same(id, this.s.me.id) || !h.members.some(m => same(m.id, id))) throw new Error("not a device that can be removed");
-		await this.rotate(h, h.members.filter(m => !same(m.id, id)), [id], this.s.me, kit, legacyNext);
+		await this.rotate(h, h.members.filter(m => !same(m.id, id)), [id], this.s.me, kit);
 	}
 
 	/** Sets up or replaces the recovery key. It rotates the epoch, so the old recovery key opens nothing new. */
@@ -425,12 +412,6 @@ export class VaultKeys extends EventTarget {
 			if (!rec.members.some(member => shortId(member.id) === id)) (s.dashboardRemovals ??= []).push(id);
 		}
 		this.setHead(rec, g.hash);
-		// This device's own removal has landed: now the recovery key it asked for, under the new epoch.
-		if (s.nextRecovery && s.mine.includes(hex(g.hash)) && rec.removed.length && !s.pending) {
-			const next = s.nextRecovery;
-			s.nextRecovery = undefined;
-			await this.replaceRecovery(next);
-		}
 		if (h.members.some((m) => same(m.id, me)) && !rec.members.some((m) => same(m.id, me))) {
 			s.removed = `This device was removed from the vault by ${shortId(rec.senderId)}. Its notes stay here, but no longer sync.`;
 			this.alert(s.removed);
@@ -443,7 +424,6 @@ export class VaultKeys extends EventTarget {
 		s.seen[rec.number] = hex(hash);
 		if (s.pending && s.pending.number <= rec.number) {
 			if (s.pending.tokenHash && !same(s.pending.hash, hash)) {
-				s.nextRecovery = undefined; // it followed the change that wasn't made
 				this.alert("Another device changed the device list first, so this device's change wasn't made. Try it again.");
 			}
 			s.pending = undefined;
@@ -485,16 +465,16 @@ export class VaultKeys extends EventTarget {
 		return this.queue(h, { epoch: h.epoch, senderId: this.s.me.id, members: [...h.members, this.self(this.s.pin?.pairedBy ?? this.s.me.id)], removed: [], recoveryPub: h.recoveryPub });
 	}
 
-	private async rotate(h: Head, members: P.Member[], removed: Uint8Array[], sender: Signer, recovery?: Pick<Recovery, "pub" | "sealed">, legacyNext?: KeyState["nextRecovery"]): Promise<void> {
+	private async rotate(h: Head, members: P.Member[], removed: Uint8Array[], sender: Signer, recovery?: Pick<Recovery, "pub" | "sealed">): Promise<void> {
 		const vmk = P.randomBytes(32), epoch = h.epoch + 1;
 		const prevVmkSealed = await P.sealPrevVmk(vmk, this.vaultId, epoch, this.ring.get(h.epoch)!);
 		const tokenHash = await P.sha256(await P.authToken(vmk, this.vaultId));
-		await this.queue(h, { epoch, senderId: sender.id, members, removed, recoveryPub: recovery?.pub ?? h.recoveryPub, prevVmkSealed }, { vmk, sender, legacyNext }, recovery?.sealed, tokenHash);
+		await this.queue(h, { epoch, senderId: sender.id, members, removed, recoveryPub: recovery?.pub ?? h.recoveryPub, prevVmkSealed }, { vmk, sender }, recovery?.sealed, tokenHash);
 	}
 
 	// The record after the head, with the VMK wrapped to every member (this device too, so a crash before the
 	// Worker answers loses nothing) and to the recovery key.
-	private async queue(h: Head | undefined, r: Omit<P.MemberRecord, "vaultId" | "number" | "prevHash">, wrap?: { vmk: Uint8Array; sender: Signer; legacyNext?: KeyState["nextRecovery"] }, recovery = new Uint8Array(0), tokenHash?: Uint8Array): Promise<void> {
+	private async queue(h: Head | undefined, r: Omit<P.MemberRecord, "vaultId" | "number" | "prevHash">, wrap?: { vmk: Uint8Array; sender: Signer }, recovery = new Uint8Array(0), tokenHash?: Uint8Array): Promise<void> {
 		const rec: P.MemberRecord = { ...r, vaultId: this.vaultId, number: h ? h.number + 1 : 0, prevHash: h?.hash ?? new Uint8Array(32) };
 		const record = await P.encodeRecord(rec, (e) => this.ring.get(e)!);
 		const hash = await P.recordHash(record);
@@ -504,7 +484,6 @@ export class VaultKeys extends EventTarget {
 			wrapped: await P.wrapVmk({ vmk: wrap.vmk, vaultId: this.vaultId, epoch: rec.epoch, recordHash: hash, sender: wrap.sender, recipient: m }),
 		}))) : [];
 		if (this.s.head !== h) throw new Error("the device list changed, try again");
-		if (wrap?.legacyNext) this.s.nextRecovery = { pub: wrap.legacyNext.pub, sealed: wrap.legacyNext.sealed };
 		this.s.mine.push(hex(hash));
 		this.s.pending = { number: rec.number, hash, blob: P.packStored({ record, wraps, sender: wrap?.sender }), recovery, tokenHash };
 		await this.save();
@@ -520,7 +499,6 @@ export class VaultKeys extends EventTarget {
 		if (this.s.alerted.includes(key)) return;
 		this.s.alerted.push(key);
 		this.s.pending = undefined;
-		this.s.nextRecovery = undefined;
 		await this.save();
 		this.alert("The device list on your Worker has a change this device can't accept, so devices can't be added or removed any more. Only someone holding the vault key could have made it. Your notes are safe on your devices: to be sure, start a new vault from a device you trust (Settings → Ownsync → Leave this vault, then Create) and pair your other devices again.");
 	}
