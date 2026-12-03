@@ -17,7 +17,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | DONE (225e2aa; stash-verified the new test fails without the fix) |
 | 008 | Owner code into secret storage | P2 | S | — | DONE (348368f; one-time localStorage migration in start()) |
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
-| 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | IN PROGRESS (ruling recorded; bundled with 023) |
+| 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | DONE (c748c1a; ruling recorded as decision 4; refreshMultipart lazy on connect/close/leave/names; Pairing alarm kept and extended by 005) |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | DONE (f37445b; two-model verify trail — 6.1 full pass found the drop-result defect, 6.2 verified the fix and signed MERGE-READY) |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | IN PROGRESS (investigation-first; REJECTED-with-evidence is a valid outcome) |
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
@@ -30,7 +30,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 020 | Snapshot day-check cache | P2 | S–M | — | DONE (7ef42bc; key spelled snapshot-days to dodge recover()'s snapshot/ scan; "day" refusal self-heals the cache) |
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | DONE (ef53f34+60a1c80; main.js ~unchanged bytes as planned; manual on-device smoke noted: startup, one legacy move screen, one QR) |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
-| 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | IN PROGRESS (Phase 1 gate; Phase 2 deferred one release) |
+| 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | PHASE 1 DONE (a3a6958..e738109; 18 write frames closed with the refuseUpdate path on all vaults; every reading half of the retired paths covered by seeded kept-frame tests; Phase 2 + 024 deferred one release per the ruling) |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | 023 Phase 2 (deferred one release by the Option A ruling) | BLOCKED (ruling: deletion follows Phase 1 being live for a release cycle; the frames are already gated closed by 023 Phase 1) |
 | 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
 | 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | IN PROGRESS |
