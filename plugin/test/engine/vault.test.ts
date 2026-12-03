@@ -1093,3 +1093,98 @@ test('a chunk refusal keeps the pending put marked so reconnect re-sends it',asy
     assert.equal(v['touchedItems'].has(item),false);
     assert.deepEqual(problems,['Error: Put refused: chunk']);
 });
+
+test('a replacement queued behind a running answer keeps its mark across the offline drop',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const texts=new Map<string,string>(),problems:string[]=[];
+    // Production keeps the editor view and the disk file separate: sample() reads
+    // the editor, install writes the file, and a host save reports the file.
+    const editor=new Map<string,string>(),file=new Map<string,string>();
+    // A gate in the projection verify parks the answer's follow-up publish
+    // mid-action, so a mutation can be queued behind it deterministically.
+    let hold=false,parked=false,resume:(value:{kind:'installed'})=>void=()=>{};
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            return {disk:file.get(h.item),adapter:{sample:()=>({value:editor.get(h.item)!,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){file.set(h.item,String(q.target));return 'installed' as const},
+                verify(){if(hold){hold=false;parked=true;return new Promise<{kind:'installed'}>(r=>{resume=r})}
+                    return Promise.resolve({kind:'installed'})}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'race.md','saved','typed offline before the answer');
+    editor.set(item,texts.get(item)!);file.set(item,texts.get(item)!);
+    // The host save after an offline edit: Obsidian wrote the editor's text.
+    const save=async()=>{file.set(item,editor.get(item)!);
+        const local=await v.item(item);
+        await local.diskSaved(file.get(item)!,local.captureDiskSave())};
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled(); // the settling pass sends the put
+    assert.equal(puts.length,1);
+    // Park the answer's handler inside its follow-up publish.
+    hold=true;
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await new Promise<void>(resolve=>{const check=()=>{parked?resolve():setTimeout(check,0)};check()});
+    // Queue the replacement behind the parked answer, then drop the connection
+    // before the answer's tail (and retire) or the replacement's action can run.
+    // The editor still shows the old text while the parked tail's freeze observes
+    // it (a mid-flight answer must not capture not-yet-accepted editor text); the
+    // screen passed to replace matches the editor at queue time.
+    const observed={value:editor.get(item)!,generation:0,diskGeneration:0};
+    const replacement=v.replace(item,'typed a replacement during the answer',observed,puts[0]!.op);
+    v['changeStatus']('offline');
+    resume({kind:'installed'}); // the answer's tail completes and retires — after the queue, before the replacement
+    assert.equal(await replacement,true);
+    // The host view now shows the accepted replacement; Obsidian's autosave
+    // reports it as the new disk contents.
+    editor.set(item,'typed a replacement during the answer');
+    await save();
+    await v.settled();
+    // The replacement's action marked after the answer's retire; its offline
+    // publish froze a durable held attempt (freeze runs before publish's offline
+    // status guard) without ever reaching the preparation site.
+    assert.equal(v['touchedItems'].has(item),true);
+    const local=await v.item(item);
+    const pending=await local.enqueue();
+    assert.ok(pending && pending.head.content==='typed a replacement during the answer');
+    assert.equal(pending.hold,true);
+    assert.equal(puts.length,1);
+    // The gated reconnect publishes the replacement; the acknowledgement clears
+    // the attempt. The mark stays for now — the held replacement leaves dirty
+    // set (the disk report is outstanding), which the retire condition counts
+    // as pending work.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.op,pending.op);
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),true,'dirty work keeps the mark past the ack');
+    // The next host save clears dirty — the item is fully clean and retires at
+    // the acknowledgement of the further edit it produces.
+    editor.set(item,'typed a replacement during the answer, then more');
+    await save();
+    assert.equal((await local.state()).dirty,false);
+    await v.flush(item);
+    await v.settled();
+    assert.equal(puts.length,3);
+    await v['receive']({t:'ok',op:puts[2]!.op,rev:puts[2]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});

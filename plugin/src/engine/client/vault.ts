@@ -255,7 +255,6 @@ export class VaultClient {
         return pending;
     }
     async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
-        this.touchedItems.add(item);
         checkPath(path);
         const local=await this.open({...this.initial(item,inc,kind),path});
         await local.retry({path,deleted:false});
@@ -397,8 +396,8 @@ export class VaultClient {
         return local;
     }
     async answerMissing(item:string,answer:"delete everywhere"|"bring back",expected?:{op:string;path:string},absent?:()=>Promise<boolean>){
-        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const local=await this.item(item);
             const state=await local.state();
             if(!local.missing || expected && (state.base.op!==expected.op || state.base.path!==expected.path) || absent && !await absent())return false;
@@ -459,11 +458,13 @@ export class VaultClient {
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
         if(f.t==="item"){
-            this.touchedItems.add(f.item);
             await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
             this.failed.delete(f.item);
             if(this.status==="synced" || this.status==="daily limit")
-                this.observe(f.item,this.serialize(f.item,async()=>{await this.drain(f.item);await this.publish(f.item)}));
+                this.observe(f.item,this.serialize(f.item,async()=>{
+                    this.touchedItems.add(f.item);
+                    await this.drain(f.item);await this.publish(f.item);
+                }));
             return;
         }
         if(f.t==="ok" || f.t==="refused"){
@@ -510,6 +511,10 @@ export class VaultClient {
                 // and undispatched) keeps its mark so gated sweeps resume it.
                 // The check runs after the publish because the ok-advance
                 // projects a fresh intent that only that publish consumes.
+                // Ordering rule: every touchedItems mutation — add and delete —
+                // happens inside a per-item serialize action, so marks and
+                // retires are totally ordered by the chain: a queued mutation's
+                // mark lands after a running answer's retire, never before it.
                 const after=await local.state();
                 if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
                     this.touchedItems.delete(item);
@@ -587,12 +592,12 @@ export class VaultClient {
         return (await this.sessions.get(item))?.missing?"missing on this device":"ready";
     }
     async retryItem(item:string){
-        this.touchedItems.add(item);
         this.noRoom.delete(item);
         await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
         this.oversized.delete(item);this.fitItems.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
         this.inflight.delete(item);
         await this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             await this.storedItem(item);
             await this.drain(item);await this.publish(item);
         });
@@ -733,8 +738,8 @@ export class VaultClient {
                 row.base.op===state.base.op && !row.pins.length && !row.attempts?.length && !row.replacement),state.base.epoch);
     }
     async flush(item:string){
-        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const empty=await this.drain(item);
             await this.publish(item);
             if(empty && this.status==="synced" && this.waitingForList){
@@ -809,8 +814,8 @@ export class VaultClient {
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
-        this.touchedItems.add(item);
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const local=await this.item(item);
             const accepted=await local.replace(value,screen,op,release);
             if(accepted)await this.publish(item);
@@ -819,12 +824,10 @@ export class VaultClient {
     }
     async resolve(item:string,screen:Sample<string>,op:string,range:readonly [number,number]|null,
                   observed:string,choice:string,release:VersionKey[]){
-        this.touchedItems.add(item);
         const result=resolveRange(screen.value,range,observed,choice);
         return result!==null && this.replace(item,result,screen,op,release);
     }
     async restoreVersion(item:string,key:VersionKey,screen:Sample<Value>,op:string){
-        this.touchedItems.add(item);
         const source=await this.version(item,key);
         if(source.deleted || source.content===null)throw Error("Version has no content");
         const target=await (await this.item(item)).state();
