@@ -502,11 +502,13 @@ export class VaultClient {
                     }
                 });
                 if(this.inflight.get(item)===f.op)this.inflight.delete(item);
+                // Retire before the follow-up publish: a settled item ends
+                // unmarked, and a still-pending one is re-marked by the very
+                // publish that follows, at put preparation — so a mid-handler
+                // generation change cannot strand a prepared but undispatched
+                // follow-up put.
+                this.touchedItems.delete(item);
                 await this.publish(item);
-                // An item with nothing in flight and no mark-source since the
-                // settle is settled: retire the mark so later gated sweeps skip
-                // its no-op publish. Any new mutation or prepared put re-marks.
-                if(!this.inflight.has(item))this.touchedItems.delete(item);
             }));
             return;
         }
