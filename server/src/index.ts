@@ -9,7 +9,7 @@ import { MAX_ENVELOPE } from "./wire";
 import { leaveProof } from "./leaveProof";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
-import { CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
+import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
 import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
 import { DAY, DELETED_DAYS } from "./itemsHistory";
@@ -83,8 +83,8 @@ export default {
 			const deployed = Date.parse(env.CF_VERSION_METADATA?.timestamp ?? "") || 0; // missing: the window is long shut
 			if (req.method !== "POST" || req.headers.get("origin") !== url.origin) return Response.json({ error: "wrong origin" }, { status: 403 });
 			if (!key) return Response.json({ error: "no setup key" }, { status: 503 });
-			const proof = await req.text();
-			if (proof.length > 1024) return Response.json({ error: "wrong key" }, { status: 400 });
+		const proof = new TextDecoder().decode(await boundedBody(req, 1024));
+		if (proof.length > 1024) return Response.json({ error: "wrong key" }, { status: 400 });
 			const expected = hex(await digest(`ownsync-setup\n${url.origin}\n${env.SETUP_KEY}`));
 			// Wrong tries are counted per connection, so a stranger's guesses lock out only the stranger. Kept as a hash
 			// keyed with the setup key, never the address itself.
@@ -420,27 +420,8 @@ export class Vault extends DurableObject<Env> {
 		return Response.json({ left: true });
 	}
 
-	private async readBoundedBody(req: Request, limit: number): Promise<Uint8Array> {
-		const reader = req.body?.getReader();
-		if (!reader) return new Uint8Array(0);
-		// Keep one extra byte so validation can reject an oversized body after checking its token.
-		const parts: Uint8Array[] = [];
-		let length = 0;
-		while (length <= limit) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			const part = value.subarray(0, limit + 1 - length);
-			parts.push(part);
-			length += part.length;
-		}
-		const body = new Uint8Array(length);
-		let offset = 0;
-		for (const part of parts) {
-			body.set(part, offset);
-			offset += part.length;
-		}
-		if (length > limit) void reader.cancel().catch(() => {});
-		return body;
+	private readBoundedBody(req: Request, limit: number): Promise<Uint8Array> {
+		return boundedBody(req, limit);
 	}
 
 	private history(operation: string | undefined, body: Uint8Array): Response {
@@ -1678,7 +1659,7 @@ type Box = { sealed?: Uint8Array; expires: number; used: boolean };
 
 export class Pairing extends DurableObject<Env> {
 	async fetch(req: Request): Promise<Response> {
-		const body = req.method === "PUT" ? new Uint8Array(await req.arrayBuffer()) : null; // before reading state, so no await splits check and write
+		const body = req.method === "PUT" ? await boundedBody(req, 1024) : null; // before reading state, so no await splits check and write
 		const box = await this.ctx.storage.get<Box>("box");
 		if (body) {
 			if (body.length === 0 || body.length > 1024) return new Response("bad size", { status: 400 });
