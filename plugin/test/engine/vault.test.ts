@@ -869,7 +869,8 @@ class GateDatabase extends ClientDatabase{
     }
     async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
 }
-function gateRig(){
+function gateRig(merge:(base:Value,mine:Value)=>{value:Value;hunks:readonly unknown[]}=
+    ()=>assert.fail('unexpected merge')){
     const key=randomBytes(32);
     const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
     const db=new GateDatabase(id());
@@ -877,8 +878,9 @@ function gateRig(){
     const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
         async attach(h){
             return {disk:texts.get(h.item)??'',adapter:{sample:()=>({value:texts.get(h.item)??'',generation:0,diskGeneration:0}),
-                prepare(){},alternatePath:()=>h.path!,install(q){texts.set(h.item,String(q.target));return 'installed'}},
-                merge:()=>assert.fail('unexpected merge')};
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){texts.set(h.item,String(q.target));return 'installed'}},
+                merge};
         }};
     const client=()=>new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
     return {keys,db,texts,problems,adapter,client};
@@ -1278,6 +1280,56 @@ test('a fresh client marks disk-loaded pending work at its first pass',async t=>
     await b['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
     await b.settled();
     assert.equal(await (await b.item(item)).enqueue(),undefined);
+    assert.equal(b['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a fresh client marks a drained inbox item whose attempt survives the first pass',async t=>{
+    // A real merge: the drained delivery combines with the local pending text
+    // instead of failing like the assert.fail default of the other rigs.
+    const {db,texts,problems,client}=gateRig((base,mine)=>({value:mine,hunks:[]}));
+    const item=id(),inc=id();
+    // Client A persists a pending offline edit and a catch-up inbox frame, then closes.
+    const a=client();
+    await seedNote(a,db,texts,item,inc,'inbox.md','saved text','saved text typed offline before closing');
+    const h:Opened={...a['initial'](item,inc,'note'),deleted:false,path:'inbox.md',rev:2,op:id(),
+        content:'a newer delivery from another device'};
+    const saved=await a.codec.put({head:h,item,inc,op:h.op,expect:1,epoch:0,path:h.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail('inline note'));
+    await a['receive']({t:'item',...saved,rev:2,seq:3,at:0});
+    await a.settled();
+    // A fresh client B opens the same vault and runs its first sweep at daily limit.
+    const b=client();
+    t.after(async()=>{b.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    b.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await b.openKnown();
+    assert.equal(b['touchedItems'].has(item),false);
+    const passes=t.mock.method(b,'syncPass');
+    b['changeStatus']('connecting');
+    b['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await b.settled();
+    // The inbox drained; the merged delivery left a durable attempt that could
+    // not dispatch; the reconciliation marked the item.
+    assert.deepEqual(await db.keys(b['prefix']+'in/'),[]);
+    assert.equal(puts.length,0);
+    const local=await b.item(item);
+    const pending=await local.enqueue();
+    assert.ok(pending,'the drained delivery leaves a durable attempt');
+    assert.equal(pending.head.content,'saved text typed offline before closing');
+    assert.equal(b['settledOnce'],true);
+    assert.equal(b['touchedItems'].has(item),true,'the first pass reconciles inbox items too');
+    // The gated sweep at synced publishes it; the acknowledgement retires.
+    b['changeStatus']('connecting');
+    b['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await b.settled();
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.op,pending.op);
+    await b['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await b.settled();
+    assert.equal(await local.enqueue(),undefined);
     assert.equal(b['touchedItems'].has(item),false);
     assert.deepEqual(problems,[]);
 });

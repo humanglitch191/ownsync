@@ -443,11 +443,28 @@ export class VaultClient {
                 this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
             }
         }
+        // First-pass reconciliation: durable work loaded from disk starts
+        // unmarked, and a daily-limit publish exits at the status guard before
+        // the preparation site. Mirror the retire predicate, one state read per
+        // item, so after any first pass the marks are exactly the items with
+        // durable pending work — in-session or loaded from disk, inbox rows
+        // included. The settle's retirement visit below re-checks the items
+        // that were already marked before this pass.
+        const reconcile=async(item:string)=>{
+            const local=await this.sessions.get(item);
+            if(!local)return;
+            const after=await local.state();
+            if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
+                this.touchedItems.add(item);
+            else this.touchedItems.delete(item);
+        };
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
             if(await this.sizePaused(item))return;
             if(inboxItems.has(item)){
                 if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.drain(item);await this.publish(item);return;
+                await this.drain(item);await this.publish(item);
+                if(full)await reconcile(item);
+                return;
             }
             // The first pass after startup is full by design — persisted pending
             // offline edits flush there; later passes trust that any mutation goes
@@ -455,20 +472,7 @@ export class VaultClient {
             if(full){
                 if(rows.has(item))await this.storedItem(item,rows.get(item));
                 await this.publish(item);
-                // First-pass reconciliation: durable work loaded from disk starts
-                // unmarked, and a daily-limit publish exits at the status guard
-                // before the preparation site. Mirror the retire predicate here,
-                // one state read, so after any first pass the marks are exactly
-                // the items with durable pending work — in-session or loaded
-                // from disk. The settle's retirement visit below re-checks the
-                // items that were already marked before this pass.
-                const local=await this.sessions.get(item);
-                if(local){
-                    const after=await local.state();
-                    if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
-                        this.touchedItems.add(item);
-                    else this.touchedItems.delete(item);
-                }
+                await reconcile(item);
                 return;
             }
             if(this.touchedItems.has(item))await this.publish(item);
