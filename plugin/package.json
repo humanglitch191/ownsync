@@ -12,7 +12,6 @@
 		"test": "node --import jiti/register --test --test-concurrency=1 \"test/**/*.test.ts\""
 	},
 	"dependencies": {
-		"lib0": "^0.2.120",
 		"qrcode": "^1.5.4",
 		"yjs": "^13.6.20"
 	},

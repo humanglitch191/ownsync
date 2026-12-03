@@ -70,10 +70,10 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
     const worker = (entry: BackupFile): BackupFile => ({ ...entry, worker: true });
     try {
         const limit = source.snapshotJsonLimit ?? Infinity;
-        function inPlace(entry: DiskFile) {
+        async function inPlace(entry: DiskFile) {
             if (!left.has(entry.path)) left.set(entry.path, entry);
             source.leftInPlace?.(entry.path);
-            return record('names', 'left-in-place/' + name(entry.path), entry);
+            return record('names', 'left-in-place/' + await name(entry.path), entry);
         }
         const catalog = await device.catalog();
         const { index, stream, table } = catalog;
@@ -87,19 +87,19 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
         const editors = [...source.editors()];
         for (const view of editors) {
             check(view && typeof view.view === 'string' && view.view && visiblePath(view.path) && typeof view.text === 'string', 'editor buffer');
-            yield record('editors', name(view.view), { view: view.view, path: view.path, text: view.text });
-            yield file('editors', name(view.view) + '.md', text(view.text));
+            yield record('editors', await name(view.view), { view: view.view, path: view.path, text: view.text });
+            yield file('editors', await name(view.view) + '.md', text(view.text));
         }
         for (const entry of await source.files.list()) {
             check(visiblePath(entry.path), 'file name');
-            if (!validVaultPath(entry.path) || entry.size > limit) { yield inPlace(entry); continue }
+            if (!validVaultPath(entry.path) || entry.size > limit) { yield await inPlace(entry); continue }
             const bytes = await source.files.readBinary(entry.path);
             const after = await source.files.stat(entry.path);
             check(after && entry.size === bytes.length && after.size === entry.size && after.mtime === entry.mtime, 'changed file ' + entry.path);
             yield file('files', entry.path, bytes);
         }
         for await (const copy of source.privateFiles()) {
-            if ('left' in copy) { yield inPlace(copy.left); continue }
+            if ('left' in copy) { yield await inPlace(copy.left); continue }
             check(visiblePath(copy.path), 'private copy path');
             yield file('copies', 'scratch/' + copy.path, copy.bytes);
         }
@@ -107,7 +107,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
         // Keep all replica rows, including both queues, path maps and pending
         // filesystem journals. Credentials are intentionally outside this export.
         for await (const [key, value] of device.records()) {
-            yield record('queues', name(key), { key, value });
+            yield record('queues', await name(key), { key, value });
         }
 
         const projection = catalog.migrated ? new Map<string, unknown>() : await device.preTable(await nameKey(source.naming.first, source.naming.vault));
@@ -130,21 +130,21 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
                 const body = updates.length ? combinedState(updates).text : undefined;
                 if (state?.row) check(visiblePath(state.row.path) && state.row.kind === 'note' && natural(state.row.seq) &&
                     (state.row.deleted === null || natural(state.row.deleted)), 'note row ' + id);
-                if (state?.baseState && state.baseStat) check(noteHash(noteText(state.baseState)) === state.baseStat.hash, 'note disk agreement ' + id);
+                if (state?.baseState && state.baseStat) check(await noteHash(noteText(state.baseState)) === state.baseStat.hash, 'note disk agreement ' + id);
                 if (state?.heldText !== undefined) {
                     check(typeof state.heldText === 'string', 'held note ' + id);
-                    yield file('copies', name(id) + '-held.md', text(state.heldText));
+                    yield file('copies', await name(id) + '-held.md', text(state.heldText));
                 }
-                if (body !== undefined) yield file('copies', name(id) + '-replica.md', text(body));
+                if (body !== undefined) yield file('copies', await name(id) + '-replica.md', text(body));
                 const indexName = index.names.get(id);
                 const deleted = state?.row ? state.row.deleted !== null : indexName?.d !== undefined;
                 if (deleted) {
                     // The accepted deletion's text excludes private outbox updates.
                     const last = note.body ?? state?.baseState ?? note.oldBase;
                     const lastText = last === undefined ? undefined : noteText(last);
-                    yield record('deleted', name(id), { id, path: state?.row?.path ?? indexName?.p ?? path,
+                    yield record('deleted', await name(id), { id, path: state?.row?.path ?? indexName?.p ?? path,
                         deletedAt: state?.row?.deleted ?? indexName?.t, text: lastText });
-                    if (lastText !== undefined) yield file('deleted', name(id) + '.md', text(lastText));
+                    if (lastText !== undefined) yield file('deleted', await name(id) + '.md', text(lastText));
                 }
                 // Read the recorded endpoints too. A move may have landed between a
                 // planner intent and its acknowledgement, with the old path absent.
@@ -152,8 +152,8 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
                     if (!validVaultPath(p) || left.has(p)) continue;
                     const observation = await readFile(source.files, p);
                     check(observation.kind !== 'unreadable', 'note observation ' + p);
-                    yield record('names', name(id) + '-' + name(p), { id, path: p, kind: observation.kind,
-                        hash: observation.kind === 'text' ? noteHash(observation.text) : undefined });
+                    yield record('names', await name(id) + '-' + await name(p), { id, path: p, kind: observation.kind,
+                        hash: observation.kind === 'text' ? await noteHash(observation.text) : undefined });
                 }
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
@@ -165,7 +165,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
         const attachmentIds = new Set(catalog.attachmentIds);
         if (table?.intent) attachmentIds.add(table.intent.file);
         const versions = new Map<string, { ref: AttachmentRef; required: boolean; paths: Map<string, number | null> }>();
-        const addRef = (ref: AttachmentRef, path: string | undefined, required: boolean, deletedAt: number | null = null) => {
+        const addRef = async (ref: AttachmentRef, path: string | undefined, required: boolean, deletedAt: number | null = null) => {
             check(ref && typeof ref.h === 'string' && natural(ref.n) && Array.isArray(ref.c) &&
                 (ref.s === undefined || ref.s === 1 && typeof ref.u === 'string' && !!ref.u), 'attachment reference');
             const encoded = JSON.stringify([ref.h, ref.n, ref.c, ref.s, ref.s === 1 ? ref.u : undefined]);
@@ -183,25 +183,25 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
             const { row, pending, legacy, intent } = attachment;
             if (row) {
                 check(visiblePath(row.path) && natural(row.seq) && (row.deleted === null || natural(row.deleted)), 'attachment row ' + id);
-                const version = addRef(row.bytes, row.path, row.deleted === null, row.deleted);
-                if (row.deleted !== null) yield record('deleted', 'attachment-' + name(id), { ...row, storage: 'attachments/' + version + '.json' });
+                const version = await addRef(row.bytes, row.path, row.deleted === null, row.deleted);
+                if (row.deleted !== null) yield record('deleted', 'attachment-' + await name(id), { ...row, storage: 'attachments/' + version + '.json' });
             }
             if (pending) {
                 check(pending.request?.file === id && pending.packet instanceof Uint8Array, 'attachment queue ' + id);
-                addRef(pending.request.data.bytes, pending.request.data.path, pending.request.t !== 'del', row?.deleted);
+                await addRef(pending.request.data.bytes, pending.request.data.path, pending.request.t !== 'del', row?.deleted);
             }
-            if (legacy) addRef(legacy.bytes, legacy.path, !row && !legacy.removed);
-            if (parked) addRef(parked, parked.path ?? row?.path ?? attachment.local?.path, !row);
+            if (legacy) await addRef(legacy.bytes, legacy.path, !row && !legacy.removed);
+            if (parked) await addRef(parked, parked.path ?? row?.path ?? attachment.local?.path, !row);
             if (intent?.kind === 'park' || intent?.kind === 'write')
-                addRef(intent.kind === 'park' ? intent.saved : intent.data.bytes, intent.path,
+                await addRef(intent.kind === 'park' ? intent.saved : intent.data.bytes, intent.path,
                     !row || row.deleted === null && row.seq <= intent.seq);
-            yield record('names', 'attachment-' + name(id), attachment);
+            yield record('names', 'attachment-' + await name(id), attachment);
         }
         for (const id of catalog.unclassified) {
             const legacy = await device.legacyUpload(id);
             const queue = queues.get(id) ?? [];
             for (const ref of attachmentVersions([legacy.state, ...queue.map(row => row.data)].filter((u): u is Uint8Array => u !== undefined)))
-                addRef(ref, index.names.get(id)?.p ?? legacy.meta?.diskPath,
+                await addRef(ref, index.names.get(id)?.p ?? legacy.meta?.diskPath,
                     queue.length > 0 || !catalog.migrated && index.names.get(id)?.d === undefined, index.names.get(id)?.t);
         }
         async function bytesFor(ref: AttachmentRef) {
@@ -218,10 +218,10 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
             if (key.startsWith('table/blob/')) {
                 const bytes = await device.stagedBytes(id);
                 check(bytes && await device.stageMarker(id) === true && await verifyAttachment({...version.ref,u:id}, bytes, source.naming), 'staged blob ' + key);
-                yield file('attachments', 'staged/' + name(id), bytes);
+                yield file('attachments', 'staged/' + await name(id), bytes);
             } else {
                 check(catalog.staged.includes('table/blob/' + id), 'stage marker ' + key);
-                yield record('queues', name(key), {key, value:true});
+                yield record('queues', await name(key), {key, value:true});
             }
         }
 
@@ -229,32 +229,33 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
             const history = await openHistory(source.factory, source.historyId);
             try {
                 for (const entry of await history.records()) {
-                    yield record('history', 'local/' + name(entry.id), entry);
-                    yield file('history', 'local/' + name(entry.id) + '.md', text(await history.text(entry.id)));
+                    yield record('history', 'local/' + await name(entry.id), entry);
+                    yield file('history', 'local/' + await name(entry.id) + '.md', text(await history.text(entry.id)));
                 }
             } finally { history.close() }
         }
         if (!full) return;
         for await (const version of full.backedHistory([...noteIds])) {
             check(version && version.id && typeof version.text === 'string' && natural(version.takenAt), 'backed-up History');
-            yield worker(record('history', 'backed/' + name(version.id), version));
-            yield worker(file('history', 'backed/' + name(version.id) + '.md', text(version.text)));
+            yield worker(record('history', 'backed/' + await name(version.id), version));
+            yield worker(file('history', 'backed/' + await name(version.id) + '.md', text(version.text)));
         }
 
         for (const [id, entry] of index.snapshots) {
             const parts = await full.snapshotParts(id, entry);
             const opened = await openSnapshot(id, entry, parts, source.naming.vault, full.keyFor, full.snapshotJsonLimit);
-            yield worker(record('snapshots', id + '/snapshot', { ...entry,
-                attachments: opened.attachments.map(({ id, path, ref }) => {
-                    const version = 'attachments/' + addRef(ref, path, false);
-                    return { id, path, body: version + '.bin', storage: version + '.json' };
-                }) }));
+            const attachments: { id: string; path: string; body: string; storage: string }[] = [];
+            for (const { id: attachmentId, path, ref } of opened.attachments) {
+                const version = 'attachments/' + await addRef(ref, path, false);
+                attachments.push({ id: attachmentId, path, body: version + '.bin', storage: version + '.json' });
+            }
+            yield worker(record('snapshots', id + '/snapshot', { ...entry, attachments }));
             for (const [part, bytes] of parts.entries()) yield worker(file('snapshots', id + '/parts/' + part, bytes));
             for (const note of opened.notes) if (validVaultPath(note.path)) yield worker(file('snapshots', id + '/files/' + note.path, text(note.text)));
         }
         for (const [key, { ref, required, paths }] of versions) {
             const skipped = paths.size > 0 && ![...paths.keys()].some(validVaultPath);
-            const version = name(key), bytes = skipped ? undefined : await bytesFor(ref);
+            const version = await name(key), bytes = skipped ? undefined : await bytesFor(ref);
             if (required && ref.n <= limit) check(bytes !== undefined, 'required attachment body ' + ([...paths.keys()].join(', ') || ref.h));
             if (bytes === undefined) {
                 yield worker(record('attachments', version, { ...ref, status: skipped ? 'unsupported vault path' : ref.n > limit ? 'over opening allowance' : 'no longer stored',

@@ -111,9 +111,9 @@ test('released store exports queues, plain files, buffers, History, private byte
     assert.deepEqual(reads, { snapshots: 1, history: 1 });
     assert.equal(opened.scope, 'full');
     assert.equal(decode(await opened.read('files/Plan.md')), 'Plan');
-    assert.equal(decode(await opened.read('editors/' + noteHash('one') + '.md')), 'unsaved');
+    assert.equal(decode(await opened.read('editors/' + await noteHash('one') + '.md')), 'unsaved');
     assert.equal(decode(await opened.read('copies/scratch/notes/displaced')), 'private scratch copy');
-    assert.equal(decode(await opened.read('history/backed/' + noteHash('backed') + '.md')), 'remote History');
+    assert.equal(decode(await opened.read('history/backed/' + await noteHash('backed') + '.md')), 'remote History');
     assert.equal(JSON.parse(decode(await opened.read('snapshots/' + snap + '/snapshot.json'))).notesOnly, true);
     assert.equal(opened.files.filter(file => file.path.startsWith('snapshots/' + snap + '/parts/')).length, 2);
     assert.ok(opened.files.some(file => file.path.startsWith('attachments/staged/')));
@@ -171,7 +171,7 @@ test('the returning-device export uses its local evidence after the old endpoint
     assert.equal(opened.scope, 'returning device');
     assert.equal(opened.inventory.snapshots.size, 0);
     assert.ok(opened.inventory.queues.size > 0);
-    assert.equal(decode(await opened.read('editors/' + noteHash('one') + '.md')), 'unsaved');
+    assert.equal(decode(await opened.read('editors/' + await noteHash('one') + '.md')), 'unsaved');
     assert.ok(opened.files.some(file => file.path.startsWith('attachments/staged/')));
 });
 

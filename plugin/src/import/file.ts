@@ -32,5 +32,5 @@ export async function inspectNote(source: NoteSource, files: Files, cut: NoteCut
     const ambiguous = existing.length > 1 || [...observations.values()].some(f => f.kind === 'unreadable');
     // A move may have landed before its intent was acknowledged. Check both endpoints.
     const file = ambiguous ? { kind: 'unreadable' as const } : existing[0] ?? (path && observations.get(path) || { kind: 'unreadable' as const });
-    return { observations, ...planNote(source, file, cut, [...editors, ...(ambiguous ? existing.map(f => f.text) : [])]) };
+    return { observations, ...await planNote(source, file, cut, [...editors, ...(ambiguous ? existing.map(f => f.text) : [])]) };
 }
