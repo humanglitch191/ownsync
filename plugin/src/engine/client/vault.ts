@@ -636,7 +636,7 @@ export class VaultClient {
             }
         });
     }
-    private async publish(item:string):Promise<void> {
+    private async publish(item:string,recheckUnchanged=true):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
         const local=await this.sessions.get(item); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
@@ -658,17 +658,24 @@ export class VaultClient {
             await local.revivalVersion(rev,version);
         }
         const intent=await local.prepare();
-        if(intent){
-            const checked=await local.verify(intent);
-            if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
-                this.sessions.delete(item);
-                if(checked.kind==="no-room")this.noRoom.add(item);
-                await this.storedItem(item);
-                this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
-                return;
-            }
+        const checked=intent&&await local.verify(intent);
+        if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
+            this.sessions.delete(item);
+            if(checked.kind==="no-room")this.noRoom.add(item);
+            await this.storedItem(item);
+            this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
+            return;
         }
-        await local.dispatch(); await local.finish();
+        await local.dispatch();
+        if(recheckUnchanged && checked?.kind==="changed" && intent?.base.kind==="note" &&
+            !intent.base.deleted && intent.target===intent.sample.value){
+            // An opening editor can briefly disagree and then return to the same observation.
+            // Dispatch has consumed the failed verification. Recheck the recovered no-op once.
+            const before=intent.sample, live=local.sample();
+            if(live.generation===before.generation && live.diskGeneration===before.diskGeneration && live.value===before.value)
+                return this.publish(item,false);
+        }
+        await local.finish();
         await this.adapter.presented?.(item,local);
         const ref=state.base.content;
         if(ref && typeof ref!=="string" && this.adapter.readAttachment && (state.intent ||

@@ -7,6 +7,7 @@ import {DatabaseSync, type SQLInputValue} from "node:sqlite";
 import {createJiti} from "jiti";
 import {EditorState} from "@codemirror/state";
 import {TypingCopy,TypingStore} from "../../src/adapter/typingCopy.ts";
+import {ProjectionPort} from "../../src/adapter/files.ts";
 import type {Value} from "../../src/engine/client/seal.ts";
 import type {Put,VersionInfo} from "../../../server/src/itemsCodec.ts";
 import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
@@ -692,4 +693,59 @@ test("unknown activity probes only focused notes, and never admits the sender",a
     t.mock.timers.tick(15000);
     await receive(item,6,{...move,n:3});
     assert.equal(sent.length,2);
+});
+
+test("a transient empty editor during same-text catch-up does not strand the projection",async t=>{
+    const {client,db}=rig(),c=client(100000),item=id(),inc=id(),mine="Right's saved text";
+    t.after(()=>db.close());
+    const base={...c["initial"](item,inc,"note"),op:id(),rev:2,path:"Passage.md",deleted:false,content:mine};
+    const head={...base,op:id(),rev:3};
+    let editor=mine,generation=0,opening=false,verifies=0,writes=0,puts=0;
+    const port=new ProjectionPort<Opened,Value>(()=> {
+        const value=opening?"":editor;
+        opening=false;
+        return {value,generation,diskGeneration:3};
+    },()=>assert.fail("unexpected rename"),async q=>{
+        assert.equal(q.target,mine);
+        writes++;
+        return {kind:"installed"};
+    });
+    const verify=port.verify.bind(port);
+    port.verify=q=>{
+        if(++verifies===1)opening=true; // The view is present but has not hydrated on the preflight sample.
+        return verify(q);
+    };
+    const local=await LocalItem.open(db,{
+        device:"right",initialBase:base,link:c["link"],adapter:port,merge:()=>assert.fail("unexpected merge"),
+    },mine);
+    c["sessions"].set(item,Promise.resolve(local));
+    c["status"]="synced";
+    c.connection.send=frame=>{
+        assert.equal(frame.t,"put");
+        puts++;
+        return true;
+    };
+    await local.pull(head);
+    await c.flush(item);
+    const settled=await local.state(), observed=local.sample();
+    assert.equal(settled.base.op,head.op);
+    assert.equal(settled.base.content,mine);
+    assert.equal(observed.value,mine);
+    assert.ok(!settled.dirty);
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(c["inflight"].has(item),false);
+    assert.equal(puts,0);
+    // An unrelated stale click cannot publish or leave another operation queued.
+    assert.equal(await c.resolve(item,{...observed,value:mine},
+        base.op,[0,mine.length],mine,"Left's text",[]),false);
+    const waiting=await c.waitingReason(item,settled);
+    const writesBeforeEdit=writes;
+
+    editor += " plus a real edit";
+    generation++;
+    await c.flush(item);
+    assert.equal((await local.enqueue())?.head.content,editor);
+    assert.equal(puts,1);
+    assert.equal(waiting,undefined);
+    assert.equal(writesBeforeEdit,1);
 });
