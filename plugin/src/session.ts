@@ -42,12 +42,16 @@ export class VaultSession extends Component {
     private undurable=new Set<string|TypingCopy>();
     private writes=new Set<Promise<void>>();
     private copies=new WeakMap<EditorView,{location:Location;copy:TypingCopy}>();
+    // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
+    private storedWorkerVersion?: string;
+    rememberWorkerVersion(worker: string | undefined) { this.storedWorkerVersion = worker; }
     constructor(private app:App,host:string,keys:VaultKeys,private db:ClientDatabase,private typing:TypingStore,
         device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number}){
         super();
         this.files=new Files(app);
         this.client=new VaultClient(host,keys,db,{
             publishInventory:(prefix,signal)=>publishInventory(db,prefix,host,keys,this.client.connection,budget,signal),
+            workerVersion:()=>this.storedWorkerVersion,
             status:s=>ui.status(s),problem:(i,e)=>ui.problem(i,e),itemStatus:(i,s)=>ui.itemStatus?.(i,s),
             accept:head=>this.checkAttachment(head.kind,typeof head.content==='object' && head.content?head.content.size:0),
             presenceDetails:id=>{

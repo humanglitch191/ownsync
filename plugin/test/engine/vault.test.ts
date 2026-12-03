@@ -10,7 +10,7 @@ import {TypingCopy,TypingStore} from "../../src/adapter/typingCopy.ts";
 import {ProjectionPort} from "../../src/adapter/files.ts";
 import type {State} from "../../src/engine/item.ts";
 import type {Value} from "../../src/engine/client/seal.ts";
-import type {Put,VersionInfo} from "../../../server/src/itemsCodec.ts";
+import type {Put,VersionInfo,ItemClientFrame} from "../../../server/src/itemsCodec.ts";
 import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
 import {ClientDatabase} from "../../src/engine/client/database.ts";
 import {LocalItem} from "../../src/engine/client/localItem.ts";
@@ -721,6 +721,47 @@ test('initial enrolment waits for the final catch-up, a settled install, and a c
     await reopened.openKnown();
     assert.equal((await (await reopened.item(item)).state()).base.op,h.op);
     assert.equal(joins,1);
+});
+test("the versions listing pages once the Worker reports the paging release",async t=>{
+    const {db,keys}=rig(),worker="0.2.13";
+    t.after(()=>db.close());
+    const c=new VaultClient('',keys,db,{status(){},problem:(_,e)=>assert.fail(String(e)),
+        workerVersion:()=>worker,async attach(){throw Error("unexpected attachment")}},'gate',new OpenBudget(100000));
+    const sent:ItemClientFrame[]=[];
+    t.mock.method(c.connection,'send',(f:ItemClientFrame)=>{sent.push(f);return true});
+    const item=id(),info=(n:number)=>({t:'versionInfo' as const,item,rev:2,n,at:0,reason:'clash',size:5});
+    const listing=c.versions(item);
+    // The gate opened with the paged request, whose cursor starts above the newest row.
+    assert.deepEqual(sent[0],{t:"versionsPage",item,rev:Number.MAX_SAFE_INTEGER,n:Number.MAX_SAFE_INTEGER});
+    for(let n=401;n>=2;n--)await c['receive'](info(n)); // the Worker's first page: a full row budget
+    await c['receive']({t:"versionsMore",item,rev:2,n:2});
+    // The continuation follows the cursor the Worker sent: the last row of the page.
+    assert.deepEqual(sent[1],{t:"versionsPage",item,rev:2,n:2});
+    await c['receive'](info(1));
+    await c['receive']({t:"versionsDone",item});
+    const rows=await listing;
+    assert.equal(rows.length,401);
+    assert.equal(rows[0]!.n,401);
+    assert.equal(rows[rows.length-1]!.n,1);
+});
+test("an absent, older or malformed Worker version keeps the legacy single-turn versions request",async t=>{
+    const {db,keys}=rig();
+    t.after(()=>db.close());
+    for(const worker of [undefined,"0.2.12","garbage"] as const) {
+        // undefined means no hook at all; the rest report a version the gate refuses.
+        const hook = worker===undefined ? {} : {workerVersion:()=>worker};
+        const c=new VaultClient('',keys,db,{status(){},problem:(_,e)=>assert.fail(String(e)),
+            ...hook,async attach(){throw Error("unexpected attachment")}},'gate',new OpenBudget(100000));
+        const sent:ItemClientFrame[]=[];
+        t.mock.method(c.connection,'send',(f:ItemClientFrame)=>{sent.push(f);return true});
+        const item=id(),listing=c.versions(item);
+        assert.deepEqual(sent,[{t:"versions",item}]);
+        await c['receive']({t:"versionInfo",item,rev:2,n:2,at:0,reason:"clash",size:5});
+        await c['receive']({t:"versionInfo",item,rev:2,n:1,at:0,reason:"clash",size:5});
+        await c['receive']({t:"versionsDone",item});
+        assert.equal((await listing).length,2);
+        assert.equal(sent.length,1); // no paged request was ever sent
+    }
 });
 
 test("presence renews every fifteen seconds only with a peer and stops on close", async t => {

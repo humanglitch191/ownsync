@@ -42,8 +42,15 @@ export interface VaultAdapter {
     presenceDetails?(item:string):{name:string;position?:unknown};
     relay?(item:string,value:unknown,delivery:{session:string;order:number;expires:number;presenceExpires:number}):void;
     itemStatus?(item:string,state:"too large for this device"|"missing on this device"|"ready"):void;
+    // The Worker's own release as its latest names reply reported it, when the host knows it.
+    workerVersion?(): string | undefined;
 }
 type PresentPeer={expires:number;liveUntil:number};
+// The first release whose Worker accepts client code 140, the paged versions request. Unknown or
+// older Workers keep the legacy single-turn path so an early-updated plugin never kills its socket:
+// an old Worker's dispatch rejects code 140 and closes the whole connection as a bad frame.
+const PAGING_WORKER = "0.2.13";
+const workerPages = (worker: string) => /^\d+\.\d+\.\d+$/.test(worker) && worker.localeCompare(PAGING_WORKER, undefined, { numeric: true }) >= 0;
 const offset=(value:unknown):value is number=>Number.isSafeInteger(value) && (value as number)>=0;
 function liveActivity(value:unknown,session:string){
     if(!value || typeof value!=="object")return false;
@@ -940,9 +947,13 @@ export class VaultClient {
     }
     versions(item:string){
         const rows:VersionInfo[]=[];
-        return this.query("versions/"+item,{t:"versions",item},f=>{
+        // The paging gate: open with the paged request only when the Worker is known to serve it.
+        // No hook, an unknown version, or an older one keeps the legacy wire every Worker speaks.
+        const worker=this.adapter.workerVersion?.();
+        return this.query("versions/"+item,
+            worker && workerPages(worker) ? {t:"versionsPage",item,rev:Number.MAX_SAFE_INTEGER,n:Number.MAX_SAFE_INTEGER} : {t:"versions",item},
+            f=>{
             if(f.t==="versionInfo")rows.push(f);
-            // The first request keeps the old single-turn wire; a paged worker resumes through this loop.
             if(f.t==="versionsMore" && !this.connection.send({t:"versionsPage",item,rev:f.rev,n:f.n}))throw Error("Connection unavailable");
             if(f.t==="versionsDone")return {result:rows};
         });
