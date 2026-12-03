@@ -948,13 +948,23 @@ export default class OwnsyncPlugin extends Plugin {
 		if (status === "deleted") say("Ownsync: This vault was deleted from the Worker. Your notes stay on this device. Use Leave this vault, then set up again.", 15000);
 	}
 
-	// One note failing must not stop the rest, but the user must be able to find out.
-	private problem(what: string, err: unknown): void {
-		const line = `${what}: ${err instanceof Error ? err.message : String(err)}`;
-		console.error("[ownsync]", what, err);
-		if (!this.problems.includes(line)) say(`Ownsync: ${line}`, 10000);
+	// Both reporters keep their own dedupe key in recentProblems; the Notice differs: transient and
+	// one-at-a-time for problems, sticky (never auto-hides) for alerts about the vault's devices.
+	private report(line: string, sticky: boolean): void {
+		if (sticky) {
+			console.warn("[ownsync]", line);
+			new Notice(`Ownsync: ${line}`, 0);
+		} else {
+			console.error("[ownsync]", line);
+			if (!this.problems.includes(line)) say(`Ownsync: ${line}`, 10000);
+		}
 		this.recentProblems = [...this.recentProblems.filter((p) => p !== line), line].slice(-20);
 		this.setStatus(this.status);
+	}
+
+	// One note failing must not stop the rest, but the user must be able to find out.
+	private problem(what: string, err: unknown): void {
+		this.report(`${what}: ${err instanceof Error ? err.message : String(err)}`, false);
 	}
 
 	clearProblems(): void {
@@ -969,10 +979,7 @@ export default class OwnsyncPlugin extends Plugin {
 
 	// About the vault's devices: stays on screen until dismissed.
 	private alert(message: string): void {
-		console.warn("[ownsync]", message);
-		new Notice(`Ownsync: ${message}`, 0);
-		this.recentProblems = [...this.recentProblems.filter((p) => p !== message), message].slice(-20);
-		this.setStatus(this.status);
+		this.report(message, true);
 	}
 }
 
