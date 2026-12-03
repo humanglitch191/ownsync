@@ -9,7 +9,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
 | 001 | Verification baseline + AGENTS.md | P1 | S | — | DONE (5c42a0a; verify 119 s clean) |
-| 002 | Dependency/lockfile hygiene | P1 | S | (001) | IN PROGRESS (reconciled into the queue after the 003 priority; drift-adjusted: engines done by 001) |
+| 002 | Dependency/lockfile hygiene | P1 | S | (001) | DONE (bf947e9; esbuild/miniflare/ws/fake-indexeddb declared at wrangler's resolved versions; workers-types removed with typecheck clean; TS pins aligned 5.8.3; sync-manifest now refreshes the plugin lockfile — scratch-tested; plugin lockfile was already 0.2.12 via 001) |
 | 003 | Release pipeline: test gate, caching, action pinning | P1 | S | — | DONE (f9c86b8..2332b58; suites gate Build/attest/publish on the tagged commit) |
 | 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | DONE (2ca33e8..8a1d5eb; 130/130 server tests) |
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | DONE (70846ee; alarm branches on time-since-expiry — the plan's sealed-presence branch would have wiped used rooms at 2 min) |
