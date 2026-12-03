@@ -8,10 +8,10 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
-| 001 | Verification baseline + AGENTS.md | P1 | S | — | IN PROGRESS |
+| 001 | Verification baseline + AGENTS.md | P1 | S | — | DONE (5c42a0a; verify 119 s clean) |
 | 002 | Dependency/lockfile hygiene | P1 | S | (001) | TODO |
 | 003 | Release pipeline: test gate, caching, action pinning | P1 | S | — | TODO |
-| 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | IN PROGRESS |
+| 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | DONE (2ca33e8..8a1d5eb; 130/130 server tests) |
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | TODO |
 | 006 | Unicode format-char sanitizer for stored names | P1 | S | — | TODO |
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | TODO |
