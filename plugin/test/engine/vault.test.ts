@@ -144,16 +144,104 @@ test("a listing with a missing pointer page offers no snapshot",async()=>{
     await db.close();
 });
 
+type QuarantineRecord={head:Head;failures:number;lastGeneration:number};
+const poison=(item:string,seq=2,head=Uint8Array.of(1,2,3))=>({t:"item" as const,item,inc:id(),op:id(),
+    path:"0".repeat(64),rev:1,seq,at:0,epoch:0,deleted:false,chunks:[],head});
+
 test("a path admission failure preserves the sealed delivery and never attaches it",async()=>{
-    const {client,db,problems}=rig(),v=client(10000),item=id(),head=Uint8Array.of(1,2,3);
-    const frame={t:"item" as const,item,inc:id(),op:id(),path:"0".repeat(64),rev:1,seq:2,at:0,
-        epoch:0,deleted:false,chunks:[],head};
-    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
-    await v["receive"](frame);await v["drain"](item);
-    const kept=await db.entries<Head>(v["prefix"]+"unreadable/"+item+"/");
-    assert.equal(kept.length,1);assert.deepEqual(kept[0]!.head,head);
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    let attempts=0;
+    v.codec.openLive=async()=>{attempts++;throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    const inbox=()=>db.keys(v["prefix"]+"in/");
+    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
+    // Cycles one and two: the row is retained, so the replay keeps re-attempting the delivery.
+    await v["drain"](item);
+    assert.equal((await inbox()).length,1);
+    assert.deepEqual((await record()).head,frame);
+    assert.equal((await record()).failures,1);
     assert.deepEqual(problems,["Error: Invalid vault path"]);
     assert.equal((await db.keys("item/")).length,0);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.equal((await inbox()).length,1);
+    assert.equal((await record()).failures,2);
+    // Cycle three: quarantined once — the row is released, one notice, the replay ends.
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await inbox(),[]);
+    assert.equal((await record()).failures,-1);
+    assert.deepEqual(problems,["Error: Invalid vault path","Error: Invalid vault path",
+        "Error: A delivery for this item could not be applied; it is kept for review in Ownsync"]);
+    // A simulated reconnect delivers nothing for that sequence: the cursor is no longer clamped.
+    const attempted=attempts;
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.equal(attempts,attempted);
+    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:frame.seq}]);
+    await db.close();
+});
+
+test("same-cycle retries of a poison frame do not burn the three-cycle budget",async()=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    for(let n=0;n<3;n++){
+        await v["receive"](frame); // a re-delivery inside one connection clears the failure mark
+        await v["drain"](item);
+    }
+    const [record]=await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/");
+    assert.equal(record!.failures,1);
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    assert.equal(problems.length,3);
+    await db.close();
+});
+
+test("transient MissingOpening failures never count toward quarantine",async()=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    v.codec.openLive=async()=>{throw new MissingOpening()};
+    for(let n=0;n<4;n++){
+        await v["receive"](frame);await v["drain"](item);
+        await v["changeStatus"]("connecting");
+    }
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    assert.deepEqual(problems,[]);
+    await db.close();
+});
+
+test("a quarantined delivery stays recoverable and can be dropped",async()=>{
+    const {client,db,problems}=rig(),v=client(100000),item=id(),inc=id();
+    const h:Opened={vault:v.codec.vault,item,incarnation:inc,op:id(),version:1,epoch:0,rev:1,
+        kind:"note",deleted:false,path:"kept.md",content:"sealed text",last:{}};
+    const saved=await v.codec.put({head:h,item,inc,op:h.op,epoch:0,expect:0,path:h.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail("inline note"));
+    const wire:Head={...saved,rev:1,seq:5,at:0};
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"]({t:"item",...wire});
+    await v["drain"](item);await v["changeStatus"]("connecting");
+    await v["drain"](item);await v["changeStatus"]("connecting");
+    await v["drain"](item);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:5}]);
+    const recovered=await v.recoverUnreadable(item,5);
+    assert.equal(recovered.kind,"note");
+    assert.equal(recovered.content,"sealed text");
+    await v.dropQuarantined(item,5);
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    await assert.rejects(v.recoverUnreadable(item,5),/Recovery version unavailable/);
+    await db.close();
+});
+
+test("a legacy bare-Head quarantine record parses conservatively and needs two more cycles",async()=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    await db.update<Head,void>(v["prefix"]+"unreadable/"+item+"/"+frame.seq,()=>({put:frame,result:undefined}));
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);await v["drain"](item);
+    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
+    assert.equal((await record()).failures,2); // the legacy record already burned one honest cycle
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    const kept=await record();
+    assert.equal(kept.failures,-1);
+    assert.deepEqual(kept.head,frame); // the sealed head survives the format upgrade
     await db.close();
 });
 
