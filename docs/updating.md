@@ -48,9 +48,16 @@ During an unfinished move or return, **Leave this vault** refuses while this dev
 
 After the move, Leave keeps the ordinary files and offers a chance to review private work. It erases the old vault store only if it holds the same signing identity. It clears the key before erasing the new identity. The old local History store and verified backups stay in place. If Leave is interrupted, try it again to finish cleaning up the connection settings. If an unfinished move already lost its key, Leave can tidy those settings without erasing the old identity, vault files, move records or backups. Leave can report the departure when the device reconnects. Use removal from another device if you need to revoke access.
 
+## Changes in 0.2.12
+
+- **Named remote cursors** are back: another device's caret or selection shows in its colour, with its device name from pairing. The name label shows while that device is typing or moving its cursor, hides about 5 s after it stops, and reappears on mouse hover.
+- **Header avatars** are back: up to 3 initials avatars, plus `+N`, sit in the note header for other devices that have the note open. The tooltip shows the device's full name, and clicking an avatar scrolls to that device's cursor. On a phone, a floating copy shows while Obsidian hides the header.
+- Live letters, **Typing…** and the paragraph marker stay as they are.
+- **Mixed versions:** a 0.2.11 device still shows live letters from a 0.2.12 device, but not the paragraph marker carried inside its edits.
+
 ## Changes from 0.2.6
 
-- Live typing shows **Typing…** and a paragraph marker. The old avatars and exact remote cursors are gone.
+- Live typing shows **Typing…** and a paragraph marker. The old avatars and exact remote cursors were removed in 0.2.7, and named cursors and header avatars returned in 0.2.12.
 - Use **New code** when a pairing code expires or is used. The QR screen has no countdown or automatic renewal.
 - When you pair a device that already has files, its first catch-up joins identical files at the same paths. It keeps a separate copy when they differ.
 - Use **Review clashes** for competing versions. Attachment versions can be kept for recovery without a side-by-side comparison.

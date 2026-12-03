@@ -1,6 +1,6 @@
 # How the engine works
 
-A file save, a live typing message, a kept version and a snapshot are separate things. The Worker stores sealed file versions and relays live messages. The Obsidian session keeps local files and editors in step with accepted saves.
+A file save, a live typing or presence message, a kept version and a snapshot are separate things. The Worker stores sealed file versions and relays live messages. The Obsidian session keeps local files and editors in step with accepted saves.
 
 ## File saves
 
@@ -14,7 +14,11 @@ Obsidian's own saves drive file publication. The plugin can keep a separate loca
 
 ## Live letters
 
-An open editor can send sealed typing and presence over a relay. The Worker forwards the message to other admitted sockets and keeps no replay queue. The receiving editor can show live letters and a **Typing…** marker. A shared vault key does not establish which person sent the message. Reconnecting devices get file changes through saved heads.
+An open editor can send sealed typing and presence over the relay. The Worker forwards the message to other admitted sockets, keeps no replay queue and stores nothing. Nothing is sent when no other device is on the note. While another device has the same note open, a device re-announces itself every 15 s. A device that sends nothing for 30 s is dropped. Closing the note removes it at once.
+
+The receiving editor can show live letters, a **Typing…** marker and a paragraph marker. It also shows another device's caret or selection in its colour, with its device name. The name label shows while that device is typing or moving its cursor, hides about 5 s after it stops, and reappears on mouse hover. Up to 3 initials avatars, plus `+N`, sit in the note header for other devices that have the note open. The tooltip shows the device's full name, and clicking an avatar scrolls to that device's cursor. On a phone, a floating copy shows while Obsidian hides the header.
+
+Each device sends the name given while pairing, the same as in Settings and on the dashboard. Names arriving from other devices are cleaned (control and format characters stripped, at most 40 characters, "Another device" if empty) and shown only as text. Each device's colour is chosen on the receiving device from a fixed palette, never by the sender. A shared vault key does not establish which person sent the message. A 0.2.11 device still shows live letters from a 0.2.12 device, but not the paragraph marker carried inside its edits. Reconnecting devices get file changes through saved heads.
 
 ## History and snapshots
 

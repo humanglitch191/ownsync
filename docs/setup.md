@@ -44,7 +44,7 @@ Another vault? Press **Connect another vault** on your dashboard, or **Add anoth
 
 ## 4. Add your phone and other devices
 
-On a device that already syncs, open Settings → Ownsync → **Add a device**. Scan the QR code with your phone's camera and tap **Open in Obsidian**. On a computer, press **Copy link** and paste it into the new device's welcome screen, under **Join a vault from another device**. Both devices show the new device's ID: check they match.
+On a device that already syncs, open Settings → Ownsync → **Add a device**. Scan the QR code with your phone's camera and tap **Open in Obsidian**. On a computer, press **Copy link** and paste it into the new device's welcome screen, under **Join a vault from another device**. Both devices show the new device's ID: check they match. The name you give the device while pairing is the same one shown in Settings, on the dashboard, on its cursor and in the note header.
 
 <img src="images/add-device-phone.png" width="260" alt="The page your phone opens">
 
@@ -75,7 +75,7 @@ Open **Ownsync: Show sync status** from the command palette or select the Ownsyn
 
 ## Devices and the recovery key
 
-Settings → Ownsync lists your vault's devices by their short ID.
+Settings → Ownsync lists your vault's devices by name and short ID.
 
 - **Remove** a device that's lost, stolen or retired. The remaining devices get a new key; the removed device keeps anything it already saved locally, gets nothing new and can't write. Removal offers to replace the recovery kit in the same step. On desktop the removed device can be offered an export of unsent work; on a phone its ordinary files stay in place and private drafts and copies can be reviewed and copied.
 - **Replace** the recovery key if someone may have seen the code.

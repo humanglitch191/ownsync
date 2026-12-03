@@ -1,6 +1,6 @@
 # What your Worker can and can't see
 
-Every edit is encrypted on your device before it leaves. The Worker stores sealed notes, attachment pieces, kept versions and snapshot names. Live typing messages are sealed too. Only your devices hold the vault key, so your Worker, and anyone who controls your Cloudflare account, can't read your notes.
+Every edit is encrypted on your device before it leaves. The Worker stores sealed notes, attachment pieces, kept versions and snapshot names. Live typing and presence messages are sealed too: device names and cursor positions stay sealed inside the live relay, and the Worker stores nothing from it. Only your devices hold the vault key, so your Worker, and anyone who controls your Cloudflare account, can't read your notes.
 
 ## It can't see
 
@@ -27,7 +27,7 @@ The path tag still uses the first epoch's key. A removed device with that key ca
 
 An authenticated head binds its content to the vault and the coordinates of that save. The Worker can delay, hide or replay genuine data and can show different views to different devices. A newly paired or restored device does not have an independent record of the latest saved revision.
 
-A member with the relevant key can make valid encrypted content. Shared-key authentication does not prove who wrote a file or sent a typing message.
+A member with the relevant key can make valid encrypted content. Shared-key authentication does not prove who wrote a file or sent a typing or presence message. Device names in the live relay are self-chosen by each device, so a vault member could pick any name. Names arriving from other devices are cleaned (control and format characters stripped, at most 40 characters, "Another device" if empty) and shown only as text, and each device's colour is chosen on the receiving device from a fixed palette.
 
 Removing a device changes the key and token used for new sync. The removed device still has what it previously saved. After a key change the current devices can publish a sealed list of exact old heads and unresolved copies that they will still accept. The list protects entries against substitution once a device has verified it. Before publication, someone with both removed keys and control of the Worker can influence which old data a remaining device sees and endorses. A hostile Worker can also conceal a list from a device with no trusted checkpoint. Removal assumes the device being removed does not also control the Cloudflare account.
 
