@@ -1,5 +1,5 @@
 /** "index" (the vault's note map and snapshot ledger) or a note's or attachment's ID. */
-export type DocId = string;
+type DocId = string;
 
 /** An encrypted vault snapshot recorded in the synced index. */
 export interface SnapshotLedgerEntry {
@@ -63,7 +63,7 @@ export interface Meta {
 	synced: boolean;
 	nextOut: number;
 }
-export interface RecordData { path: string; bytes: Ref; mtime: number | null }
+interface RecordData { path: string; bytes: Ref; mtime: number | null }
 export interface Row extends RecordData { epoch?: number; file: string; seq: number; deleted: number | null }
 export interface Local {
 	path: string;
@@ -95,7 +95,7 @@ export type Intent = { file: string; path: string; seq: number; authority?: stri
 	| { kind: "park"; hash: string; saved: Ref }
 	| { kind: "remove"; hash: string }
 );
-export interface NoteRecord {
+interface NoteRecord {
 	kind: "note";
 	path: string;
 	id: string; // stable Yjs document ID, including across key rotations
@@ -114,7 +114,7 @@ export type NoteStructure =
 	| ({ t: "del"; path: string; legacyRenameBase?: number } & ({ snapshot: string; vector?: never } | { vector: string; snapshot?: never }))
 	| { t: "restore"; path: string; base: number };
 
-export interface NoteRequest {
+interface NoteRequest {
 	req: string;
 	file: string;
 	base: number | null;
@@ -124,7 +124,7 @@ export interface NoteRequest {
 	accepted?: number;
 }
 
-export type EditorMode = "closed" | "open" | "owed-doc" | "owed-recover";
+type EditorMode = "closed" | "open" | "owed-doc" | "owed-recover";
 
 export interface NoteEntry {
 	id: string;

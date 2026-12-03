@@ -14,16 +14,16 @@ function migratedId(key: Uint8Array, id: string) {
 	return tableFileId(key, unhex(id)).then(hex);
 }
 
-export type GenesisRow = Row & { dateAtCommit?: true };
+type GenesisRow = Row & { dateAtCommit?: true };
 
-export function checkLocalPaths(locals: Iterable<Local>) {
+function checkLocalPaths(locals: Iterable<Local>) {
 	const paths = new Set<string>();
 	for (const { path } of locals) {
 	if (paths.has(path)) throw new Error("Multiple local attachment IDs at " + path);
 	paths.add(path);
 }
 }
-export async function conflictSuffix(vaultNameKey: Uint8Array, hash: string, counter: number): Promise<string> {
+async function conflictSuffix(vaultNameKey: Uint8Array, hash: string, counter: number): Promise<string> {
 if (!/^[0-9a-f]{64}$/i.test(hash) || !Number.isInteger(counter) || counter < 0 || counter > 0xffffffff) throw new Error("Invalid suffix input");
 const retry = new Uint8Array(counter ? 4 : 0);
 if (counter) new DataView(retry.buffer).setUint32(0, counter);

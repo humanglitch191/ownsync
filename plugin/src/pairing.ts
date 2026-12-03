@@ -37,7 +37,7 @@ const pairPage = (link: string) => {
 };
 const toArrayBuffer = (b: Uint8Array) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
 
-export async function createPairingLink(host: PairingHost, renewal = false): Promise<string | null> {
+async function createPairingLink(host: PairingHost, renewal = false): Promise<string | null> {
 	const server = trimHost(host.settings.host);
 	const vaultId = host.settings.vaultId, keys = host.session?.keys;
 	const payload = keys?.pairingPayload(renewal);

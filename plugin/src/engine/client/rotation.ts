@@ -2,7 +2,7 @@
 import { isItemServerFrame, decodeItemServer, decodeRotationAnswer, encodeClashPage, encodeItemClient, encodeRotation } from "../../../../server/src/itemsCodec";
 import { listEntryBytes, openHeadList, publicationEntry, sealHeadList, type HeadListRef, type ListEntry } from "./headList";
 
-export interface RotationWire { send(bytes: Uint8Array): void; read(): Promise<Uint8Array> }
+interface RotationWire { send(bytes: Uint8Array): void; read(): Promise<Uint8Array> }
 type Opened = Awaited<ReturnType<typeof openHeadList>>;
 type ChainKeys = { vmk: Uint8Array; opening: string };
 
@@ -67,7 +67,7 @@ export async function stage(w: RotationWire, vault: Uint8Array, vmk: Uint8Array,
     }, pages(w), check);
 }
 
-export async function lookup(w: RotationWire) {
+async function lookup(w: RotationWire) {
     w.send(encodeRotation({t:"rotationList"}));
     const reply = await answer(w);
     if (reply.t !== "rotationList" && reply.t !== "noList") throw Error("Rotation lookup failed");

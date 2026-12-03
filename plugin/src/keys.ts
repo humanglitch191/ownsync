@@ -21,7 +21,7 @@ export const shortId = (id: Uint8Array) => (hex(id) === RECOVERY ? "the recovery
 export const vaultIdOf = async (setting: string) => (await P.sha256(new TextEncoder().encode(setting))).slice(0, 16);
 
 /** This device, in one vault. The private key can't be exported, only used; IndexedDB keeps it as it is. */
-export interface Identity { id: Uint8Array; pub: Uint8Array; priv: CryptoKey }
+interface Identity { id: Uint8Array; pub: Uint8Array; priv: CryptoKey }
 export interface Head { number: number; epoch: number; hash: Uint8Array; members: P.Member[]; recoveryPub?: Uint8Array }
 /** A record this device wants the Worker to add. A rotation also carries the new auth token's hash. */
 export interface Pending { number: number; hash: Uint8Array; blob: Uint8Array; recovery: Uint8Array; tokenHash?: Uint8Array }
@@ -53,14 +53,14 @@ export interface KeyPorts {
 	saveRing(ring: string): void;
 }
 
-export interface KeyOptions {
+interface KeyOptions {
 	/** Something the user must see: a removal, a record naming this device falsely, a competing record. */
 	onAlert?(message: string): void;
 	onProblem?(what: string, err: unknown): void;
 	onDashboardRemoval?(): void;
 }
 
-export async function newIdentity(): Promise<Identity> {
+async function newIdentity(): Promise<Identity> {
 	const kp = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"])) as CryptoKeyPair;
 	return { id: P.randomBytes(16), pub: new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey)), priv: kp.privateKey };
 }

@@ -7,9 +7,9 @@ import { combinedState, compareStates, coversDiskBase, hasDeletions, outsideDele
 export type FileObservation = { kind: 'text'; text: string } | { kind: 'missing' | 'unreadable' };
 export interface NoteCut { id: string; file: string; path: string; deleted: boolean; state: Uint8Array; snapshot?:string; vector?:string }
 export type Placement = { kind: 'create' | 'rename' | 'restore' | 'recorded deletion'; path: string };
-export type PlacementPlan = { kind: 'none' } | { kind: 'rename'; from: string; to: string } |
+type PlacementPlan = { kind: 'none' } | { kind: 'rename'; from: string; to: string } |
 { kind: 'restore'; path: string } | { kind: 'confirm recorded deletion' | 'placement clash'; path: string };
-export type NoteAction = { kind: 'none' } | { kind: 'create'; path: string; text: string } |
+type NoteAction = { kind: 'none' } | { kind: 'create'; path: string; text: string } |
 { kind: 'edit'; base: string; text: string; revive: boolean } |
 { kind: 'no provable base: clash copy'; reason: string; texts: string[] };
 // null is a verified absence from the map; undefined is an unavailable cutover record.

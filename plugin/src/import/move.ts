@@ -33,7 +33,7 @@ interface JournalStore {
     save(journal:MoveJournal):Promise<void>;
     clear():Promise<void>;
 }
-export interface MovePort {
+interface MovePort {
     // Transport preserves the UTF-8 command bytes, including on retry.
     send(body:string):Promise<MoveStatus>;
     journal:JournalStore;
