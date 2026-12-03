@@ -271,7 +271,7 @@ test("a second incarnation of one item id opens its own session and a mismatched
     const rowA="item/"+JSON.stringify([v.codec.vault,item,incA]);
     const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
     const op=stored!.attempts![0]!.put.op;
-    v["inflight"].set(item,op);
+    v["inflight"].set(item,{op,key:item+"/"+incA});
     const seal=async(rev:number,content:string,seq:number):Promise<Head>=>{
         const h:Opened={...baseB,rev,op:id(),content};
         const saved=await v.codec.put({head:h,item,inc:incB,op:h.op,epoch:h.epoch,expect:h.rev-1,
@@ -306,6 +306,56 @@ test("a second incarnation of one item id opens its own session and a mismatched
     // The refused head remains recoverable from its quarantine record.
     assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:20}]);
     assert.equal((await v.recoverUnreadable(item,20)).content,"B refusal head");
+});
+
+test("a put refusal is answered by the session that sent it even after a newer incarnation opened",async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{void db.close()});
+    const item=id();
+    const incA="0".repeat(31)+"1",incB="f".repeat(32);
+    // Incarnation A: a settled row with a persisted pending attempt (an unacknowledged put).
+    await seedNote(v,db,texts,item,incA,"a.md","A text","A pending edit");
+    // Incarnation B: a second stored row for the SAME item id at a HIGHER revision.
+    const baseB:Opened={...v["initial"](item,incB,"note"),deleted:false,path:"b.md",rev:5,op:id(),content:"B text"};
+    await LocalItem.open(db,{device:"gate",initialBase:baseB,link:v["link"],
+        adapter:{sample:()=>({value:"B text",generation:0,diskGeneration:0}),prepare(){},
+            install(){return "installed" as const},alternatePath:()=>baseB.path!},
+        merge:()=>assert.fail("unexpected merge")},"B text");
+    // Open A's session first, then B's: the item-id lookup now resolves to B.
+    await v.item(item);
+    texts.set(item,"B text");
+    const newer=await v["open"](baseB);
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB,"the newer incarnation is current");
+    // A's put is in flight; the server refuses it and attaches B's current head.
+    const rowA="item/"+JSON.stringify([v.codec.vault,item,incA]);
+    const storedA=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    const op=storedA!.attempts![0]!.put.op;
+    v["inflight"].set(item,{op,key:item+"/"+incA});
+    const hB:Opened={...baseB,rev:6,op:id(),content:"B refusal head"};
+    const saved=await v.codec.put({head:hB,item,inc:incB,op:hB.op,epoch:hB.epoch,expect:hB.rev-1,
+        path:hB.path,deleted:false,hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail("inline note"));
+    const refusal:Head={...saved,rev:6,seq:40,at:0};
+    await v["receive"]({t:"refused",op,reason:"rev",head:refusal});
+    await v.settled();
+    // The refusal reached A's session, not B's: the mismatched head is kept for
+    // review, never inboxed, and one problem reports it.
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    assert.deepEqual(problems,["Error: Unsupported or mismatched item header"]);
+    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
+    assert.deepEqual((await record()).head,refusal);
+    assert.equal((await record()).failures,1);
+    // B's session handled nothing: its row keeps its settled state...
+    const stateB=await newer.state();
+    assert.equal(stateB.base.incarnation,incB);
+    assert.equal(stateB.base.rev,5);
+    assert.equal(stateB.attempts,undefined);
+    // ...A's attempt stays pending in A's own row, and the item-id lookup still
+    // resolves to B — the answer followed the binding, not the current session.
+    const after=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.equal(after!.attempts!.length,1);
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB);
+    assert.equal((await v.recoverUnreadable(item,40)).content,"B refusal head");
 });
 
 test("an abandoned snapshot ID restarts the same pointer list under a fresh ID",async()=>{

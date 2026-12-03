@@ -78,7 +78,10 @@ export class VaultClient {
     private tasks = new Map<string,Promise<void>>();
     private waiting = new Map<string,Reply>();
     private requests = new Map<string,Promise<unknown>>();
-    private inflight = new Map<string,string>(); // item -> op, transient until disconnect or an answer
+    // item -> the dispatched put and the composite session key that sent it,
+    // transient until disconnect or an answer. A reply is answered by the session
+    // that dispatched the put, even when a newer incarnation of the item opened since.
+    private inflight = new Map<string,{op:string;key:string}>();
     private noRoom=new Set<string>();
     private failed = new Set<string>();
     private blocked = new Set<string>();
@@ -523,11 +526,14 @@ export class VaultClient {
             return;
         }
         if(f.t==="ok" || f.t==="refused"){
-            const item=Array.from(this.inflight).find(([,op])=>op===f.op)?.[0];
-            if(!item)return;
+            const flight=Array.from(this.inflight).find(([,sent])=>sent.op===f.op);
+            const item=flight?.[0];
+            if(!item || !flight)return;
             // An unanswered put survives locally. Reconnect re-reads the head or resends it.
             this.observe(item,this.serialize(item,async()=>{
-                const local=await this.item(item);
+                const local=await this.sessions.get(flight[1]!.key);
+                // A session deleted mid-flight took its attempt with it: nothing to apply.
+                if(!local)return;
                 await this.codec.allowance.delivery(async owner=>{
                     if(f.t==="ok"){
                         const attempt=(await local.state()).attempts?.find(a=>a.put.op===f.op);
@@ -567,7 +573,7 @@ export class VaultClient {
                         if(this.blocked.has(item))this.adapter.problem(item,Error("Put refused: "+f.reason));
                     }
                 });
-                if(this.inflight.get(item)===f.op)this.inflight.delete(item);
+                if(this.inflight.get(item)?.op===f.op)this.inflight.delete(item);
                 await this.publish(item);
                 // Retire only when nothing is pending after the answer and its
                 // follow-up publish — the same fields waitingReason reads. An
@@ -704,7 +710,10 @@ export class VaultClient {
                         await this.db.update(earlier.key,()=>({remove:true,result:undefined}));
                 }
                 this.failed.delete(item);
-                if(this.inflight.get(item)!==(await local.enqueue())?.op)this.inflight.delete(item);
+                // Only this session's own stale binding is cleaned up here; a put
+                // another incarnation dispatched stays bound to that incarnation.
+                const flying=this.inflight.get(item);
+                if(flying?.key===item+"/"+packet.inc && flying.op!==(await local.enqueue())?.op)this.inflight.delete(item);
             }catch(e){
                 if(e instanceof TooLarge){await this.pauseSize(item);break}
                 let quarantined=false;
@@ -877,7 +886,8 @@ export class VaultClient {
         let wire;
         try{wire=await this.codec.put(p,piece=>this.upload(piece))}
         catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
-        if(generation===this.generation && this.connection.send({t:"put",...wire}))this.inflight.set(item,p.op);
+        if(generation===this.generation && this.connection.send({t:"put",...wire}))
+            this.inflight.set(item,{op:p.op,key:item+"/"+p.inc});
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
