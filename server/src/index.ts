@@ -90,10 +90,10 @@ export default {
 			if (!key) return Response.json({ error: "no setup key" }, { status: 503 });
 		const proof = new TextDecoder().decode(await boundedBody(req, 1024));
 		if (proof.length > 1024) return Response.json({ error: "wrong key" }, { status: 400 });
-			const expected = hex(await digest(`ownsync-setup\n${url.origin}\n${env.SETUP_KEY}`));
+			const expected = toHex(await digest(`ownsync-setup\n${url.origin}\n${env.SETUP_KEY}`));
 			// Wrong tries are counted per connection, so a stranger's guesses lock out only the stranger. Kept as a hash
 			// keyed with the setup key, never the address itself.
-			const who = await digest(`${hex(key)}\n${network(req.headers.get("CF-Connecting-IP"))}`);
+			const who = await digest(`${toHex(key)}\n${network(req.headers.get("CF-Connecting-IP"))}`);
 			const result = await owner(env).setup(await digest(proof), await digest(expected), key, who, deployed, url.origin);
 			const status = { locked: 429, "wrong key": 403, expired: 410, used: 409 }[result.error ?? ""] ?? 200;
 			return Response.json(result, { status, headers: { "cache-control": "no-store" } });
@@ -270,7 +270,7 @@ export class Vault extends DurableObject<Env> {
 			if (this.deleted) return Response.json({ error: "deleted" }, { status: 410 });
 			const stored = this.token === null ? undefined : this.sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM auth").toArray()[0]?.token_hash;
 			if (!stored || token.length !== 32 || !crypto.subtle.timingSafeEqual(hash, stored)) return Response.json({ error: "unauthorized" }, { status: 401 });
-			if (action === "move") return this.moveRequest(body.subarray(32), hex(hash));
+			if (action === "move") return this.moveRequest(body.subarray(32), toHex(hash));
 			if (this.frozen && action !== "names" && !((action === "history" && operation === "list") || (action === "snapshot" && (operation === "list" || operation === "get")))) return new Response("Move in progress", { status: 409 });
 			if (this.items && (action === "history" || action === "snapshot")) return new Response("use engine protocol", {status: 409});
 			if (action === "history") return this.history(operation, body.subarray(32));
@@ -340,8 +340,8 @@ export class Vault extends DurableObject<Env> {
 			}
 			if (r.op === "cancel" || r.op === "gone") throw new MoveError("owner required");
 			if (this.items && !this.moved) throw new MoveError("engine vault");
-			if (r.op === "done") r.proof = hex(await digest(r.proof));
-			if (r.op === "stage") r.digest = hex(await digest(body));
+			if (r.op === "done") r.proof = toHex(await digest(r.proof));
+			if (r.op === "stage") r.digest = toHex(await digest(body));
 			if (r.op === "stage" || r.op === "claim" || r.op === "freeze" || r.op === "publish" || r.op === "reclaim") {
 				const result = await owner(this.env).stageMove(this.name!, auth, r);
 				return Response.json(result, { status: "error" in result ? 409 : 200 });
@@ -421,7 +421,7 @@ export class Vault extends DurableObject<Env> {
 			return Response.json({ error: "unauthorized" }, { status: 401 });
 		}
 		if (this.frozen) return new Response("Move in progress", { status: 409 });
-		const id = hex(device).toUpperCase();
+		const id = toHex(device).toUpperCase();
 		const wasStopped = this.sql.exec("SELECT 1 FROM devices WHERE id = ? AND update_needed = 1 AND left_vault = 0", id).toArray().length > 0;
 		this.ctx.storage.transactionSync(() => {
 			this.write("UPDATE devices SET left_vault = 1, update_needed = 0 WHERE id = ? AND left_vault = 0", id);
@@ -1586,7 +1586,6 @@ export function network(ip: string | null): string {
 }
 const digest = async (data: string | Uint8Array) => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof data === "string" ? new TextEncoder().encode(data) : data));
 const setupKeyOk = (env: Env) => (env.SETUP_KEY ?? "").length >= MIN_SETUP_KEY;
-const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 // The Worker's owner is whoever knows its setup key. Only hashes of owner codes are kept.
 export class Owner extends DurableObject<Env> {
@@ -1644,7 +1643,7 @@ export class Owner extends DurableObject<Env> {
 		const code = crypto.getRandomValues(new Uint8Array(32)), now = Date.now();
 		this.sql.exec("INSERT INTO codes (code_hash, expires) VALUES (?, ?)", await digest(code), now + ttl);
 		this.sql.exec("DELETE FROM codes WHERE expires < ? OR code_hash NOT IN (SELECT code_hash FROM codes ORDER BY expires DESC LIMIT ?)", now, MAX_CODES);
-		return hex(code);
+		return toHex(code);
 	}
 
 	/** The Worker's vaults, for the dashboard: IDs only (hashes of the vault IDs devices hold). */
