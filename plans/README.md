@@ -15,7 +15,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | IN PROGRESS |
 | 006 | Unicode format-char sanitizer for stored names | P1 | S | — | IN PROGRESS |
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | IN PROGRESS |
-| 008 | Owner code into secret storage | P2 | S | — | IN PROGRESS |
+| 008 | Owner code into secret storage | P2 | S | — | DONE (348368f; one-time localStorage migration in start()) |
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | TODO |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | TODO |
@@ -27,7 +27,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
 | 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
-| 020 | Snapshot day-check cache | P2 | S–M | — | IN PROGRESS |
+| 020 | Snapshot day-check cache | P2 | S–M | — | DONE (7ef42bc; key spelled snapshot-days to dodge recover()'s snapshot/ scan; "day" refusal self-heals the cache) |
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | TODO |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | TODO |
