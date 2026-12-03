@@ -18,7 +18,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # no token on disk while dependency install scripts run
 
@@ -29,7 +29,7 @@ jobs:
           git fetch --quiet --no-tags --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           test "$(scripts/verify-release-tag.sh "$GITHUB_REF_NAME")" = "$(git rev-parse HEAD)"
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
 
@@ -59,7 +59,7 @@ jobs:
 
       # Lets anyone check the released files were built here, from this tag: `gh attestation verify main.js -R humanglitch191/ownsync`.
       - name: Attest where the files came from
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             plugin/main.js
