@@ -23,6 +23,9 @@ export class Vault extends Base {
     writes=0;
     constructor(ctx,env){ super(ctx,env); const sql=ctx.storage.sql, exec=sql.exec.bind(sql);
         sql.exec=(...args)=>{const r=exec(...args);this.writes+=r.rowsWritten;return r;}; }
+    // The production Vault has no alarm handler any more (plan 010 removed its multipart alarm), but this
+    // harness still sets one below to prove a move's publish clears a stale stored alarm.
+    async alarm(): Promise<void> {}
     async webSocketMessage(ws,msg) { if(step && new Uint8Array(msg)[0]===3) now+=step; return super.webSocketMessage(ws,msg); }
     async fetch(req){
         const path=new URL(req.url).pathname;

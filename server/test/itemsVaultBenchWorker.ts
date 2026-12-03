@@ -7,9 +7,12 @@ Date.now = () => clock ?? realNow();
 export class Bench extends Vault {
 	reads = 0;
 	writes = 0;
-	private queries: ReturnType<SqlStorage["exec"]>[] = [];
+	private queries: ReturnType<typeof SqlStorage.exec>[] = [];
 	step = 0;
 	fault?: string;
+	// The production Vault has no alarm handler any more (plan 010: its multipart alarm is gone, stale
+	// stored alarms are simply dropped), but this harness still sets one to prove a reopen keeps it.
+	async alarm(): Promise<void> {}
 	constructor(ctx: DurableObjectState, env: ConstructorParameters<typeof Vault>[1]) {
 		super(ctx, env);
 		const sql = ctx.storage.sql, exec = sql.exec.bind(sql);

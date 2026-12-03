@@ -13,6 +13,22 @@ export class Vault extends ProductionVault {
 	failGenesisWrite() {
 		this.ctx.storage.sql.exec("CREATE TRIGGER refuse_format BEFORE INSERT ON settings WHEN NEW.key='attachmentTable' BEGIN SELECT RAISE(ABORT,'daily row write limit exceeded'); END");
 	}
+	// For tests that seed a vault's database directly: discard the running object so the next request
+	// constructs it fresh and re-reads its stored head and migrated flag. As with the move harness's kill,
+	// the abort cuts this very request short (the outer test sees a 500) and the next one starts over.
+	override async fetch(req: Request): Promise<Response> {
+		if (req.method === "POST" && new URL(req.url).pathname === "/test-evict") {
+			this.ctx.abort("a test evicted this vault to re-read its stored state");
+			return new Response(null);
+		}
+		return super.fetch(req);
+	}
+	// For the abandoned-parts reclaim test: the table session ids the object currently holds, which a
+	// test cannot read off a WebSocket's attachment.
+	tableSessions(): (string | undefined)[] {
+		return this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN)
+			.map(ws => (ws.deserializeAttachment() as { table?: string }).table);
+	}
 }
 
 export default {
@@ -22,6 +38,14 @@ export default {
 			await env.VAULT.get(env.VAULT.idFromName(failGenesis[1]!)).failGenesisWrite();
 			return new Response(null, { status: 204 });
 		}
+		const evict = new URL(req.url).pathname.match(/^\/test-evict\/([0-9a-f]{32})$/);
+		if (req.method === "POST" && evict) {
+			try { await env.VAULT.get(env.VAULT.idFromName(evict[1]!)).fetch(new Request("http://vault/test-evict", { method: "POST" })); }
+			catch { /* the eviction cuts the inner request short */ }
+			return new Response(null, { status: 204 });
+		}
+		const sessions = new URL(req.url).pathname.match(/^\/test-sessions\/([0-9a-f]{32})$/);
+		if (sessions) return Response.json(await env.VAULT.get(env.VAULT.idFromName(sessions[1]!)).tableSessions());
 		const stats = new URL(req.url).pathname.match(/^\/test-stats\/([0-9a-f]{32})$/);
 		if (stats) return Response.json(await env.VAULT.get(env.VAULT.idFromName(stats[1]!)).stats());
 		// Clean up as the dashboard asks for it, with the Worker's clock and the per-request limit set by the test.

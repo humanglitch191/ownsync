@@ -33,6 +33,11 @@ const MOVE_RESERVED_WRITES = 25_000;
 // token: hex hash of the token this socket said hello with; null before hello. device: the short ID its status gave.
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
 type Session = { moveReader?: boolean; engine?: boolean; engineLive?: boolean; epoch?: number; multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
+// Plan 023 Phase 1: the frames a non-engine vault still serves after hello. Everything else in the legacy
+// dispatch is a pre-engine write and closes with refuseUpdate. `status` is kept beyond what the current
+// plugin sends: it books a device like the /names and /leave HTTP reports (the dashboard's device list
+// depends on it), and writes no vault content.
+const LEGACY_SESSION_FRAMES: readonly ClientFrame["t"][] = ["hello", "fetch", "append", "rotate", "table", "since", "subscribe", "get", "status"];
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16));
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
@@ -704,6 +709,16 @@ export class Vault extends DurableObject<Env> {
 				}
 				return ws.close(CLOSE.badMessage, "engine protocol required");
 			}
+			// The Worker speaks one protocol (plan 023 Phase 1, ruling Option A, 2026-12-03): on a vault that
+			// has not moved to the item engine, a legacy session is read+membership only — exactly what a
+			// moveReader already is. LEGACY_SESSION_FRAMES is every legacy frame the current plugin still
+			// sends (hello, fetch, append, rotate, and the import reader's table/since/subscribe/get) plus
+			// the device report, which books a device like the /names and /leave reports do. Every other
+			// frame is a pre-engine write, and is refused exactly as this legacy path already refused
+			// migrated and multipart stragglers: refuseUpdate's 4005 "update needed" close, with its
+			// device bookkeeping and update_needed marking. (The engine vault's own hello-mismatch close is
+			// a different, bookkeeping-free path; this is the legacy one, unchanged.)
+			if (!LEGACY_SESSION_FRAMES.includes(f.t)) return this.refuseUpdate(ws);
 			if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 			if (f.t === "table") {
 				if (session.multipart) ws.send(encodeServer({ t: "multipart", enabled: this.multipart }));
@@ -1187,8 +1202,8 @@ export class Vault extends DurableObject<Env> {
 				ws.serializeAttachment({...s, waitingMultipart:device});
 				ws.send(encodeServer(s.deviceUpdates ? {t:"multipartBlocked",device} : {t:"multipart",enabled:false}));
 			}
-			const expiry = old?.last_online ?? unknown;
-			if (!activeOld && expiry !== undefined) this.ctx.waitUntil(this.ctx.storage.setAlarm(expiry + SCOPED_SINCE_MS));
+			// No alarm schedules the re-check (ruling 2026-12-03, plan 010): a connection is the correct
+			// trigger, and this runs on every status, close, leave and names request already.
 			return;
 		}
 		this.write("INSERT INTO settings(key,value) VALUES ('multipart',1)");
@@ -1198,8 +1213,6 @@ export class Vault extends DurableObject<Env> {
 			ws.send(encodeServer({t:"multipart",enabled:true}));
 		}
 	}
-
-	async alarm() { this.refreshMultipart(); }
 
 	// One short ID per connection, so a device can't fill the list from one socket; the newest MAX_DEVICES are kept.
 	private status(ws: WebSocket, session: Session, f: Extract<ClientFrame, { t: "status" }>): void {

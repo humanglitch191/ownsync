@@ -22,18 +22,19 @@ const {Vault} = await import("../src/index.ts");
 const {encodeItemClient} = await import("../src/itemsCodec.ts");
 hooks.deregister();
 
-for (const operation of ["reseal", "migrationEstimate"] as const) for (const rotatedHere of [true, false]) {
-	test(operation + " resumes after rotation on " + (rotatedHere ? "this socket" : "another socket"), async () => {
-		const entered = Promise.withResolvers<void>(), usage = Promise.withResolvers<number>();
-		const oldToken = "previous token", tokenHash = crypto.getRandomValues(new Uint8Array(32));
+test("a legacy reseal or migration estimate closes update-needed instead of suspending on the owner", async () => {
+	// These four tests used to be "reseal/migrationEstimate resumes after rotation on this/another socket":
+	// the suspension they covered — a rotation injected while another frame's dispatch awaited an
+	// owner RPC — no longer exists on the legacy wire, because plan 023 closed both frames that performed
+	// one (and the owner is never asked). The engine-side rotation boundaries stay covered below.
+	for (const operation of ["reseal", "migrationEstimate"] as const) {
+		let asked = false;
+		const oldToken = "previous token";
 		const vault = Object.assign(Object.create(Vault.prototype), {
 			token:oldToken, migrated:operation === "reseal",
-			env:{OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() { entered.resolve(); return usage.promise; }})}},
-			ctx:{getWebSockets:() => [], storage:{transactionSync:(run:()=>void) => run()}}, sql:{exec:() => ({one:() => ({n:0})})},
+			env:{OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() { asked = true; return Promise.resolve(0); }})}},
+			ctx:{getWebSockets:() => [], storage:{transactionSync:(run:()=>void) => run()}}, sql:{exec:() => ({one:() => ({n:0}), toArray:() => []})},
 			count() {}, write() {}, sendRecords() {}, rowsWrittenToday:() => 0,
-			changeAttachment(ws: WebSocket, f: Extract<ClientFrame,{t:"reseal"}>) {
-				ws.send(encodeServer({t:"ok", req:f.req, seq:f.base}));
-			},
 		});
 		function socket() {
 			let attachment = {token:oldToken, table:"table session", live:false};
@@ -42,20 +43,16 @@ for (const operation of ["reseal", "migrationEstimate"] as const) for (const rot
 				serializeAttachment:(a:typeof attachment) => { attachment = structuredClone(a); },
 				send:(bytes:Uint8Array) => replies.push(decodeServer(bytes).t), close:(code:number) => closes.push(code)};
 		}
-		const sender = socket(), rotating = rotatedHere ? sender : socket();
+		const sender = socket();
 		const id = new Uint8Array(16);
 		const handle = (ws: ReturnType<typeof socket>, frame:ClientFrame) => vault.webSocketMessage(ws, encodeClient(frame).buffer);
-		const pending = handle(sender, operation === "reseal" ? {t:operation, base:1, req:id, file:id, record:id} : {t:operation, writes:1});
-		await entered.promise;
-		await handle(rotating, {t:"rotate", number:0, tokenHash, recovery:new Uint8Array(), blob:id});
-		assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
-		usage.resolve(0);
-		await pending;
-		assert.deepEqual(sender.closes, rotatedHere ? [] : [CLOSE.unauthorized]);
-		assert.deepEqual(sender.replies, rotatedHere ? [operation === "reseal" ? "ok" : "migrationBudget"] : []);
-		assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
-	});
-}
+		await handle(sender, operation === "reseal" ? {t:operation, base:1, req:id, file:id, record:id} : {t:operation, writes:1});
+		assert.deepEqual(sender.closes, [CLOSE.updateNeeded], operation);
+		assert.deepEqual(sender.replies, [], operation);
+		assert.equal(asked, false, operation + " must not ask the owner");
+	}
+});
+
 
 // Production dispatch is synchronous except for gated hello. Inject a rotation at
 // its boundaries, including reentrant schedules workerd itself serializes.
