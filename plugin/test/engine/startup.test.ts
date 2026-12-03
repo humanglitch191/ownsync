@@ -2,14 +2,19 @@ import 'fake-indexeddb/auto';
 import {mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {randomBytes} from 'node:crypto';
 import {ClientDatabase} from '../../src/engine/client/database.ts';
 import {LocalItem} from '../../src/engine/client/localItem.ts';
+import {VaultClient,type VaultAdapter} from '../../src/engine/client/vault.ts';
+import {OpenBudget,type Opened} from '../../src/engine/client/seal.ts';
+import type {VaultKeys} from '../../src/keys';
 import type {Adapter, WorkerLink} from '../../src/engine/item.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {Item} from '../../src/engine/item.ts';
 import type {Header,State} from '../../src/engine/item.ts';
 import {markdownStrategy} from '../../src/merge/markdown.ts';
+import {conflictName} from '../../src/core/places';
 type B=Header&{payload:string;last?:Record<string,string>};
 for(const stage of ['accepted','unanswered','incoming'])for(const outside of [false,true]){
  test(stage+' before host autosave, outside edit '+outside,()=>{
@@ -144,3 +149,135 @@ for (const [ending, remaining] of [
         }
     });
 }
+
+// Plan 019: the connection now opens before openKnown finishes, so an incoming
+// frame can arrive for an item whose reconciliation is still mid-flight. The
+// per-item serialize chains must order that frame behind the open, apply it
+// exactly once, and leave one deduped session. Exactly-once is COUNTED, not
+// inferred from final state: this database classifies the inbox row's writes
+// (the durable inbox keys are prefix+"in/<item>/<seq>"; a bare '/in/' match
+// would also catch the codec's "chunk/in/<n>" staging keys), and the client's
+// openCurrent/adopt are watched with node:test mocks that keep the originals.
+class InboxCountingDatabase extends ClientDatabase{
+    inboxPuts=0;inboxRemovals=0;
+    async update<T,R>(key:string,change:(old:T|undefined)=>{put?:T;remove?:true;result:R}):Promise<R>{
+        if(!/\/in\/[^/]+\/\d+$/.test(key))return super.update<T,R>(key,change);
+        return super.update<T,R>(key,old=>{
+            const applied=change(old);
+            if(applied.remove===true)this.inboxRemovals++;
+            else if('put' in applied)this.inboxPuts++; // drain's read-through is neither
+            return applied;
+        });
+    }
+}
+test('an incoming frame for an item mid-reconciliation lands once, behind its open', async t => {
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new InboxCountingDatabase(crypto.randomUUID());
+    t.after(async()=>{await db.close()});
+    const a=randomBytes(16).toString('hex'),b=randomBytes(16).toString('hex');
+    const texts=new Map<string,string>(),problems:string[]=[];
+    let enteredB!:()=>void;const inB=new Promise<void>(r=>enteredB=r);
+    let resumeB!:()=>void;const gateB=new Promise<void>(r=>resumeB=r);
+    const adapter:VaultAdapter={
+        status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            if(h.item===b){enteredB();await gateB}
+            return {disk:texts.get(h.item),adapter:{sample:()=>({value:texts.get(h.item)??'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){texts.set(h.item,String(q.target));return 'installed'}},
+                merge:()=>assert.fail('unexpected merge')};
+        }
+    };
+    const v=new VaultClient('',keys,db,adapter,'bench',new OpenBudget(100000));
+    v.connection.send=()=>true;
+    const seed=async(item:string,text:string)=>{
+        const base:Opened={...v['initial'](item,randomBytes(16).toString('hex'),'note'),
+            deleted:false,path:`note ${item.slice(0,4)}.md`,rev:1,op:randomBytes(16).toString('hex'),content:text};
+        texts.set(item,text);
+        await LocalItem.open(db,{device:'bench',initialBase:base,link:v['link'],
+            adapter:{sample:()=>({value:texts.get(item)!,generation:0,diskGeneration:0}),prepare(){},
+                install(q:{target:unknown}){texts.set(item,String(q.target));return 'installed' as const},
+                alternatePath:()=>base.path!},merge:()=>assert.fail('unexpected merge')},text);
+        return base;
+    };
+    await seed(a,'settled a');
+    const baseB=await seed(b,'settled b');
+    const opening=v.openKnown();
+    const decoded=t.mock.method(v as unknown as {openCurrent(wire:unknown,slot:number,
+        fetch:(id:string)=>Promise<Uint8Array>,owner?:symbol):Promise<Opened>},'openCurrent');
+    const adopted=t.mock.method(v as unknown as {adopt(local:unknown,h:Opened,owner?:symbol):Promise<void>},'adopt');
+    await inB; // openKnown is mid-flight inside b's chain.
+    // The connection goes live the way the reordered start() allows, then a
+    // frame for the half-opened item arrives.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    const head={...baseB,rev:2,op:randomBytes(16).toString('hex'),content:'frame text'};
+    await v['receive']({t:'item',rev:head.rev,seq:head.rev,at:0,...await v.codec.put({
+        head,inc:baseB.incarnation,item:b,op:head.op,epoch:head.epoch,expect:head.rev-1,path:head.path,
+        deleted:false,hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline text'))});
+    resumeB();
+    await opening;
+    await v.settled();
+    assert.deepEqual(problems,[]);
+    const local=await v.item(b),state=await local.state();
+    assert.equal(state.base.rev,2);
+    assert.equal(state.base.content,'frame text');
+    assert.equal(local.missing,false);
+    assert.equal(texts.get(b),'frame text');
+    assert.equal(v['sessions'].size,2,'one session per item, never two for the raced open');
+    assert.deepEqual(await db.keys(v['prefix']+'in/'),[],'the buffered frame is consumed exactly once');
+    // The exactly-once counts across the whole gated-connection scenario: one
+    // inbox write, one decode, one adoption, one removal.
+    assert.equal(db.inboxPuts,1,'the frame is buffered durably once');
+    assert.equal(decoded.mock.callCount(),1,'the sealed frame is decoded exactly once');
+    assert.equal(adopted.mock.callCount(),1,'the frame is adopted onto the item exactly once');
+    assert.equal(db.inboxRemovals,1,'the buffered frame is removed exactly once');
+});
+
+// The displaced-copy deadlock pin. serialize() chains by item id alone while
+// stored rows key by (item, incarnation), so openKnown's displaced-copy lookup
+// can meet its own outer chain: the conflict-named copy can be a SECOND
+// INCARNATION of the same item id. The same-id read must stay inline in the
+// already-held chain. If this test times out, the lookup re-entered serialize
+// for the same item id and openKnown deadlocked on itself.
+test('openKnown completes when the displaced copy is a second incarnation of the same item id',{timeout:30000}, async t => {
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new ClientDatabase(crypto.randomUUID());
+    t.after(async()=>{await db.close()});
+    const item='ab'.repeat(16),inc1='11'.repeat(16),inc2='22'.repeat(16);
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={
+        status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            const text=disk.get(h.incarnation);
+            return {disk:text,adapter:{sample:()=>({value:text??'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed'}},
+                merge:()=>assert.fail('unexpected merge')};
+        }
+    };
+    const v=new VaultClient('',keys,db,adapter,'bench',new OpenBudget(100000));
+    v.connection.send=()=>true;
+    const content='moved head text',path='Moved.md',conflict=conflictName(path,item);
+    const base=(inc:string,at:string):Opened=>({...v['initial'](item,inc,'note'),
+        deleted:false,path:at,rev:1,op:randomBytes(16).toString('hex'),content});
+    const rowKey=(inc:string)=>'item/'+JSON.stringify([v.codec.vault,item,inc]);
+    // The live head at the original path is gone from disk; the displaced copy
+    // at the conflict name is a second incarnation of the SAME item, present.
+    await db.update(rowKey(inc1),()=>({put:{base:base(inc1,path),pins:[],writer:'bench'},result:undefined}));
+    await db.update(rowKey(inc2),()=>({put:{base:base(inc2,conflict),pins:[],writer:'bench'},result:undefined}));
+    disk.set(inc2,content);
+    await v.openKnown(); // the pin: this call must complete
+    assert.deepEqual(problems,[]);
+    assert.equal(v['sessions'].size,2,'both incarnations opened, one session each');
+    const head=await v['storedItem'](item,rowKey(inc1));
+    assert.ok(head);
+    assert.equal(head.missing,false,'the matching copy brought the head back');
+    // The bring-back is an intent until the head's own dispatch installs it;
+    // publish routes by the last-opened incarnation, so drive the head directly.
+    await head.dispatch();await head.finish();
+    assert.equal(disk.get(inc1),content);
+    assert.equal(disk.get(inc2),content);
+});
