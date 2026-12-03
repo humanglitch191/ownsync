@@ -37,7 +37,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 027 | Remove keys.remove()/nextRecovery | P2 | M | — | DONE (482632b+9d9a5fb; one two-rotation test case deleted, named in the commit) |
 | 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4) | TODO |
 | 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | DONE (bc96efd+e0caf9a; real-Worker move test with sensitivity check; fixture extended at runtime only) |
-| 030 | Protocol vectors + shared items harness | P3 | S–M | — | IN PROGRESS |
+| 030 | Protocol vectors + shared items harness | P3 | S–M | — | DONE (db36cc0+090ff17; vectors.json 4.2 MB from padded multi-part pins — git compresses the fill; itemsConnection held out legitimately) |
 | 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | TODO |
 | 032 | God-file seam extraction (pure moves) | P3 | M | 026, 027 | TODO |
 
