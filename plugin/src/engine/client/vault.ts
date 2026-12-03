@@ -905,6 +905,13 @@ export class VaultClient {
             await this.finishSnapshot(id);
         });
     }
+    snapshotDayCached(day:number){
+        return this.db.update<SnapshotDays,boolean>(this.prefix+"snapshot-days",old=>({result:!!old?.days.includes(day)}));
+    }
+    snapshotDayDone(day:number){
+        return this.db.update<SnapshotDays,void>(this.prefix+"snapshot-days",old=>({
+            put:{days:[day,...(old?.days??[]).filter(d=>d!==day)].sort((a,b)=>b-a).slice(0,31)},result:undefined}));
+    }
     async relay(item:string,value:unknown){
         const envelope={session:this.screen,order:++this.relayOrder,expires:Date.now()+LIVE_MS,value};
         const sealed=await this.codec.sealRelay(item,envelope);
@@ -1017,3 +1024,5 @@ export class VaultClient {
     }
 }
 type SnapshotRequest={id?:string;refs:{item:string;rev:number}[];names:unknown;root?:{epoch:number;chunks:string[];names:Uint8Array}}|{remove:true;id?:string};
+// The days this device already snapshotted, newest first, at most 31: the cheap answer to "already snapshotted today?".
+type SnapshotDays={days:number[]};

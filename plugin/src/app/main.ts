@@ -238,6 +238,8 @@ export default class OwnsyncPlugin extends Plugin {
         this.taking=(async()=>{
             await s.client.settled();
             if(this.session!==s || this.status!=='synced')return;
+            // A previous full pass recorded the day as done, here or on another device: no listing needed.
+            if(await s.client.snapshotDayCached(day)){window.localStorage.setItem(key,String(day));return}
             const snapshots=await s.client.snapshots(),refs:{item:string;rev:number}[]=[],names:string[]=[];
             if(!snapshots.some(m=>dayOf(m.at)===day)){
                 for(const item of (await s.ids()).sort()){
@@ -246,12 +248,18 @@ export default class OwnsyncPlugin extends Plugin {
                     if(state.base.path&&!state.base.deleted&&state.base.rev){refs.push({item,rev:state.base.rev});names.push(state.base.path)}
                 }
                 if(!refs.length||this.session!==s)return;
-                await s.client.snapshotPut(refs,names);
+                try{await s.client.snapshotPut(refs,names)}
+                catch(e){
+                    // The Worker already holds today's snapshot: the listing was stale, and the day is done either way.
+                    if(!(e instanceof Error && e.message==="Worker refused: day"))throw e;
+                    window.localStorage.setItem(key,String(day));await s.client.snapshotDayDone(day);return
+                }
             }
             if(this.session!==s)return;
             for(const m of snapshotsToPrune(snapshots.map(m=>({id:m.id,day:dayOf(m.at),size:0,complete:true})),day))
                 await s.client.snapshotDelete(m.id);
             window.localStorage.setItem(key,String(day));
+            await s.client.snapshotDayDone(day);
         })().catch(e=>{if(this.session===s)this.problem('taking a snapshot',e)}).finally(()=>this.taking=undefined);
     }
     openDeleted(){return this.screens?this.screens.recovery('deleted'):this.showLocalHistory()}
