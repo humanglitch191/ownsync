@@ -15,6 +15,7 @@ import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
 import { DAY, DELETED_DAYS } from "./itemsHistory";
 import { decodeRotation, encodeRotationAnswer, isRotation } from "./itemsCodec";
 import { dispatchItemFrame, encodeItemServer, isItemClientFrame, itemEngineOffered, PAGE_BYTES, PAGE_ROWS, sendToOtherDevices } from "./itemsWire";
+import { sha256 } from "../../protocol/ownsync.ts";
 
 interface Env {
 	VAULT: DurableObjectNamespace<Vault>;
@@ -1083,7 +1084,7 @@ export class Vault extends DurableObject<Env> {
 
 	// The first hello sets the vault's token, and only with the Worker's owner code. Returns a close code, or 0.
 	private async admit(ws: WebSocket, token: Uint8Array, ownerCode: Uint8Array | undefined, engine: boolean): Promise<number> {
-		const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", token));
+		const hash = await sha256(token);
 		if (this.token === null) {
 			if (!ownerCode || !(await owner(this.env).create(ownerCode).catch(() => false))) return CLOSE.notOwner;
 			this.schema();
@@ -1580,7 +1581,7 @@ function network(ip: string | null): string {
 	const groups = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
 	return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
 }
-const digest = async (data: string | Uint8Array) => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof data === "string" ? new TextEncoder().encode(data) : data));
+const digest = async (data: string | Uint8Array) => sha256(typeof data === "string" ? new TextEncoder().encode(data) : data);
 const setupKeyOk = (env: Env) => (env.SETUP_KEY ?? "").length >= MIN_SETUP_KEY;
 
 // The Worker's owner is whoever knows its setup key. Only hashes of owner codes are kept.
