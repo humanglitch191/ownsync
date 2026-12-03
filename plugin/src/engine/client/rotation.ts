@@ -4,9 +4,7 @@ import { listEntryBytes, openHeadList, publicationEntry, sealHeadList, type Head
 
 export interface RotationWire { send(bytes: Uint8Array): void; read(): Promise<Uint8Array> }
 type Opened = Awaited<ReturnType<typeof openHeadList>>;
-type ChainEntry = Pick<HeadListRef, "epoch" | "opening">;
 type ChainKeys = { vmk: Uint8Array; opening: string };
-type Remember = Parameters<typeof openHeadList>[5];
 
 async function answer(w: RotationWire, includeHeads = false) {
     // A subscribed scanner can receive item broadcasts between request and reply.
@@ -82,10 +80,6 @@ export async function install(w: RotationWire, ref: HeadListRef) {
         throw Error("Rotation publication refused");
     return winner;
 }
-export function openWinner(w: RotationWire, vault: Uint8Array, vmk: Uint8Array, ref: HeadListRef, verified: ChainEntry, remember: Remember) {
-    return openHeadList(vault, vmk, ref, pages(w), verified, remember);
-}
-
 // latest and remember use durable device storage, scoped to this vault. keysFor uses the verified membership chain.
 export async function publishIfMissing(w: RotationWire, vault: Uint8Array, epoch: number,
     keysFor: (epoch: number) => ChainKeys | Promise<ChainKeys>, latest: HeadListRef | undefined,

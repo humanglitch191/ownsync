@@ -267,7 +267,6 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
     } finally { device.close() }
 }
 
-export const capturePrivate = (source: LegacyPrivateSource) => capture(source);
 export const captureLegacy = (source: LegacyBackupSource) => capture(source, source);
 
 function backup(source: LegacyPrivateSource, destination: BackupDestination, full?: LegacyBackupSource) {

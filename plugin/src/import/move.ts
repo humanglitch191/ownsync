@@ -69,9 +69,6 @@ export async function memberProof(keys:VaultKeys,generation:number,epoch:number,
 }
 const cancel='Move in progress. To resume sync before the move finishes, ask the owner to cancel.';
 export const moveExplanation="Ownsync will verify a backup before moving this vault. Your files stay in place. Don’t add or remove a device while the move is being prepared.";
-export function waitingFor(status:MoveStatus,name:(id:string)=>string) {
-    return status.waiting.map(m=>name(m.id));
-}
 async function plan(j:MoveJournal, snapshot:Snapshot) {
     const next:Index={}, batches:string[]=[];
     let seq=Object.values(j.index).reduce((m,r)=>Math.max(m,r.seq),0);
@@ -219,13 +216,4 @@ export async function moveJournal(factory:IDBFactory,vaultId:string):Promise<Jou
     }
     return {load:()=>transaction('readonly',s=>s.get(vaultId)),save:async j=>{await transaction('readwrite',s=>s.put(j,vaultId))},
         clear:async()=>{await transaction('readwrite',s=>s.delete(vaultId))}};
-}
-
-// Called from an existing foreground sync or dashboard action.
-export async function releaseMove(s:MoveStatus,send:(body:string)=>Promise<{phase?:string;more?:boolean;reclaimAt?:number}>) {
-    if(s.phase!=='waiting' || s.waiting.length)return;
-    for(;;){
-        const r=await send(JSON.stringify({op:'reclaim',generation:s.generation}));
-        if(!r.more)return r;
-    }
 }
