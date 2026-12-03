@@ -454,7 +454,22 @@ export class VaultClient {
             // through a marking path, flush() included.
             if(full){
                 if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.publish(item);return;
+                await this.publish(item);
+                // First-pass reconciliation: durable work loaded from disk starts
+                // unmarked, and a daily-limit publish exits at the status guard
+                // before the preparation site. Mirror the retire predicate here,
+                // one state read, so after any first pass the marks are exactly
+                // the items with durable pending work — in-session or loaded
+                // from disk. The settle's retirement visit below re-checks the
+                // items that were already marked before this pass.
+                const local=await this.sessions.get(item);
+                if(local){
+                    const after=await local.state();
+                    if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
+                        this.touchedItems.add(item);
+                    else this.touchedItems.delete(item);
+                }
+                return;
             }
             if(this.touchedItems.has(item))await this.publish(item);
         }));
@@ -538,8 +553,8 @@ export class VaultClient {
                 // happens inside a per-item serialize action, so marks and
                 // retires are totally ordered by the chain: a queued mutation's
                 // mark lands after a running answer's retire, never before it.
-                // Retirement is per-item, conditional, and in-chain — at the
-                // answer tail and at the settle point alike.
+                // Marks are reconciled with state at the answer tail, at the
+                // settle point, and at the first pass's completion alike.
                 const after=await local.state();
                 if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
                     this.touchedItems.delete(item);

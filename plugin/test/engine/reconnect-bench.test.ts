@@ -17,8 +17,11 @@ import type {VaultKeys} from "../../src/keys";
 //
 // BEFORE (baseline, commit 9fed067 — every sweep full, no gate, no size cache):
 //   full sweep:           keysScans 2003  stateTurnReads 14000 (7N)  sizePaused 6000 (3N)  puts 100  elapsed ~8.5 s
-// AFTER (sizePaused negative cache + touched-set gate + send/retire marking):
-//   first-sync (full):    keysScans 3     stateTurnReads 14000        sizePaused 2000        puts 100  elapsed ~3.4 s
+// AFTER (sizePaused negative cache + touched-set gate + send/retire marking +
+//        first-pass mark-or-retire reconciliation):
+//   first-sync (full):    keysScans 3     stateTurnReads 16000 (8N: publish plus
+//                                           one mark-or-retire state read per item)
+//                                           sizePaused 2000        puts 100  elapsed ~3.4 s
 //   reconnect-acked:       keysScans 3     stateTurnReads 0           sizePaused 0           puts 0    elapsed ~16 ms
 //   reconnect-pending:    keysScans 3     stateTurnReads 700 (7x100)  sizePaused 0           puts 100  elapsed ~136 ms
 //   no-ack reconnect (unacknowledged puts stay marked and re-send): 700 reads, puts 100.

@@ -1234,13 +1234,50 @@ test('a created item is marked before its first durable placement',async t=>{
     const v=client();
     t.after(async()=>{v.disconnect();await db.close()});
     // Prevent create's trailing flush from publishing: the mark must already
-    // exist when the placement itself becomes durable.
-    const flush=t.mock.method(v,'flush');
+    // exist when the placement itself becomes durable. The no-op implementation
+    // matters — a bare mock would call through to the real flush.
+    const flush=t.mock.method(v,'flush',async()=>{});
     const item=await v.create('created.md','note');
     assert.equal(flush.mock.callCount(),1);
     assert.equal(v['touchedItems'].has(item),true,'the mark lands with the placement, before any publish');
     const state=await (await v.item(item)).state();
     assert.equal(state.placement?.path,'created.md');
     assert.equal(state.placement?.deleted,false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a fresh client marks disk-loaded pending work at its first pass',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const item=id(),inc=id();
+    // Client A persists a pending offline edit, then closes.
+    await seedNote(client(),db,texts,item,inc,'fresh.md','saved text','saved text typed offline before closing');
+    // A fresh client B opens the same vault: the attempt is durable on disk and
+    // B's in-memory mark set starts empty.
+    const b=client();
+    t.after(async()=>{b.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    b.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await b.openKnown();
+    assert.equal(b['touchedItems'].has(item),false);
+    // B's first sweep runs at daily limit: nothing dispatches, but the first
+    // pass's mark-or-retire reconciliation must claim the disk-loaded work.
+    const passes=t.mock.method(b,'syncPass');
+    b['changeStatus']('connecting');
+    b['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await b.settled();
+    assert.equal(puts.length,0);
+    assert.equal(b['settledOnce'],true);
+    assert.equal(b['touchedItems'].has(item),true,'the first pass marks disk-loaded pending work');
+    // The gated sweep at synced publishes it; the acknowledgement retires.
+    b['changeStatus']('connecting');
+    b['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await b.settled();
+    assert.equal(puts.length,1);
+    await b['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await b.settled();
+    assert.equal(await (await b.item(item)).enqueue(),undefined);
+    assert.equal(b['touchedItems'].has(item),false);
     assert.deepEqual(problems,[]);
 });
