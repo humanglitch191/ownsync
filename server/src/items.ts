@@ -2,7 +2,7 @@ import type { RotationRef } from "./itemsCodec";
 import { CHUNK_OVERHEAD, MAX_CHUNK, MAX_ENVELOPE, MAX_MARK } from "./wire";
 import { CHUNK_GRACE, DAY, DELETED_DAYS, FILE_BYTES, HISTORY_BYTES, HISTORY_COUNT, WINDOW, expiredSnapshots, type Snapshot } from "./itemsHistory";
 
-import { snapshotPageCapacity, packRefs, unpackRefs, type Content, type Put, type Head, type PutAnswer, type VersionInfo } from "./itemsCodec";
+import { snapshotPageCapacity, packRefs, unpackRefs, type Content, type Put, type Head, type PutAnswer, type VersionInfo, type VersionKey } from "./itemsCodec";
 export { packRefs, unpackRefs, type Content, type Head, type ItemList, type Put, type PutAnswer, type VersionInfo, type VersionKey } from "./itemsCodec";
 export type RecoveryPolicy = boolean | (() => boolean);
 const recoveryEnabled = (policy: RecoveryPolicy) => typeof policy === "function" ? policy() : policy;
@@ -214,10 +214,11 @@ export class ItemStore {
 		return (v: {reason:string;rev:number;n:number}, saved: number) =>
 			!expiredVersion(v.reason, saved, now, recovery) || (!v.n && (pins ??= this.pinned(item, fromSeq, false).pins).has(v.rev));
 	}
-	versions(item: string, recovery: RecoveryPolicy) {
+	// The listing runs newest first (rev DESC, n DESC), so a cursor resumes strictly past the row that carried it.
+	versions(item: string, recovery: RecoveryPolicy, after?: VersionKey) {
 		const copies = this.versionRows(item);
 		const visible = this.visible(item, copies.at(-1)?.seq ?? 0, recovery);
-		return copies.filter(v => visible(v, v.at));
+		return copies.filter(v => visible(v, v.at) && (!after || v.rev < after.rev || (v.rev === after.rev && v.n < after.n)));
 	}
 	version(item: string, rev: number, n: number, recovery: RecoveryPolicy) {
 		if (!n) {

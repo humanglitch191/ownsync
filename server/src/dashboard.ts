@@ -12,6 +12,7 @@ import {
 } from "@simplewebauthn/server";
 import { COMMIT, REPO } from "./repo.generated";
 import { boundedBody } from "./wire";
+import { b64url, sha256 } from "../../protocol/ownsync.ts";
 
 // The integrator switches this on once automatic updates ship: the dashboard then says so.
 export const AUTO_UPDATE = true;
@@ -90,10 +91,7 @@ const LOST_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 const PURPOSE = { enrol: 1, login: 2, confirm: 3, add: 4 } as const;
 type Purpose = keyof typeof PURPOSE;
 
-const enc = new TextEncoder();
-const b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const unb64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-const sha256 = async (b: Uint8Array | string) => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof b === "string" ? enc.encode(b) : b));
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
 const json = (body: unknown, status = 200, headers: HeadersInit = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const fail = (status: number, error: string) => json({ error }, status);

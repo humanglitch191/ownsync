@@ -317,6 +317,7 @@ export default class OwnsyncPlugin extends Plugin {
 		if (this.namesRead !== receivedWhileReading || session !== this.session) return;
 		this.namesRead = undefined;
 		this.vaultSettings = vaultSettings(reply.settings);this.snapshotDue();
+		session.rememberWorkerVersion(typeof reply.worker === "string" && /^\d+\.\d+\.\d+$/.test(reply.worker) ? reply.worker : undefined);
 		const names = deviceNames(reply.names);
 		const left = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
 		const deviceListChanged = names.size !== this.deviceNames.size || left.size !== this.leftDevices.size ||
