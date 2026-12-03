@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,6 +24,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
+          cache: npm
+          cache-dependency-path: |
+            plugin/package-lock.json
+            server/package-lock.json
 
       - name: Root manifest.json and versions.json match plugin/manifest.json
         run: node scripts/sync-manifest.mjs && git diff --exit-code manifest.json versions.json
