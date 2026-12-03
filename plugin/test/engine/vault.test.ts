@@ -246,7 +246,7 @@ test("a legacy bare-Head quarantine record parses conservatively and needs two m
     await db.close();
 });
 
-test("two incarnations of one item id misroute the open session and seed a poison refusal head",async t=>{
+test("a second incarnation of one item id opens its own session and a mismatched refused head stays out of the inbox",async t=>{
     const {db,texts,problems,client}=gateRig();
     const v=client();
     t.after(async()=>{void db.close()});
@@ -266,7 +266,8 @@ test("two incarnations of one item id misroute the open session and seed a poiso
     const openState=await opened.state();
     assert.equal(openState.base.incarnation,incA);
     assert.equal(openState.base.rev,1);
-    // The server refuses A's pending put and attaches incarnation B's current head.
+    // The server refuses A's pending put and attaches incarnation B's current head:
+    // the head must not seed an inbox row this session can never apply.
     const rowA="item/"+JSON.stringify([v.codec.vault,item,incA]);
     const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
     const op=stored!.attempts![0]!.put.op;
@@ -280,22 +281,30 @@ test("two incarnations of one item id misroute the open session and seed a poiso
     const refusal=await seal(6,"B refusal head",20);
     await v["receive"]({t:"refused",op,reason:"rev",head:refusal});
     await v.settled();
-    // The head is seeded into the inbox before the session's incarnation check throws: a poison row.
-    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[v["inbox"](refusal)]);
-    assert.ok(problems.some(p=>p.includes("mismatched item header")));
-    // An ordinary delivery for incarnation B, higher-rev than the stored A row, misroutes the same way.
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    assert.deepEqual(problems,["Error: Unsupported or mismatched item header"]);
+    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
+    assert.deepEqual((await record()).head,refusal,"the sealed head is kept for review, never silently dropped");
+    assert.equal((await record()).failures,1);
+    // A frame for incarnation B, higher-rev than the stored A row, applies in B's own session.
+    // The host file now shows B's base text, as it would after the replay that seeded the row.
+    texts.set(item,"B text");
     const frame=await seal(6,"B frame",30);
     await v["receive"]({t:"item",...frame});
-    await v["drain"](item);
-    const mismatched=()=>problems.filter(p=>p.includes("mismatched item header")).length;
-    assert.equal(mismatched(),3,"the refusal and both deliveries routed to incarnation A's session");
-    assert.equal(texts.get(item),"A pending edit","the newer incarnation never applied");
-    assert.equal((await db.keys(v["prefix"]+"in/")).length,2);
-    // Plan 011's mitigation: three honest cycles quarantine the unappliable rows — recoverable, not permanent.
-    await v["changeStatus"]("connecting");await v["drain"](item);
-    await v["changeStatus"]("connecting");await v["drain"](item);
+    await v.flush(item);
     assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
-    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:20},{item,seq:30}]);
+    assert.equal(texts.get(item),"B frame","the newer incarnation applied");
+    assert.deepEqual(problems,["Error: Unsupported or mismatched item header"]);
+    // The item-id lookup now resolves to the incarnation the delivery opened,
+    // and incarnation A's row keeps its own pending work untouched.
+    const current=await v.item(item);
+    const currentState=await current.state();
+    assert.equal(currentState.base.incarnation,incB);
+    assert.equal(currentState.base.rev,6);
+    const rowAAfter=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.equal(rowAAfter!.attempts!.length,1);
+    // The refused head remains recoverable from its quarantine record.
+    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:20}]);
     assert.equal((await v.recoverUnreadable(item,20)).content,"B refusal head");
 });
 
@@ -377,7 +386,8 @@ test('confirmed local attachment pieces retire only after exact file readback',a
         const local=await LocalItem.open(db,{device:'writer',initialBase:base,link:c['link'],
             adapter:{sample:()=>({value:ref,generation:0,diskGeneration:0}),install:()=>'installed',prepare(){},alternatePath:()=>''},
             merge:(_,a)=>({value:a,hunks:[]})},ref);
-        c['sessions'].set(item,Promise.resolve(local));
+        c['sessions'].set(item+"/"+base.incarnation,Promise.resolve(local));
+        c['current'].set(item,item+"/"+base.incarnation);
         const pieces=()=>db.keys(c['prefix']+'chunk/');
         assert.equal((await pieces()).length,1);
         disk=Uint8Array.of(3,2,1);assert.equal(await c.attachmentWritten(item,ref),false);
@@ -583,7 +593,8 @@ for (const dirty of [false, true]) test("typing Restore holds the replaced head 
         alternatePath:()=>assert.fail("unexpected rename")};
     const local = await LocalItem.open(db,{device:"writer",initialBase:head,link:c["link"],adapter:port,
         merge:()=>assert.fail("guarded replacement must not merge")},disk);
-    c["sessions"].set(item,Promise.resolve(local));
+    c["sessions"].set(item+"/"+head.incarnation,Promise.resolve(local));
+    c["current"].set(item,item+"/"+head.incarnation);
     if (dirty) { editor += "!"; generation++; }
     const reviewed = port.sample(), source = dirty ? head.rev-1 : head.rev;
     const [offer] = await drafts.offers(async()=>[{open:()=>read(source)}]);
@@ -879,7 +890,8 @@ test("a transient empty editor during same-text catch-up does not strand the pro
     const local=await LocalItem.open(db,{
         device:"right",initialBase:base,link:c["link"],adapter:port,merge:()=>assert.fail("unexpected merge"),
     },mine);
-    c["sessions"].set(item,Promise.resolve(local));
+    c["sessions"].set(item+"/"+base.incarnation,Promise.resolve(local));
+    c["current"].set(item,item+"/"+base.incarnation);
     c["status"]="synced";
     c.connection.send=frame=>{
         assert.equal(frame.t,"put");
