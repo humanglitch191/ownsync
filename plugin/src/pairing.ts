@@ -5,7 +5,6 @@
 
 import { type App, Modal, Setting, requestUrl } from "obsidian";
 import { say } from "./notice";
-import * as QRCode from "qrcode";
 import { hex, openFromPairing, pairingRoom, randomBytes, sealForPairing, unhex, unpackPairing } from "../../protocol/ownsync";
 import type { VaultKeys } from "./keys";
 import { shortId } from "./keys";
@@ -166,7 +165,7 @@ class PairDeviceModal extends Modal {
 
 	onOpen(): void {
 		this.keys.addEventListener("membership", this.showJoin);
-		this.showCode();
+		void this.showCode();
 	}
 
 	onClose(): void {
@@ -174,7 +173,7 @@ class PairDeviceModal extends Modal {
 		this.contentEl.empty();
 	}
 
-	private showCode(): void {
+	private async showCode(): Promise<void> {
 		this.titleEl.setText("Add a device");
 		const el = this.contentEl;
 		el.empty();
@@ -182,6 +181,7 @@ class PairDeviceModal extends Modal {
 		const qr = el.createDiv({ cls: "ownsync-qr" });
 		const canvas = qr.createEl("canvas");
 		canvas.setAttr("aria-label", "One-time pairing code");
+		const QRCode = await import("qrcode");
 		void QRCode.toCanvas(canvas, pairPage(this.link), { width: 220, margin: 2 }).catch(() => canvas.replaceWith(createEl("p", { text: "Could not draw the QR code; use the link instead." })));
 		const copy = el.createDiv({ cls: "ownsync-center" }).createEl("button", { text: "Copy link", cls: "mod-cta" });
 		copy.addEventListener("click", () => {
@@ -206,7 +206,7 @@ class PairDeviceModal extends Modal {
 				this.link = link;
 				this.expires = Date.now() + CODE_MS;
 				this.known = new Set(this.members());
-				this.showCode();
+				await this.showCode();
 			} catch (err) { say(String(err), 6000); }
 			finally { button.disabled = false; }
 		});
