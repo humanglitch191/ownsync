@@ -22,7 +22,10 @@ test("a shipped vault survives interruption at each move boundary, refusal, canc
 		const batch = { op: "stage", generation: first.generation, batch: 0, holder, notes: [{ ...note(1), chunks: [id(0, 64)] }] };
 		assert.equal((await h.call(batch)).error, "daily reserve");
 		peer = await h.open();
-		assert.equal((await peer.send({ t: "publish", doc, id: 2, envelope: Uint8Array.of(43) }, "ack")).seq, 2);
+		// Legacy writes are refused now (plan 023 Phase 1): the contender's entry is seeded straight into
+		// storage below, and the open legacy socket is told to update instead of acknowledged.
+		await assert.rejects(peer.send({ t: "publish", doc, id: 2, envelope: Uint8Array.of(43) }, "ack"), /closed 4005/);
+		assert.deepEqual(await h.meter({ sql: `INSERT INTO entries VALUES(2, unhex('${Buffer.from(doc).toString("hex")}'), 0, x'2b')` }), []);
 		peer.ws.close(1000);
 		await h.meter({ now: Date.UTC(2026, 1, 2) });
 		await restart();
@@ -152,28 +155,6 @@ test("two moving vaults share the remaining daily budget, and a changed membersh
 		await peer.send({ t: "append", number: 0, blob: Uint8Array.of(1), recovery: new Uint8Array() }, "records");
 		const status = await h.call({ op: "status" }, a);
 		assert.equal((await h.call({ ...status, op: "freeze", holder: id(5, 64) }, a)).error, "claim or batch");
-		peer.ws.close(1000);
-	} finally { await h.close(); }
-});
-test("a delta over reserve reopens legacy writes and fences the old frozen request", async () => {
-	const h = await harness();
-	try {
-		await h.restart();
-		const p = await h.call({ op: "status" }), holder = id(4, 64);
-		const { generation } = await h.call({ ...p, op: "claim", epoch: 0, members: [], holder, clean: true });
-		const request = { ...p, holder, generation, batch: 0 };
-		assert.equal((await h.call({ ...request, op: "freeze" })).phase, "frozen");
-		await h.meter({ spend: 75_000 });
-		assert.equal((await h.call({ ...request, op: "stage", notes: [note(1)] })).error, "daily reserve");
-		await h.meter({ now: Date.UTC(2026, 1, 2) });
-		assert.equal((await h.call({ ...request, op: "publish", count: 0, clean: true })).error, "claim or batch");
-		const next = { ...request, batch: (await h.call({ op: "status" })).batch };
-		assert.equal((await h.call({ ...next, op: "freeze" })).phase, "frozen");
-		await h.meter({ spend: 75_000 });
-		assert.equal((await h.call({ ...next, op: "publish", count: 0, clean: true })).error, "daily reserve");
-		assert.equal((await h.call({ op: "status" })).phase, "stage");
-		const peer = await h.open();
-		await peer.send({ t: "publish", id: 1, doc: new Uint8Array(16), envelope: Uint8Array.of(44) }, "ack");
 		peer.ws.close(1000);
 	} finally { await h.close(); }
 });

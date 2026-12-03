@@ -194,21 +194,36 @@ test("an engine-capable connection gets 4005 on a legacy vault and leaves its ma
 	const keys=await fresh(crypto.randomUUID());
 	const token=await keys.token(), owner=Buffer.from(await claim(host),"hex");
 	const url=host.replace("http","ws")+"/vault/"+Buffer.from(keys.vaultId).toString("hex");
+	const directory=join(dev.persistDir,"v3/do/ownsync-Vault");
+	const before=new Set(existsSync(directory)?readdirSync(directory):[]);
 	const ws=new WebSocket(url);
 	t.after(()=>ws.close());
 	ws.binaryType="arraybuffer";
-	const answer=()=>new Promise<Uint8Array>(resolve=>ws.onmessage=e=>resolve(new Uint8Array(e.data)));
 	await new Promise<void>(resolve=>ws.onopen=()=>resolve());
-	const first=answer();
+	const closed=new Promise<number>(resolve=>ws.addEventListener("close",e=>resolve((e as CloseEvent).code),{once:true}));
+	const {decodeServer,CLOSE}=await import("../src/wire.ts");
 	ws.send(encodeClient({t:"hello",token,owner}));
+	// A legacy write is refused now (plan 023): the update-needed close instead of an ack.
 	ws.send(encodeClient({t:"publish",id:1,doc:new Uint8Array(16),envelope:sealed(6)}));
-	const {decodeServer}=await import("../src/wire.ts");
-	assert.deepEqual(decodeServer(await first),{t:"ack",id:1,seq:1});
+	assert.equal(await closed,CLOSE.updateNeeded);
 	assert.deepEqual((await fetchRecords(host,keys.vaultId)).records,[]);
 	const b=device(t,keys);
 	await until(()=>b.states.at(-1)==="update needed","4005 on legacy vault");
-	const next=answer();
-	ws.send(encodeClient({t:"subscribe",after:0}));
+	// The refused write stored nothing: the entry the read-back checks is a fixture, seeded straight
+	// into the vault's own database the way the server suite seeds one (nothing legacy writes it).
+	const file=readdirSync(directory).find(f=>!before.has(f)&&/^[a-f0-9]{64}\.sqlite$/.test(f));
+	assert.ok(file);
+	const db=new DatabaseSync(join(directory,file!));
+	t.after(()=>db.close());
+	db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (1, ?, 0, ?)").run(new Uint8Array(16),sealed(6));
+	const reader=new WebSocket(url);
+	t.after(()=>reader.close());
+	reader.binaryType="arraybuffer";
+	const read=()=>new Promise<Uint8Array>(resolve=>reader.onmessage=e=>resolve(new Uint8Array(e.data)));
+	await new Promise<void>(resolve=>reader.onopen=()=>resolve());
+	const next=read();
+	reader.send(encodeClient({t:"hello",token}));
+	reader.send(encodeClient({t:"subscribe",after:0}));
 	const row=decodeServer(await next);
 	assert.ok(row.t==="entry"); assert.deepEqual(row.envelope,sealed(6));
 });
