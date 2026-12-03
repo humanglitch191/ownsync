@@ -32,10 +32,10 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | PHASE 1 DONE (a3a6958..e738109; 18 write frames closed with the refuseUpdate path on all vaults; every reading half of the retired paths covered by seeded kept-frame tests; Phase 2 + 024 deferred one release per the ruling) |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | 023 Phase 2 (deferred one release by the Option A ruling) | BLOCKED (ruling: deletion follows Phase 1 being live for a release cycle; the frames are already gated closed by 023 Phase 1) |
-| 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
+| 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | IN PROGRESS (bundled with 028; Readers deliberately not consolidated) |
 | 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | IN PROGRESS |
 | 027 | Remove keys.remove()/nextRecovery | P2 | M | — | DONE (482632b+9d9a5fb; one two-rotation test case deleted, named in the commit) |
-| 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4) | TODO |
+| 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4 — satisfied) | IN PROGRESS (bundled with 025) |
 | 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | DONE (bc96efd+e0caf9a; real-Worker move test with sensitivity check; fixture extended at runtime only) |
 | 030 | Protocol vectors + shared items harness | P3 | S–M | — | DONE (db36cc0+090ff17; vectors.json 4.2 MB from padded multi-part pins — git compresses the fill; itemsConnection held out legitimately) |
 | 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | TODO |
