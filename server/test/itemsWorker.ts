@@ -1,7 +1,14 @@
 // The test endpoint substitutes an admitted session and a controllable Worker clock.
 import { DurableObject } from "cloudflare:workers";
 import { ItemStore } from "../src/items";
-import { dispatchItemFrame, encodeItemServer, requireItemEngine, sendToOtherDevices } from "../src/itemsWire";
+import { CLOSE } from "../src/wire";
+import { dispatchItemFrame, encodeItemServer, itemEngineOffered, sendToOtherDevices } from "../src/itemsWire";
+// The production gate lives in index.ts's fetch; this test double keeps the frame-level check to itself.
+function requireItemEngine(engineVault: boolean, r: Request, ws: WebSocket) {
+	if (!engineVault || itemEngineOffered(r)) return true;
+	ws.close(CLOSE.updateNeeded, "Update needed");
+	return false;
+}
 export { Owner, Pairing } from "../src/index";
 type Env = { VAULT: DurableObjectNamespace<Vault> };
 export class Vault extends DurableObject<Env> {

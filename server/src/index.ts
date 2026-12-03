@@ -1555,8 +1555,7 @@ function newer(version: string, than: string): boolean {
  * When the calendar period holding `now` began in time zone `zone` (an IANA name; throws if unknown): local midnight
  * on the first of its month, quarter (`months` 3), half-year (6) or year (12). Clean up only touches what came before.
  */
-export function periodStart(now: number, zone: string, months: 1 | 3 | 6 | 12): number {
-	const format = new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" });
+function periodStart(now: number, zone: string, months: 1 | 3 | 6 | 12): number {	const format = new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" });
 	// An instant's wall-clock time in the zone, written as if it were UTC.
 	const wall = (t: number) => {
 		const p = Object.fromEntries(format.formatToParts(t).map((x) => [x.type, Number(x.value)]));
@@ -1572,7 +1571,7 @@ export function periodStart(now: number, zone: string, months: 1 | 3 | 6 | 12): 
 const DASHBOARD_CODE_MS = 60 * 60 * 1000, MAX_CODES = 20;
 
 /** Whose tries these are: an IPv4 address, or an IPv6 /64 (one machine often has a whole /64, or more). */
-export function network(ip: string | null): string {
+function network(ip: string | null): string {
 	if (!ip) return "unknown"; // Cloudflare always sets it; never trust a header a client can set instead
 	if (!ip.includes(":")) return ip;
 	if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1); // IPv4-mapped
