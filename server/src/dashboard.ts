@@ -11,6 +11,7 @@ import {
 	verifyRegistrationResponse,
 } from "@simplewebauthn/server";
 import { COMMIT, REPO } from "./repo.generated";
+import { boundedBody } from "./wire";
 
 // The integrator switches this on once automatic updates ship: the dashboard then says so.
 export const AUTO_UPDATE = true;
@@ -155,9 +156,10 @@ export class Dashboard {
 			return session ? json(await this.overview(session, site!)) : fail(401, "signed out");
 		}
 		if (req.method !== "POST") return fail(405, "method not allowed");
-		const length = Number(req.headers.get("content-length") ?? 0);
-		if (length > 64 * 1024) return fail(413, "too large");
-		const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+		const bytes = await boundedBody(req, 64 * 1024);
+		if (bytes.length > 64 * 1024) return fail(413, "too large");
+		let body: Record<string, unknown>;
+		try { body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>; } catch { body = {}; }
 		const origin = req.headers.get("origin");
 
 		// Adding the first passkey, with a token the setup key gave. A new setup key replaces every passkey: whoever
