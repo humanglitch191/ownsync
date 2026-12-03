@@ -159,6 +159,27 @@ test("two moving vaults share the remaining daily budget, and a changed membersh
 	} finally { await h.close(); }
 });
 
+test("a spent reserve fences a frozen request for the day; a fresh claim takes the move over", async () => {
+	const h = await harness();
+	try {
+		await h.restart();
+		const p = await h.call({ op: "status" }), holder = id(4, 64);
+		const { generation } = await h.call({ ...p, op: "claim", epoch: 0, members: [], holder, clean: true });
+		const request = { ...p, holder, generation, batch: 0 };
+		assert.equal((await h.call({ ...request, op: "freeze" })).phase, "frozen");
+		await h.meter({ spend: 75_000 });
+		assert.equal((await h.call({ ...request, op: "stage", notes: [note(1)] })).error, "daily reserve");
+		// The day turns: the stale frozen request is fenced, and a fresh claim's request freezes instead.
+		await h.meter({ now: Date.UTC(2026, 1, 2) });
+		assert.equal((await h.call({ ...request, op: "publish", count: 0, clean: true })).error, "claim or batch");
+		const next = { ...request, batch: (await h.call({ op: "status" })).batch };
+		assert.equal((await h.call({ ...next, op: "freeze" })).phase, "frozen");
+		await h.meter({ spend: 75_000 });
+		assert.equal((await h.call({ ...next, op: "publish", count: 0, clean: true })).error, "daily reserve");
+		assert.equal((await h.call({ op: "status" })).phase, "stage");
+	} finally { await h.close(); }
+});
+
 test("publication age alone cannot retire a waiting device's cutover", async () => {
 	const h = await harness({ fixture: "saved" });
 	try {

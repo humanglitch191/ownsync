@@ -714,8 +714,10 @@ export class Vault extends DurableObject<Env> {
 			// moveReader already is. LEGACY_SESSION_FRAMES is every legacy frame the current plugin still
 			// sends (hello, fetch, append, rotate, and the import reader's table/since/subscribe/get) plus
 			// the device report, which books a device like the /names and /leave reports do. Every other
-			// frame is a pre-engine write, and closes with the same update-needed close engine vaults
-			// deliver — the device bookkeeping and update_needed marking included.
+			// frame is a pre-engine write, and is refused exactly as this legacy path already refused
+			// migrated and multipart stragglers: refuseUpdate's 4005 "update needed" close, with its
+			// device bookkeeping and update_needed marking. (The engine vault's own hello-mismatch close is
+			// a different, bookkeeping-free path; this is the legacy one, unchanged.)
 			if (!LEGACY_SESSION_FRAMES.includes(f.t)) return this.refuseUpdate(ws);
 			if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 			if (f.t === "table") {

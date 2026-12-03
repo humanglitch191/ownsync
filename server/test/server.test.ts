@@ -199,9 +199,8 @@ test("a legacy snapshot closes update-needed; a catch-up behind it stays empty",
 
 test("catch-up comes in pages and still delivers everything in order", async () => {
 	// Legacy writes are refused now (plan 023 Phase 1), so the pageful of entries is a fixture: rows go
-	// straight into the vault's own database, as the lease and retention tests already do for snapshots.
-	// `head` is the Worker's in-memory counter, read before the fixture existed, so only the pages and
-	// their contents — both straight from the database — are asserted.
+	// straight into the vault's own database, as the lease and retention tests already do for snapshots,
+	// and the Worker's object is evicted so the next connection re-reads the stored head.
 	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
 	const existing = new Set(readdirSync(directory));
 	const v = vault(), tok = token();
@@ -214,25 +213,41 @@ test("catch-up comes in pages and still delivers everything in order", async () 
 	const N = 950, insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, 0, ?)");
 	for (let i = 1; i <= N; i++) insert.run(i, doc(i % 7), bytes(`e${i}`));
 	db.close();
+	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
 	const b = await connect(v, tok);
-	const { got, pages } = await b.catchUp(0);
+	const { got, head, pages } = await b.catchUp(0);
+	assert.equal(head, N); // the terminal head, from the stored state the fresh object loaded
 	assert.equal(pages, 3);
 	assert.deepEqual(got.map((g) => g.split(":")[0]), Array.from({ length: N }, (_, i) => String(i + 1)));
+	assert.equal(got[0], "1:1:u:e1"); // seq:doc:envelope, on the first page
+	assert.equal(got[N - 1], `${N}:${N % 7}:u:e${N}`); // ...and on the last
 	b.ws.close();
 });
 
-test("attachment chunks: a legacy put closes update-needed, and a kept get says missing", async () => {
+test("a legacy put closes update-needed; a kept get serves a seeded chunk and says missing", async () => {
+	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
+	const existing = new Set(readdirSync(directory));
 	const v = vault(), tok = token();
 	const a = await connect(v, tok), b = await connect(v, tok);
 	await b.catchUp(0);
 	a.send({ t: "put", name: name(1), envelope: bytes("chunk") });
 	assert.equal(await a.closed, CLOSE.updateNeeded);
-	b.send({ t: "get", name: name(1) });
-	assert.deepEqual(await b.next(), { t: "missing", name: name(1) });
 	// The gate runs before the put handler's own size policy: an oversized write is a refused write.
 	const fat = await connect(v, tok);
 	fat.send({ t: "put", name: name(3), envelope: new Uint8Array(1024 * 1024 + 65) });
 	assert.equal(await fat.closed, CLOSE.updateNeeded);
+	// The chunk that IS served was seeded, as nothing legacy writes it any more.
+	const [file] = readdirSync(directory).filter((file) => /^[0-9a-f]{64}\.sqlite$/.test(file) && !existing.has(file));
+	assert.ok(file);
+	const db = new DatabaseSync(join(directory, file));
+	db.prepare("INSERT INTO chunks (name, envelope, uploaded_at) VALUES (?, ?, ?)").run(name(1), bytes("served bytes"), Date.now());
+	db.close();
+	b.send({ t: "get", name: name(1) });
+	assert.deepEqual(await b.next(), { t: "chunk", name: name(1), envelope: bytes("served bytes") });
+	b.send({ t: "get", name: name(2) });
+	assert.deepEqual(await b.next(), { t: "missing", name: name(2) });
+	// Chunks are not entries: a catch-up doesn't carry them.
+	assert.deepEqual((await b.catchUp(0)).got, []);
 	const stranger = await connect(vault(), token()); // another vault's devices see nothing of this one
 	stranger.send({ t: "get", name: name(1) });
 	assert.deepEqual(await stranger.next(), { t: "missing", name: name(1) });
@@ -769,6 +784,30 @@ test("the snapshot list names snapshots removed in the last 30 days", async () =
 	}
 });
 
+test("a seeded snapshot serves the kept HTTP read route, and an incomplete one does not", async () => {
+	// Legacy uploads are refused now (plan 023 Phase 1), so the snapshot this reads is a fixture, seeded
+	// straight into the vault's database the way the retention tests seed theirs; the read route is live.
+	const { v, tok, a, db } = await snapshotVaultWithDb();
+	try {
+		const id = doc(1);
+		const day = Math.floor(Date.now() / 86_400_000);
+		db.prepare("INSERT INTO snapshots (snapshot, day, at, epoch, parts, received, size) VALUES (?, ?, ?, 0, 2, 2, 9)").run(id, day, Date.now());
+		const part = db.prepare("INSERT INTO snapshot_parts (snapshot, part, count, day, at, size, envelope) VALUES (?, ?, 2, ?, ?, ?, ?)");
+		part.run(id, 0, day, Date.now(), 4, bytes("AAAA"));
+		part.run(id, 1, day, Date.now(), 5, bytes("BBBBB"));
+		const got = await snapshotPost(v, "snapshot/get", tok, id);
+		assert.equal(got.status, 200);
+		assert.equal(got.headers.get("content-type"), "application/octet-stream");
+		assert.deepEqual([...new Uint8Array(await got.arrayBuffer())], [0, 0, 0, 0, 0, 4, ...bytes("AAAA"), 0, 1, 0, 0, 0, 5, ...bytes("BBBBB")]);
+		// One whose received count says a part is still missing is not served.
+		db.prepare("INSERT INTO snapshots (snapshot, day, at, epoch, parts, received, size) VALUES (?, ?, ?, 0, 1, 0, 4)").run(doc(2), day - 1, Date.now());
+		assert.equal((await snapshotPost(v, "snapshot/get", tok, doc(2))).status, 404);
+	} finally {
+		db.close();
+		a.ws.close();
+	}
+});
+
 test("a snapshot part prunes old complete rows for space or is refused without erasing uploads", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
 	try {
@@ -827,6 +866,7 @@ test("vault snapshot retention keeps daily and ISO-weekly representatives and tr
 // --- version-scoped chunks and Clean up (DESIGN.md section 10) ---
 
 const cleanupPost = (v: string, body: unknown) => fetch(`http://localhost:${PORT}/test-cleanup/${v}`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.json() as Promise<{ removed?: number; more?: boolean; error?: string }>);
+const cleanupSizes = (v: string) => fetch(`http://localhost:${PORT}/test-cleanup/${v}/sizes`).then((r) => r.json() as Promise<{ at: number; old: number; deleted: number }[]>);
 
 test("vput: a legacy session's scoped chunk upload closes update-needed, claiming nothing", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
@@ -849,16 +889,36 @@ test("vput: a legacy session's scoped chunk upload closes update-needed, claimin
 	}
 });
 
-test("Clean up refuses future ranges and bad zones; a legacy mark frame closes update-needed", async () => {
+test("Clean up removes a seeded past-retired version's chunks, a bound at a time; bad ranges and zones refused", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
 	try {
 		// Pre-engine retirement reports are refused before any version is touched.
 		a.send({ t: "mark", id: 2, flags: 2, tags: [name(101)] });
 		assert.equal(await a.closed, CLOSE.updateNeeded);
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM versions").get()!.n, 0);
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM lists").get()!.n, 0);
+		// The state the dashboard's Clean up works on is a fixture now (plan 023 closed the frames that
+		// wrote it): a confirmed list, and versions retired in the past. A is retired, B retired and
+		// deleted, C current, plus an old-style chunk nobody's.
+		const year = new Date().getUTCFullYear() - 1, at = (month: number, day = 1) => Date.UTC(year, month, day);
+		db.prepare("INSERT INTO lists (device, at) VALUES ('ABCD0001', ?)").run(Date.now());
+		const version = db.prepare("INSERT INTO versions (tag, retired_at, deleted) VALUES (?, ?, ?)");
+		const claim = db.prepare("INSERT INTO version_chunks (name, tag) VALUES (?, ?)");
+		const chunk = db.prepare("INSERT INTO chunks (name, envelope, uploaded_at) VALUES (?, ?, ?)");
+		version.run(name(101), at(0, 15), 0);
+		claim.run(name(11), name(101)); claim.run(name(12), name(101));
+		chunk.run(name(11), bytes("A, part one"), at(0, 15)); chunk.run(name(12), bytes("A, part two"), at(0, 15));
+		version.run(name(102), at(1, 10), 1);
+		claim.run(name(21), name(102));
+		chunk.run(name(21), bytes("B is deleted"), at(1, 10));
+		version.run(name(103), null, 0);
+		claim.run(name(31), name(103));
+		chunk.run(name(31), bytes("C is current"), Date.now());
+		chunk.run(name(1), bytes("old-style"), Date.now());
+		assert.deepEqual(await cleanupSizes(v), [
+			{ at: at(0, 15), old: "A, part one".length + "A, part two".length, deleted: 0 },
+			{ at: at(1, 10), old: 0, deleted: "B is deleted".length },
+		]);
 		// Only ranges that end by the start of the current period, on the Worker's clock, in the browser's time zone.
-		const year = new Date().getUTCFullYear() - 1;
 		const lastYear = [Date.UTC(year, 0, 1), Date.UTC(year + 1, 0, 1)];
 		const refused = { error: "Only past periods can be cleaned up." };
 		assert.deepEqual(await cleanupPost(v, { ranges: [[Date.UTC(year, 0, 1), Date.now() + 86_400_000]], zone: "UTC", months: 1 }), refused);
@@ -866,7 +926,16 @@ test("Clean up refuses future ranges and bad zones; a legacy mark frame closes u
 		assert.deepEqual(await cleanupPost(v, { ranges: [lastYear], zone: "Pacific/Kiritimati", months: 12 }), refused); // its year began 14 hours earlier
 		assert.deepEqual(await cleanupPost(v, { ranges: [lastYear], zone: "Not/AZone", months: 12 }), { error: "bad time zone" });
 		assert.deepEqual(await cleanupPost(v, { ranges: [], zone: "UTC", months: 12 }), refused);
-		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks").get()!.n, 0);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks").get()!.n, 5);
+		// A bounded amount a request: one of A's two chunks goes, and `more` says ask again.
+		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), at(2, 1)]], zone: "UTC", months: 12, limit: 1 }), { removed: 1, more: true });
+		const halfGone = db.prepare("SELECT name FROM chunks WHERE name IN (?, ?)").all(name(11), name(12));
+		assert.equal(halfGone.length, 1, "one of A's two chunks went");
+		// The rest of last year: what remained of A goes, and B's; C is current, the old-style chunk nobody's.
+		assert.deepEqual(await cleanupPost(v, { ranges: [[at(0, 1), at(2, 1)]], zone: "UTC", months: 12 }), { removed: 2, more: false });
+		const left = db.prepare("SELECT name FROM chunks").all().map((r) => Buffer.from(r.name as Uint8Array)[0]).sort((x, y) => x! - y!);
+		assert.deepEqual(left, [1, 31]);
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM version_chunks").get()!.n, 4, "the claims stay: that is how a missing chunk is known later");
 	} finally {
 		db.close();
 	}
@@ -1192,6 +1261,53 @@ test("a legacy del closes update-needed; since on an unmigrated vault still want
 		assert.equal(await reader.closed, CLOSE.badMessage); // the vault never migrated: no attachment table
 		reader.ws.close();
 	} finally { db.close(); legacy.ws.close(); peer.ws.close(); }
+});
+
+test("since pages a seeded migrated table and resumes after the reader changes a row between pages", async () => {
+	// The table's rows are a fixture now (plan 023 closed the CAS writes that made them), and the
+	// migrated marker is seeded before the Worker's object is evicted, so the next construction reads
+	// it back: a vault moved to the attachment-table era, serving the kept `since` reader.
+	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
+	const existing = new Set(readdirSync(directory));
+	const v = vault(), tok = token();
+	const creator = await connect(v, tok);
+	await creator.catchUp(0);
+	creator.ws.close();
+	const [file] = readdirSync(directory).filter((f) => /^[0-9a-f]{64}\.sqlite$/.test(f) && !existing.has(f));
+	assert.ok(file);
+	const db = new DatabaseSync(join(directory, file));
+	db.exec("INSERT INTO settings (key, value) VALUES ('attachmentTable', 1)");
+	const ins = db.prepare("INSERT INTO attachments(file, version, pathkey, record, deleted, seq) VALUES (?, ?, ?, ?, NULL, ?)");
+	const key = (i: number) => { const id = doc(0); new DataView(id.buffer).setUint32(0, i); return id; };
+	const count = 402;
+	for (let i = 1; i <= count; i++) {
+		const pathkey = name(0);
+		new DataView(pathkey.buffer).setUint32(0, i);
+		ins.run(key(i), name(1), pathkey, bytes("sealed"), i);
+	}
+	db.close();
+	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
+	const peer = await tablePeer(v, tok, true);
+	try {
+		peer.send({ t: "since", after: 0 });
+		let last = 0;
+		for (;;) {
+			const f = await peer.next();
+			if (f.t === "tableMore") { assert.equal(f.seq, last); break; }
+			assert.equal(f.t, "row"); if (f.t === "row") assert.equal(f.row.seq, ++last);
+		}
+		// The reader changes a row between pages: the deletion the CAS write would have staged, seeded
+		// as the same new-seq row it produced, on the file the first page already delivered.
+		const db2 = new DatabaseSync(join(directory, file));
+		db2.prepare("UPDATE attachments SET deleted = ?, record = ?, seq = ? WHERE file = ?").run(Date.now(), bytes("sealed deletion"), count + 1, key(1));
+		db2.close();
+		peer.send({ t: "since", after: last });
+		for (let i = last + 1; i <= count + 1; i++) {
+			const f = await peer.next();
+			assert.equal(f.t === "row" && f.row.seq, i);
+		}
+		assert.deepEqual(await peer.next(), { t: "tableSynced", seq: count + 1 });
+	} finally { peer.ws.close(); }
 });
 
 
