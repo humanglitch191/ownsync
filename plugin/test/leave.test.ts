@@ -24,8 +24,8 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
     const prepared = await VaultKeys.prepare(vaultId, new Map([[0, new Uint8Array(32).fill(7)]]), {});
     const prefix = engine + ':' + hex(prepared.state.me.id);
     const snapshot = 'ownsync-snapshot-day-' + hex(await vaultIdOf(vaultId)) + '-' + hex(prepared.state.me.id);
-    const secrets = new Map([[ringId, prepared.ring]]);
-    const local = new Map<string, unknown>([[snapshot, 'today'], [dismissal, true], ['ownsync-owner-code', 'owner']]);
+    const secrets = new Map<string, unknown>([[ringId, prepared.ring], ['ownsync-owner-code', 'owner']]);
+    const local = new Map<string, unknown>([[snapshot, 'today'], [dismissal, true]]);
     let interrupted = false;
     function boundary(name: string) {
         if (name === cut && !interrupted) {
@@ -47,7 +47,7 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
             secretStorage: {
                 getSecret: (id: string) => secrets.get(id),
                 setSecret(id: string, value: string) {
-                    boundary(id === ringId ? 'ring' : 'proof');
+                    boundary(id === ringId ? 'ring' : id === 'ownsync-owner-code' ? 'owner' : 'proof');
                     secrets.set(id, value);
                 },
             },
@@ -79,6 +79,7 @@ test('Leave finishes after interruption at each persistent cleanup boundary', as
             assert.equal(plugin.settings.createdHere, '');
             assert.equal(plugin.settings.host, host);
             assert.equal(secrets.get(ringId), '');
+            assert.equal(secrets.get('ownsync-owner-code'), '');
             assert.equal(JSON.parse(secrets.get(proofId)!).length, 1);
             assert.equal(local.size, 0);
             assert.deepEqual((await db.databases()).map(entry => entry.name), ['ownsync-history-installation']);
@@ -91,8 +92,9 @@ test('Leave still refuses a released identity without an engine identity', async
     assert.equal(await plugin.legacyLeave(vaultId), 'unfinished');
     await assert.rejects(plugin.leave(), /Finish the move, then leave/);
     assert.ok(secrets.get(ringId));
+    assert.equal(secrets.get('ownsync-owner-code'), 'owner');
     assert.equal(plugin.settings.vaultId, vaultId);
-    assert.equal(local.size, 3);
+    assert.equal(local.size, 2);
     assert.deepEqual((await db.databases()).map(entry => entry.name), [legacy, 'ownsync-history-installation']);
 });
 
@@ -129,7 +131,7 @@ test('a noncanonical saved vault ID cannot select the canonical ring or change a
     await assert.rejects(plugin.leave(), /Invalid saved vault ID/);
     assert.equal(plugin.settings.vaultId, vaultId.toUpperCase());
     assert.deepEqual([...secrets], before);
-    assert.equal(local.size, 3);
+    assert.equal(local.size, 2);
     assert.deepEqual(await db.databases(), databases);
 });
 

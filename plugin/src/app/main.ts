@@ -133,10 +133,6 @@ export default class OwnsyncPlugin extends Plugin {
 		return cleanName(this.settings.deviceName) || (os ? `Obsidian on ${os}` : "Obsidian");
 	}
 
-	get ownerCode(): string {
-		return (this.app.loadLocalStorage("ownsync-owner-code") as string | null) ?? "";
-	}
-
 	async onload(): Promise<void> {
 		const data = ((await this.loadData()) ?? {}) as Partial<typeof this.settings>;
 		if (this.lifetime.signal.aborted) return;
@@ -512,6 +508,13 @@ export default class OwnsyncPlugin extends Plugin {
             });
             const prefix=this.identityName(vaultId)+':'+hex(keys.me.id);
             const clientDB=new ClientDatabase(prefix);
+            // One-time migration: an installation interrupted mid-setup kept its owner code in localStorage.
+            const storedCode=this.app.loadLocalStorage("ownsync-owner-code") as string|null;
+            if(storedCode!==null){
+                this.app.secretStorage.setSecret("ownsync-owner-code",storedCode);
+                this.app.saveLocalStorage("ownsync-owner-code",null);
+            }
+            const ownerCode=this.app.secretStorage.getSecret("ownsync-owner-code")??"";
             const engine=new VaultSession(this.app,host,keys,clientDB,new TypingStore(prefix+'-typing',indexedDB,error=>this.durability(error)),hex(keys.me.id),new OpenBudget(OWNSYNC_OPEN_BYTES),{
                 deviceName:()=>this.deviceName,
                 status:s=>{if(this.session===session)this.setStatus(s)},
@@ -526,7 +529,7 @@ export default class OwnsyncPlugin extends Plugin {
                     new Notice(text[n.type]+(n.path?' · '+n.path:''));
                 },
                 durability:e=>this.durability(e)
-            },this.settings.createdHere===vaultId && this.ownerCode?unhex(this.ownerCode):undefined,
+            },this.settings.createdHere===vaultId && ownerCode?unhex(ownerCode):undefined,
             {attachments:this.attachments,maxBytes:this.settings.maxFileMB*1024*1024});
             const stop=engine.stop.bind(engine);
             const session=Object.assign(engine,{keys,transport:engine.client.connection,stop:async()=>{
@@ -748,7 +751,7 @@ export default class OwnsyncPlugin extends Plugin {
                 if(this.hasKey())throw Error('Could not clear the vault key.');
             }
             if(installed)await IdbStore.erase(name);
-            this.app.saveLocalStorage('ownsync-owner-code',null);
+            this.app.secretStorage.setSecret("ownsync-owner-code","");
             this.app.saveLocalStorage(this.updateDismissalKey,null);
             this.recentProblems=[];
             const settings=this.settings;
@@ -868,7 +871,7 @@ export default class OwnsyncPlugin extends Plugin {
 				this.settings.attachments = preferences.attachments;
 				if (preferences.name.trim()) this.settings.deviceName = preferences.name;
 			}
-			this.app.saveLocalStorage("ownsync-owner-code", ownerCode || null);
+            this.app.secretStorage.setSecret("ownsync-owner-code",ownerCode||"");
 			await this.saveConnection(host, vaultId);
 		});
 		if (pin && this.lifetime.signal.aborted) throw new Error("This pairing attempt is no longer current.");
@@ -922,7 +925,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${this.statusText}`);
 		this.onStatusChange?.();
 		this.refreshStatus();
-		if(status==='synced' && changed){this.banners?.refresh();this.app.saveLocalStorage('ownsync-owner-code',null);void this.reportNames().catch(()=>{})}
+		if(status==='synced' && changed){this.banners?.refresh();this.app.secretStorage.setSecret("ownsync-owner-code","");void this.reportNames().catch(()=>{})}
         if (!changed) return; // problems call this again in the same state: tell once per change
 		if (status === "update needed") {
 			const notice = new Notice(createFragment(f => {
