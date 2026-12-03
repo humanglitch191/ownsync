@@ -39,7 +39,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | DONE (bc96efd+e0caf9a; real-Worker move test with sensitivity check; fixture extended at runtime only) |
 | 030 | Protocol vectors + shared items harness | P3 | S–M | — | DONE (db36cc0+090ff17; vectors.json 4.2 MB from padded multi-part pins — git compresses the fill; itemsConnection held out legitimately) |
 | 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | DONE (e6d55d3; devServer 60 s deadline + kill + captured output, port-collision retry, named poll failures; plugin suite parallel at default concurrency — 28.2 s → 6.3 s, −78 %, three consecutive greens, serial list empirically empty) |
-| 032 | God-file seam extraction (pure moves) | P3 | M | 026, 027 | TODO |
+| 032 | God-file seam extraction (pure moves) | P3 | M | 026, 027 | IN PROGRESS (the program's final dispatch; Step 4 gated — REJECTED-partial is a legitimate outcome) |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) | REJECTED (one-line rationale).
 
