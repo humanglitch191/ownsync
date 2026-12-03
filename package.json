@@ -1,0 +1,7 @@
+{
+	"name": "ownsync",
+	"private": true,
+	"scripts": {
+		"verify": "npm test --prefix protocol && npm ci --prefix plugin && npm test --prefix plugin && OWNSYNC_OPEN_BYTES=8000000 npm run build --prefix plugin && npm ci --prefix server && npm run typecheck --prefix server && npm test --prefix server"
+	}
+}

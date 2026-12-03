@@ -2,6 +2,9 @@
 	"name": "@ownsync/protocol",
 	"private": true,
 	"type": "module",
+	"engines": {
+		"node": ">=22.18"
+	},
 	"scripts": {
 		"test": "node --test",
 		"vectors": "UPDATE_VECTORS=1 node --test"
