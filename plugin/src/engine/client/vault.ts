@@ -1,3 +1,4 @@
+import {LIVE_MS,PRESENCE_MS,PRESENCE_RENEW_MS} from "../../core/liveTiming";
 import {snapshotPages,snapshotPageCapacity,SNAPSHOT_PAGE_REFS} from "../../../../server/src/itemsCodec";
 import type {Head,ItemClientFrame,ItemServerFrame,VersionKey} from "../../../../server/src/itemsCodec";
 import type {VaultKeys} from "../../keys";
@@ -35,10 +36,23 @@ export interface VaultAdapter {
     attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
-    relay?(item:string,value:unknown,delivery:{session:string;order:number;expires:number}):void;
+    presenceDetails?(item:string):{name:string;position?:unknown};
+    relay?(item:string,value:unknown,delivery:{session:string;order:number;expires:number;presenceExpires:number}):void;
     itemStatus?(item:string,state:"too large for this device"|"missing on this device"|"ready"):void;
 }
-const LIVE_MS=5000; // The owner's live-preview lifetime.
+type PresentPeer={expires:number;liveUntil:number};
+const offset=(value:unknown):value is number=>Number.isSafeInteger(value) && (value as number)>=0;
+function liveActivity(value:unknown,session:string){
+    if(!value || typeof value!=="object")return false;
+    const frame=value as Record<string,unknown>;
+    const {baseRev,n,block}=frame;
+    if(frame.session!==session || !offset(n) ||
+        !(typeof baseRev==="string" ? baseRev.length>0 : Number.isSafeInteger(baseRev)))return false;
+    if(block!==undefined && block!==null && !offset(block))return false;
+    if(!("insert" in frame))return "block" in frame;
+    const {from,to,insert}=frame;
+    return offset(from) && offset(to) && from<=to && (insert===null || typeof insert==="string");
+}
 const fresh = () => crypto.randomUUID().replace(/-/g,"");
 const equal = (a:Value,b:Value) => typeof a==="string" || typeof b==="string" ? a===b : a.hash===b.hash && a.size===b.size;
 const reason = (s:string) => {if(s!=="ok")throw Error("Worker refused: "+s)};
@@ -66,11 +80,13 @@ export class VaultClient {
     private status:Status="offline";
     private readonly screen=fresh();
     private focused=new Set<string>();
-    private peers=new Map<string,Map<string,number>>();
+    private peers=new Map<string,Map<string,PresentPeer>>();
     private readonly receiverStart=Date.now();
     private live=new Map<string,{order:number;expires:number}>();
     private relayOrder=0;
     private announced=new Map<string,number>();
+    private recoveryAsked=new Map<string,number>();
+    private presenceWake?:{at:number;id:number};
     private clocks=new Map<string,FlushClock>();
     private cursorCeiling=Infinity;
 
@@ -153,7 +169,9 @@ export class VaultClient {
     emptyAttachment(){return this.link.open(this.initial("0".repeat(32),"0".repeat(32),"attachment")) as Attachment}
     async settled(){while(this.tasks.size)await Promise.all(this.tasks.values())}
     connect(){this.connection.connect()}
-    disconnect(){this.transportScope.abort();this.connection.disconnect()}
+    disconnect(){
+        this.clearPresenceWake();this.recoveryAsked.clear();this.transportScope.abort();this.connection.disconnect();
+    }
     private changeStatus(s:Status) {
         const previous=this.status;
         this.status=s;
@@ -171,6 +189,8 @@ export class VaultClient {
             for(const waiter of this.waiting.values())waiter.reject(Error("Connection changed"));
             this.waiting.clear();
             this.peers.clear();
+            this.clearPresenceWake();
+            this.recoveryAsked.clear();
         }
         if(s==="synced" || s==="daily limit") {
             this.syncPass().catch(e=>this.adapter.problem(undefined,e));
@@ -248,7 +268,7 @@ export class VaultClient {
         return [...ids];
     }
     get sessionId(){return this.screen}
-    present(item:string){return [...this.peers.get(item)??[]].filter(([,until])=>until>Date.now()).map(([id])=>id)}
+    present(item:string){return [...this.peers.get(item)??[]].filter(([,peer])=>peer.expires>Date.now()).map(([id])=>id)}
     async openKnown(){
         const live=new Map<string,string>(), displaced=new Map<string,string>(), pending:[string,string][]=[];
         const open=async (item:string, action:()=>Promise<unknown>)=>{
@@ -884,8 +904,36 @@ export class VaultClient {
         return this.connection.send({t:"relay",item,sealed});
     }
     private presence(item:string,ask:boolean) {
-        this.announced.set(item,Date.now());
-        return this.relay(item,{type:"presence",screen:this.screen,open:this.focused.has(item),ask});
+        const open=this.focused.has(item);
+        if(open)this.announced.set(item,Date.now());else this.announced.delete(item);
+        this.schedulePresence();
+        return this.relay(item,{type:"presence",screen:this.screen,open,ask,...(open && this.adapter.presenceDetails?.(item))});
+    }
+    private clearPresenceWake(){
+        if(this.presenceWake)window.clearTimeout(this.presenceWake.id);
+        this.presenceWake=undefined;
+    }
+    private schedulePresence(){
+        const now=Date.now();
+        let at=Infinity;
+        for(const [item,peers] of this.peers){
+            for(const [id,peer] of peers){
+                if(peer.expires<=now)peers.delete(id);
+                else at=Math.min(at,peer.expires);
+            }
+            if(!peers.size)this.peers.delete(item);
+            else if(this.focused.has(item))at=Math.min(at,(this.announced.get(item)??now)+PRESENCE_RENEW_MS);
+        }
+        if(this.presenceWake?.at===at)return;
+        this.clearPresenceWake();
+        if(Number.isFinite(at))this.presenceWake={at,id:window.setTimeout(()=>{
+            this.presenceWake=undefined;
+            const now=Date.now();
+            for(const item of this.focused)
+                if(now-(this.announced.get(item)??now)>=PRESENCE_RENEW_MS && this.present(item).length)
+                    void this.presence(item,false).catch(error=>this.adapter.problem(item,error));
+            this.schedulePresence();
+        },Math.max(0,at-now))};
     }
     async focusItems(items:Set<string>){
         for(const item of this.focused)if(!items.has(item)){
@@ -894,7 +942,12 @@ export class VaultClient {
         for(const item of items)if(!this.focused.has(item))await this.focus(item,true);
     }
     async focus(item:string,open:boolean){
-        if(open)this.focused.add(item);else this.focused.delete(item);
+        if(open)this.focused.add(item);
+        else{
+            this.focused.delete(item);
+            this.peers.delete(item);
+            this.recoveryAsked.delete(item);
+        }
         await this.presence(item,open);
     }
     private async incomingRelay(item:string,bytes:Uint8Array) {
@@ -905,30 +958,53 @@ export class VaultClient {
             typeof frame.session!=="string" || !/^[a-f0-9]{32}$/.test(frame.session) ||
             !Number.isSafeInteger(frame.order) || frame.order<=0 || !Number.isSafeInteger(frame.expires) ||
             frame.expires<=now || frame.expires>now+LIVE_MS)return;
-        const value=frame.value;
-        if(frame.session===this.screen || value?.type==="presence" && value.screen!==frame.session)return;
+        const value=frame.value,isPresence=value?.type==="presence";
+        const isEditorFrame=value && typeof value==="object" && ("insert" in value || "block" in value);
+        if(frame.session===this.screen || isPresence && value.screen!==frame.session)return;
         // Every frame accepted by a previous receiver expires by this boundary.
         if(frame.expires<=this.receiverStart+LIVE_MS || (this.live.get(frame.session)?.order??0)>=frame.order)return;
+        const peers=this.peers.get(item), known=peers?.get(frame.session);
+        if(isPresence){
+            if(typeof value.open!=="boolean" || typeof value.ask!=="boolean")throw Error("Invalid presence");
+        }else if(isEditorFrame){
+            if(!this.focused.has(item) || !liveActivity(value,frame.session))return;
+            if(!known || known.expires<=now){
+                // Probe at the existing renewal cadence. Only presence can admit a session.
+                if(now-(this.recoveryAsked.get(item)??-Infinity)>=PRESENCE_RENEW_MS){
+                    this.recoveryAsked.set(item,now);
+                    await this.presence(item,true);
+                }
+                return;
+            }
+        }
         for(const [session,last] of this.live)if(last.expires<=now)this.live.delete(session);
         this.live.set(frame.session,{order:frame.order,expires:now+LIVE_MS});
-        if(value?.type==="presence"){
-            if(typeof value.open!=="boolean" || typeof value.ask!=="boolean")throw Error("Invalid presence");
-            const peers=this.peers.get(item)??new Map<string,number>();
-            if(value.open)peers.set(value.screen,frame.expires);else peers.delete(value.screen);
-            this.peers.set(item,peers);
-            if(value.ask && this.focused.has(item))await this.presence(item,false);
+        const presenceExpires=frame.expires-LIVE_MS+PRESENCE_MS;
+        if(isPresence){
+            if(value.open && this.focused.has(item)){
+                const active=peers??new Map<string,PresentPeer>();
+                if(![...active.values()].some(peer=>peer.expires>now))this.announced.set(item,now);
+                active.set(frame.session,{expires:presenceExpires,liveUntil:frame.expires});
+                this.peers.set(item,active);
+            }else peers?.delete(frame.session);
+            this.schedulePresence();
+        }else if(isEditorFrame && known){
+            known.expires=presenceExpires;
+            known.liveUntil=frame.expires;
         }
-        this.adapter.relay?.(item,value,{session:frame.session,order:frame.order,expires:frame.expires});
+        try{
+            this.adapter.relay?.(item,value,{session:frame.session,order:frame.order,expires:frame.expires,presenceExpires});
+        }finally{
+            if(isPresence && value.open && value.ask && this.focused.has(item))await this.presence(item,false);
+        }
     }
     dirty(item:string){
         const clock=this.clocks.get(item)??new FlushClock(Date.now);
         clock.dirty();this.clocks.set(item,clock);
     }
     async tick(item:string){
-        const now=Date.now(), peers=this.peers.get(item);
-        if(peers)for(const [screen,expires] of peers)if(expires<=now)peers.delete(screen);
-        if(this.focused.has(item) && now-(this.announced.get(item)??0)>=1200)await this.presence(item,false);
-        const active=new Set(peers?.keys());
+        const now=Date.now();
+        const active=new Set([...this.peers.get(item)??[]].filter(([,peer])=>peer.liveUntil>now).map(([id])=>id));
         if(this.focused.has(item))active.add(this.screen);
         if(this.clocks.get(item)?.due(active))await this.flush(item);
     }

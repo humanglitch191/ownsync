@@ -128,7 +128,6 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 .ownsync-avatar-more { background: var(--background-secondary); color: var(--text-muted); }
 /* Phones: inside the header's button pill, the same room on the left as its icons have. */
 .is-phone .view-actions .ownsync-avatars { padding-inline-start: var(--size-4-2); }
-/* The floating copy: only while a phone hides the header (typing, scrolling), at the top right of the note. */
 .ownsync-avatars-float { display: none; }
 .is-phone.is-hidden-nav .ownsync-avatars-float {
 	display: flex; position: fixed; z-index: var(--layer-cover, 5); margin: 0;
@@ -153,6 +152,26 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 .ownsync-resolve-done.setting-item { margin-top: var(--size-4-3); }
 .ownsync-resolve button[hidden] { display: none; }
 :is(.ownsync-resolve, :has(> .ownsync-resolve)) + .markdown-source-view { --view-top-spacing-markdown: 0px; }
+
+.ownsync-remote-caret {
+	position: relative; display: inline-block; width: 0; height: 1em; vertical-align: text-bottom;
+	color: var(--ownsync-peer-colour); pointer-events: none; user-select: none; z-index: 1;
+}
+.ownsync-remote-caret::before { content: ""; position: absolute; inset-block: 0; width: 2px; background: currentColor; }
+.ownsync-remote-caret > span { display: none; }
+.ownsync-remote-caret.is-active > span { display: block; }
+@media (hover: hover) and (pointer: fine) {
+	body:not(.is-mobile) .ownsync-remote-caret::after {
+		content: ""; position: absolute; inset-block: 0; inset-inline: -3px; pointer-events: auto;
+	}
+	body:not(.is-mobile) .ownsync-remote-caret:hover > span { display: block; }
+}
+.ownsync-remote-caret > span {
+	position: absolute; inset-inline-start: 0; bottom: 100%; padding: 1px 4px; border-radius: 3px 3px 3px 0;
+	color: var(--ownsync-peer-text); background: var(--ownsync-peer-colour);
+	font-size: 10px; font-weight: var(--font-semibold); line-height: 1.3; white-space: nowrap;
+}
+.ownsync-remote-selection { background: color-mix(in srgb, var(--ownsync-peer-colour) 30%, transparent); }
 
 .ownsync-live-ghost {
 	color: var(--text-muted);

@@ -13,7 +13,7 @@ import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/fi
 import {noteEditors,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
 import {TypingCopy,TypingStore} from './adapter/typingCopy';
 import {markdownStrategy} from './merge/markdown';
-import {createLiveLetters,createLiveSession} from './ui/live';
+import {createLiveLetters,createLiveSession,type LiveEditFrame,type ParagraphFrame} from './ui/live';
 import {keepBoth} from './merge/attachments';
 import {visiblePath} from './core/table/path';
 import {conflictName} from './core/places';
@@ -21,6 +21,7 @@ import type {WaitingItem} from './ui/status';
 
 const equal=(a:Value,b:Value)=>typeof a==='string'||typeof b==='string'?a===b:a.hash===b.hash&&a.size===b.size;
 type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
+    deviceName():string;
     notice(n:NonNullable<State<Opened,Value>['notices']>[number]):Promise<void>;
     changed?(item:string,state:State<Opened,Value>):void;
     durability(error:unknown|null):void;
@@ -46,14 +47,24 @@ export class VaultSession extends Component {
             publishInventory:(prefix,signal)=>publishInventory(db,prefix,host,keys,this.client.connection,budget,signal),
             status:s=>ui.status(s),problem:(i,e)=>ui.problem(i,e),itemStatus:(i,s)=>ui.itemStatus?.(i,s),
             accept:head=>this.checkAttachment(head.kind,typeof head.content==='object' && head.content?head.content.size:0),
+            presenceDetails:id=>{
+                const path=this.pathOf(id),name=ui.deviceName();
+                if(!path)return {name};
+                const views=[...noteEditors(this.app,path)];
+                const view=views.find(view=>view.hasFocus)??views[0];
+                return {name,position:view ? this.live.presenceCursor(view) : {cursor:null}};
+            },
             relay:(id,value,delivery)=>{
                 const path=this.pathOf(id);if(!path||!value||typeof value!=='object')return;
                 for(const view of noteEditors(this.app,path)){
                     if(!view.state.field(this.live.field,false))continue;
                     this.live.setPresent(view,this.client.present(id));
-                    if('baseRev' in value && 'n' in value && 'session' in value && value.session===delivery.session){
-                        if('insert' in value)this.live.receiveEdit(view,value as import('./ui/live').LiveEditFrame);
-                        else if('block' in value)this.live.receiveParagraph(view,value as import('./ui/live').ParagraphFrame);
+                    if('type' in value && value.type==='presence' && 'open' in value && typeof value.open==='boolean'){
+                        const presence=value as {open:boolean;name?:unknown;position?:unknown};
+                        this.live.receivePresence(view,{open:presence.open,name:presence.name,position:presence.position,session:delivery.session},delivery.presenceExpires,delivery.expires);
+                    }else if('baseRev' in value && 'n' in value && 'session' in value && value.session===delivery.session){
+                        if('insert' in value)this.live.receiveEdit(view,value as LiveEditFrame,delivery.expires,delivery.presenceExpires);
+                        else if('block' in value)this.live.receiveParagraph(view,value as ParagraphFrame,delivery.expires,delivery.presenceExpires);
                     }
                 }
             },
@@ -82,7 +93,10 @@ export class VaultSession extends Component {
             if(loc && !this.closed && view.state.field(editorInfoField,false)?.file?.path===loc.path)
                 this.event(async()=>{await this.client.relay(loc.item,frame)});
         };
-        this.live=createLiveLetters({baseRev:'',session:createLiveSession(this.client.sessionId),onSendEdit:send,onSendParagraph:send});
+        this.live=createLiveLetters({
+            baseRev:'',session:createLiveSession(this.client.sessionId),onSendEdit:send,onSendParagraph:send,
+            deviceName:()=>ui.deviceName(),notePath:state=>state.field(editorInfoField,false)?.file?.path
+        });
     }
     private syncViews(state:State<Opened,Value>){
         const h=state.base,path=this.pathOf(h.item);
@@ -429,6 +443,7 @@ export class VaultSession extends Component {
             for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&hasOpenNote(this.app,loc.path))ids.add(loc.item);
             await this.client.focusItems(ids);
         };
+        this.registerEvent(workspace.on('file-open',()=>this.event(focused)));
         this.registerEvent(workspace.on('layout-change',()=>this.event(focused)));
         this.registerEvent(workspace.on('active-leaf-change',()=>this.event(focused)));
         if(win){

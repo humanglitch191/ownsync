@@ -513,6 +513,7 @@ export default class OwnsyncPlugin extends Plugin {
             const prefix=this.identityName(vaultId)+':'+hex(keys.me.id);
             const clientDB=new ClientDatabase(prefix);
             const engine=new VaultSession(this.app,host,keys,clientDB,new TypingStore(prefix+'-typing',indexedDB,error=>this.durability(error)),hex(keys.me.id),new OpenBudget(OWNSYNC_OPEN_BYTES),{
+                deviceName:()=>this.deviceName,
                 status:s=>{if(this.session===session)this.setStatus(s)},
                 problem:(id,e)=>{if(this.session===session)this.problem(id && session.pathOf(id)||'sync',e)},
                 itemStatus:()=>this.refreshStatus(),

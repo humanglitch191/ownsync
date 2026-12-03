@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { EditorState, Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { ViewUpdate, type EditorView, type PluginValue } from "@codemirror/view";
+import { person } from "../src/ui/avatars.ts";
 import {
 	createLiveLetters, createLiveSession, remoteChangeAnnotation,
 	type LiveClock, type LiveEditFrame, type LiveLettersConfig, type ParagraphFrame,
@@ -36,6 +37,10 @@ class Clock implements LiveClock {
 }
 
 class Element {
+	parentElement?: Element;
+	events = new Map<string, () => void>();
+	classList = { add: (name: string) => { this.className += " " + name; } };
+	constructor(readonly tag = "div") {}
 	className = "";
 	textContent = "";
 	hidden = false;
@@ -43,17 +48,27 @@ class Element {
 	children: Element[] = [];
 	attrs = new Map<string, string>();
 	colors = new Map<string, string>();
-	style = { setProperty: (name: string, value: string) => this.colors.set(name, value) };
+	style = { backgroundColor: "", color: "", setProperty: (name: string, value: string) => this.colors.set(name, value) };
 	ownerDocument = {
 		createElement(tag: string) {
 			assert.notEqual(tag, "style");
-			return new Element();
+			return new Element(tag);
 		},
 	};
 	set innerHTML(_value: string) { assert.fail("Peer markup passed to innerHTML"); }
 	setAttribute(name: string, value: string) { this.attrs.set(name, value); }
-	append(element: Element) { this.children.push(element); }
-	remove() { this.writes++; }
+	append(element: Element) { element.parentElement = this; this.children.push(element); }
+	prepend(element: Element) { element.parentElement = this; this.children.unshift(element); }
+	addEventListener(type: string, callback: () => void) { this.events.set(type, callback); }
+	querySelector(selector: string): Element | undefined {
+		return this.children.find(el => el.className === selector.slice(selector.lastIndexOf(".") + 1)) ??
+			this.children.map(el => el.querySelector(selector)).find(Boolean);
+	}
+	remove() {
+		this.writes++;
+		if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+		this.parentElement = undefined;
+	}
 }
 
 const peer = "phone";
@@ -73,7 +88,10 @@ function editor(doc = "a\nb\nc", config: Partial<LiveLettersConfig> = {}, enable
 		onSendParagraph: value => paragraphs.push({ ...value, at: clock.now() }),
 		...config,
 	});
-	const dom = new Element();
+	const dom = new Element(), container = new Element(), actions = new Element();
+	actions.className = "view-actions";
+	container.append(actions);
+	Object.assign(dom, { closest: () => container });
 	let tr: Transaction | undefined;
 	let instance: PluginValue | undefined;
 	const shell = {
@@ -96,10 +114,11 @@ function editor(doc = "a\nb\nc", config: Partial<LiveLettersConfig> = {}, enable
 		domEventObservers?: { compositionstart(this: PluginValue): void; compositionend(this: PluginValue): void };
 	};
 	if (enabled) instance = plugin.create(view);
+	const indicator = dom.children[0]!;
 	return {
-		api, view, shell, clock, edits, paragraphs, dom,
+		api, view, shell, clock, edits, paragraphs, dom, container, actions,
 		get tr() { return tr!; },
-		get indicator() { return dom.children[0]!; },
+		indicator,
 		dispatch: shell.dispatch,
 		type(insert: string, from = 0, to = from, userEvent = "input.type") {
 			shell.dispatch({ changes: { from, to, insert }, userEvent });
@@ -269,13 +288,15 @@ test("paragraph frames missing either ordering field are refused", () => {
 });
 
 test("5: present list filters both frames, handles repeated lists, and drops departed sessions", () => {
-	const e = editor();
+	const e = editor(undefined, { deviceName: () => "Me" });
 	for (let i = 0; i < 5000; i++) {
 		const session = String(i);
-		e.receive({ session });
-		e.marker({ session });
+		e.receive({ session, name: "Impostor", cursor: { anchor: 1, head: 1 } });
+		e.marker({ session, name: "Impostor" });
+		e.api.receivePresence(e.view, { session, open: true, name: "Impostor" }, 30000);
 	}
 	assert.equal(e.view.state.field(e.api.field).peers.size, 0);
+	assert.equal(e.actions.children.length, 0);
 	e.present(peer);
 	e.marker();
 	e.receive({ n: 2 });
@@ -491,4 +512,207 @@ test("paragraph maps through changes, hides on a different revision and clears o
 	e.dispatch({ selection: { anchor: 6 } });
 	e.clock.advance(60);
 	assert.equal(e.paragraphs.length, 2);
+});
+
+test("presence uses clean text and derives colour only from the relay session", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	e.present(peer);
+	const name = " <b>Alice</b>\u0000\u200D\uD800\u2028\u2029\u202E\u2066 Mobile ";
+	const malicious = { session: peer, open: true, name, colour: "red", position: { baseRev: 1, cursor: { anchor: 1, head: 2 } } };
+	e.api.receivePresence(e.view, malicious, 5000);
+	const button = e.actions.children[0]!.children[0]!;
+	assert.equal(button.attrs.get("aria-label"), "<b>Alice</b> Mobile");
+	assert.equal(button.children[0]!.attrs.size, 0);
+	assert.equal(button.children[0]!.style.backgroundColor, person(peer, "").colour);
+	assert.notEqual(person("peer1", name).colour, person("peer2", name).colour);
+	assert.equal(person(peer, "😀".repeat(41)).name, "😀".repeat(40));
+	assert.equal(person(peer, "\u0000").name, "Another device");
+	assert.equal(person(peer, {}).name, "Another device");
+	assert.equal(e.ranges().find(range => range.widget)?.widget.toDOM(e.view).children[0]?.textContent, "<b>Alice</b> Mobile");
+});
+
+test("cursor bounds, selection mapping, and removal on explicit leave and expiry", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	const opening = { session: peer, open: true, name: "Phone" };
+	e.present(peer);
+	for (const cursor of [{ anchor: -1, head: 4 }, { anchor: 0, head: 5 }, { anchor: 0, head: "2" }, { anchor: 0.5, head: 2 }, null]) {
+		e.api.receivePresence(e.view, { ...opening, position: { baseRev: 1, cursor } }, 5000);
+		assert.equal(e.ranges().length, 0);
+	}
+	e.api.receivePresence(e.view, { ...opening, position: { baseRev: 1, cursor: { anchor: 1, head: 3 } } }, 5000);
+	e.dispatch({ changes: { from: 0, insert: "x" }, annotations: Transaction.remote.of(true) });
+	assert.deepEqual(e.ranges().map(({from, to}) => [from, to]), [[2, 4], [4, 4]]);
+	e.api.receivePresence(e.view, { ...opening, open: false }, 5000);
+	assert.equal(e.ranges().length, 0);
+	assert.equal(e.actions.children.length, 0);
+	e.present(peer);
+	e.api.receivePresence(e.view, { ...opening, position: { baseRev: 1, cursor: { anchor: 2, head: 2 } } }, 30000);
+	e.clock.advance(29999);
+	assert.equal(e.ranges().length, 1);
+	e.clock.advance(1);
+	assert.equal(e.ranges().length, 0);
+	assert.equal(e.actions.children.length, 0);
+	assert.equal(e.view.state.field(e.api.field).peers.size, 0);
+});
+
+test("header and floating avatars are omitted at zero, capped at three, and jump on click", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	assert.equal(e.actions.children.length, 0);
+	e.present("one", "two", "three", "four", "five");
+	const position = { baseRev: 1, cursor: { anchor: 2, head: 2 } };
+	e.api.receivePresence(e.view, { session: "one", name: "Anna iPhone", open: true, position }, 5000);
+	const first = e.actions.children[0]!.children[0]!;
+	assert.equal(first.children[0]!.textContent, "AI");
+	first.events.get("click")!();
+	assert.equal(e.tr.effects.length, 1);
+	assert.equal((e.tr.effects[0]!.value as { range: { head: number } }).range.head, 2);
+	assert.equal(e.tr.scrollIntoView, false);
+	for (const session of ["two", "three", "four", "five"])
+		e.api.receivePresence(e.view, { session, name: session, open: true }, 5000);
+	for (const group of [e.actions.children[0]!, e.container.children[1]!]) {
+		assert.equal(group.children.filter(el => el.tag === "button").length, 3);
+		assert.equal(group.children[3]?.children[0]?.textContent, "+2");
+		assert.equal(group.children[3]?.attrs.get("aria-label"), "+2 more devices");
+	}
+	e.destroy();
+	assert.equal(e.actions.children.length, 0);
+	assert.equal(e.container.children.length, 1);
+});
+
+test("edit frames carry the cursor and same-line moves coalesce without sending during composition", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	e.dispatch({ changes: { from: 2, insert: "xy" }, selection: { anchor: 4 }, userEvent: "input.type" });
+	e.clock.advance(60);
+	assert.equal(e.edits.length, 1);
+	assert.equal(e.edits[0]?.block, 0);
+	assert.deepEqual(e.edits[0]?.cursor, { anchor: 4, head: 4, edit: e.edits[0]?.n });
+	assert.equal(e.paragraphs.length, 0);
+	const receiver = editor("abcd", { deviceName: () => "Other editor" });
+	receiver.present(peer);
+	receiver.api.receiveEdit(receiver.view, { ...e.edits[0]!, session: peer });
+	assert.equal(receiver.ranges().filter(range => range.class === "ownsync-live-paragraph").length, 1);
+	assert.ok(receiver.ghost()?.children.some(child => child.className.includes("ownsync-remote-caret")));
+	e.composition(true);
+	e.dispatch({ selection: { anchor: 1 }, userEvent: "select" });
+	e.dispatch({ selection: { anchor: 3 }, userEvent: "select" });
+	e.clock.advance(120);
+	assert.equal(e.paragraphs.length, 0);
+	e.composition(false);
+	e.clock.advance(60);
+	assert.equal(e.paragraphs.length, 1);
+	assert.deepEqual(e.paragraphs[0]?.cursor, { anchor: 3, head: 3, edit: e.edits[0]?.n });
+});
+
+test("a cursor in live letters survives the installed edit and rejects a split surrogate", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	e.present(peer);
+	e.receive({ from: 2, to: 2, insert: "😀x", name: "Phone", cursor: { anchor: 3, head: 3, edit: 1 } });
+	assert.equal(e.view.state.field(e.api.field).peers.get(peer)?.cursor, undefined);
+	e.receive({ n: 2, from: 2, to: 2, insert: "😀x", name: "Phone", cursor: { anchor: 4, head: 4, edit: 2 } });
+	assert.equal(e.ghost()?.children[0]?.textContent, "😀");
+	e.api.setBase(e.view, { baseRev: 2, baseText: "ab😀xcd", docChanges: { from: 2, insert: "😀x" } });
+	assert.deepEqual(e.ranges().map(range => [range.from, range.to]), [[4, 4]]);
+});
+
+test("a stationary renewal keeps the caret, with the name only active for five seconds or on hover", () => {
+	const e = editor("abcd", { deviceName: () => "Me" });
+	e.present(peer);
+	const opening = { session: peer, open: true, name: "Phone", position: { baseRev: 1, cursor: { anchor: 2, head: 2 } } };
+	const caret = () => e.ranges().find(range => range.widget)?.widget?.toDOM(e.view) as unknown as Element;
+	e.api.receivePresence(e.view, opening, 30000);
+	assert.match(caret().className, /is-active/);
+	e.clock.advance(5000);
+	assert.equal(caret().className, "ownsync-remote-caret");
+	e.clock.advance(10000);
+	e.api.receivePresence(e.view, opening, 45000);
+	assert.equal(caret().className, "ownsync-remote-caret");
+	e.receive({ from: 2, to: 2, insert: "x", name: "Phone", cursor: { anchor: 3, head: 3, edit: 1 } });
+	assert.match(e.ghost()?.children[1]?.className ?? "", /is-active/);
+	e.clock.advance(5000);
+	assert.equal(caret().className, "ownsync-remote-caret");
+	assert.equal(caret().children[0]?.textContent, "Phone");
+	assert.match(readFileSync(new URL("../styles.css", import.meta.url), "utf8"), /\.ownsync-remote-caret:hover > span/);
+});
+
+test("unusable renewals preserve the caret, and an explicit null clears it", () => {
+	const e = editor("ab😀cd", { deviceName: () => "Me" });
+	const remote = editor("ab😀cd");
+	e.present(peer);
+	const opening = { session: peer, open: true, name: { text: "spoof" } };
+	e.api.receivePresence(e.view, { ...opening, position: { baseRev: 1, cursor: { anchor: 2, head: 2 } } }, 30000);
+	assert.deepEqual(e.ranges().map(range => range.from), [2]);
+	remote.composition(true);
+	const composing = remote.api.presenceCursor(remote.view);
+	assert.equal(composing, undefined);
+	for (const position of [composing, 42, "text", [], {}, { baseRev: 1, cursor: "2" },
+		{ baseRev: 1, cursor: { anchor: {}, head: 2 } }, { baseRev: 1, cursor: { anchor: 3, head: 3 } },
+		{ baseRev: 2, cursor: { anchor: 1, head: 1 } }]) {
+		e.api.receivePresence(e.view, { ...opening, position }, 30000);
+		assert.deepEqual(e.ranges().map(range => range.from), [2]);
+		assert.equal(e.actions.children[0]?.children[0]?.attrs.get("aria-label"), "Another device");
+	}
+	e.api.receivePresence(e.view, { ...opening, position: {cursor: null} }, 30000);
+	assert.equal(e.ranges().length, 0);
+	assert.equal(e.actions.children.length, 1);
+	e.receive({ name: 4 as unknown as string, cursor: {} as LiveEditFrame["cursor"] });
+	assert.equal(e.view.state.field(e.api.field).peers.get(peer)?.cursor, undefined);
+	assert.equal(e.actions.children[0]?.children[0]?.attrs.get("aria-label"), "Another device");
+});
+
+test("a base rebase maps a known remote caret through remote docChanges and never splits a pair after deletion", () => {
+	const e = editor("ab😀cd", { deviceName: () => "Me" });
+	e.present(peer);
+	const snapshot = (baseRev: number, head: number) => e.api.receivePresence(e.view, {
+		session: peer, name: "Phone", open: true, position: { baseRev, cursor: { anchor: head, head } },
+	}, 30000);
+	snapshot(1, 4);
+	e.api.setBase(e.view, { baseRev: 2, baseText: "xab😀cd", docChanges: { from: 0, insert: "x" } });
+	assert.deepEqual(e.ranges().map(range => range.from), [5]);
+	e.dispatch({ changes: { from: 0, to: 2 } });
+	snapshot(2, 4);
+	assert.deepEqual(e.ranges().map(range => range.from), [3]);
+	snapshot(2, 5);
+	assert.deepEqual(e.ranges().map(range => range.from), [3]);
+
+	const joined = editor("\uD83D-\uDE00", { deviceName: () => "Me" });
+	joined.present(peer);
+	joined.api.receivePresence(joined.view, {
+		session: peer, open: true, name: "Phone", position: { baseRev: 1, cursor: { anchor: 1, head: 1 } },
+	}, 30000);
+	assert.equal(joined.ranges().length, 1);
+	joined.dispatch({ changes: { from: 1, to: 2 } });
+	assert.equal(joined.ranges().length, 0);
+});
+
+test("a save before the live throttle carries typing activity on the new revision without sending stale letters", () => {
+	const sender = editor("ab", { deviceName: () => "Phone" });
+	const receiver = editor("ab", { deviceName: () => "Me" });
+	receiver.present(peer);
+	receiver.api.receivePresence(receiver.view, {
+		session: peer, name: "Phone", open: true, position: { baseRev: 1, cursor: { anchor: 2, head: 2 } },
+	}, 30000);
+	receiver.clock.advance(5000);
+	const caret = () => receiver.ranges().find(range => range.widget)?.widget.toDOM(receiver.view).className;
+	assert.equal(caret(), "ownsync-remote-caret");
+
+	sender.dispatch({ changes: { from: 2, insert: "x" }, selection: { anchor: 3 }, userEvent: "input.type" });
+	sender.clock.advance(20);
+	sender.api.setBase(sender.view, { baseRev: 2, baseText: "abx" });
+	sender.clock.advance(39);
+	assert.equal(sender.edits.length, 0);
+	sender.clock.advance(1);
+	assert.deepEqual(sender.edits, [{
+		baseRev: 2, n: 1, session: "self", name: "Phone", from: 0, to: 0, insert: "",
+		cursor: { anchor: 3, head: 3 }, at: 60,
+	}]);
+	assert.equal(sender.paragraphs.length, 0);
+
+	receiver.api.receiveEdit(receiver.view, { ...sender.edits[0]!, session: peer });
+	assert.match(caret() ?? "", /is-active/);
+	receiver.api.setBase(receiver.view, { baseRev: 2, baseText: "abx", docChanges: { from: 2, insert: "x" } });
+	assert.match(caret() ?? "", /is-active/);
+	assert.equal(receiver.ranges()[0]?.from, 3);
+	assert.equal(receiver.indicator.hidden, true);
+	receiver.clock.advance(5000);
+	assert.equal(caret(), "ownsync-remote-caret");
 });

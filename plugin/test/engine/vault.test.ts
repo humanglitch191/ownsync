@@ -100,7 +100,7 @@ test("relay order and expiry survive a new receiver and cannot re-enable fast sa
         const first=await presence(1,true),second=await presence(2,false);
         await receive(v,first);await receive(v,second);
         await receive(v,first);await receive(v,second);
-        assert.equal(shown.length,2);assert.equal(v["peers"].get(item)?.size,0);
+        assert.equal(shown.length,2);assert.equal(v["peers"].has(item),false);
         const other=id();
         const earlierElsewhere=await v.codec.sealRelay(other,{session,order:1,expires:now+5000,value:"preview"});
         await v["incomingRelay"](other,earlierElsewhere);assert.equal(shown.length,2);
@@ -498,4 +498,198 @@ test('initial enrolment waits for the final catch-up, a settled install, and a c
     await reopened.openKnown();
     assert.equal((await (await reopened.item(item)).state()).base.op,h.op);
     assert.equal(joins,1);
+});
+
+test("presence renews every fifteen seconds only with a peer and stops on close", async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db}=rig(),v=client(100000),item=id(),session=id();
+    const sent:{at:number;open:boolean;ask:boolean}[]=[];
+    v.relay=async (_item,value)=>{
+        const {open,ask}=value as {open:boolean;ask:boolean};
+        sent.push({at:Date.now(),open,ask});
+        return true;
+    };
+    t.after(async()=>{v["clearPresenceWake"]();await db.close()});
+    const receive=async(order:number,value:unknown)=>v["incomingRelay"](item,await v.codec.sealRelay(item,{
+        session,order,expires:Date.now()+5000,value
+    }));
+    await v.focus(item,true);
+    assert.deepEqual(sent.splice(0),[{at:1000,open:true,ask:true}]);
+    t.mock.timers.tick(30000);
+    assert.deepEqual(sent,[]);
+    await receive(1,{type:"presence",screen:session,open:true,ask:false});
+    const joined=Date.now();
+    t.mock.timers.tick(14999);
+    assert.deepEqual(sent,[]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(sent,[{at:joined+15000,open:true,ask:false}]);
+    t.mock.timers.tick(5000);
+    await receive(2,{session,baseRev:"head",n:1,block:0});
+    t.mock.timers.tick(10000);
+    assert.deepEqual(sent.slice(1),[{at:joined+30000,open:true,ask:false}]);
+    await v.focus(item,false);
+    assert.deepEqual(sent.slice(2),[{at:joined+30000,open:false,ask:false}]);
+    t.mock.timers.tick(30000);
+    assert.equal(sent.length,3);
+    assert.equal(v["presenceWake"],undefined);
+});
+
+test("presence drops at thirty seconds, with fast-save eligibility held to five seconds", async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db}=rig(),v=client(100000),item=id(),session=id();
+    v.relay=async()=>true;
+    t.after(async()=>{v["clearPresenceWake"]();await db.close()});
+    await v.focus(item,true);
+    t.mock.timers.tick(1);
+    await v["incomingRelay"](item,await v.codec.sealRelay(item,{
+        session,order:1,expires:Date.now()+5000,value:{type:"presence",screen:session,open:true,ask:false}
+    }));
+    assert.equal(v["peers"].get(item)?.get(session)?.liveUntil,Date.now()+5000);
+    t.mock.timers.tick(29999);
+    assert.deepEqual(v.present(item),[session]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(v.present(item),[]);
+    assert.equal(v["peers"].has(item),false);
+    assert.equal(v["presenceWake"],undefined);
+});
+
+test("a throwing presence handler still replies to an ask", async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db}=rig(),v=client(100000),item=id(),session=id();
+    const sent:unknown[]=[];
+    v.relay=async (_item,value)=>{sent.push(value);return true};
+    t.after(async()=>{v["clearPresenceWake"]();await db.close()});
+    await v.focus(item,true);
+    v["adapter"].relay=()=>{throw Error("bad adapter")};
+    t.mock.timers.tick(1);
+    const sealed=await v.codec.sealRelay(item,{
+        session,order:1,expires:Date.now()+5000,value:{type:"presence",screen:session,open:true,ask:true}
+    });
+    await assert.rejects(v["incomingRelay"](item,sealed),/bad adapter/);
+    assert.deepEqual(sent.map(value=>(value as {ask:boolean}).ask),[true,false]);
+});
+
+type TestPresence={type:"presence";screen:string;open:boolean;ask:boolean};
+function presenceFrame(session:string,ask=false):TestPresence {
+    return {type:"presence",screen:session,open:true,ask};
+}
+test("disconnect and an offline status prevent further timed renewals",async t=>{
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db}=rig();
+    t.after(()=>db.close());
+    for(const stop of [(v:VaultClient)=>v.disconnect(),(v:VaultClient)=>v["changeStatus"]("offline")]){
+        const v=client(100000),item=id(),session=id(),sent:unknown[]=[];
+        v.relay=async (_item,value)=>{sent.push(value);return true};
+        v.connection.disconnect=()=>{};
+        await v.focus(item,true);
+        t.mock.timers.tick(1);
+        await v["incomingRelay"](item,await v.codec.sealRelay(item,{
+            session,order:1,expires:Date.now()+5000,value:presenceFrame(session)
+        }));
+        assert.ok(v["presenceWake"]);
+        stop(v);
+        assert.equal(v["presenceWake"],undefined);
+        t.mock.timers.tick(30000);
+        assert.equal(sent.length,1);
+    }
+});
+
+test("two focused notes renew on their own cadence through one timer",async t=>{
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db}=rig(),v=client(100000),a=id(),b=id(),session=id();
+    t.after(async()=>{v["clearPresenceWake"]();await db.close()});
+    const sent:[string,number][]=[];
+    v.relay=async item=>{sent.push([item,Date.now()]);return true};
+    async function open(item:string,order:number){
+        await v.focus(item,true);
+        t.mock.timers.tick(1);
+        await v["incomingRelay"](item,await v.codec.sealRelay(item,{
+            session,order,expires:Date.now()+5000,value:presenceFrame(session)
+        }));
+        return Date.now();
+    }
+    const atA=await open(a,1);
+    t.mock.timers.tick(5000);
+    const atB=await open(b,2);
+    assert.equal(v["presenceWake"]?.at,atA+15000);
+    sent.length=0;
+    t.mock.timers.tick(atA+15000-Date.now());
+    assert.deepEqual(sent,[[a,atA+15000]]);
+    assert.equal(v["presenceWake"]?.at,atB+15000);
+    t.mock.timers.tick(atB+15000-Date.now());
+    assert.deepEqual(sent,[[a,atA+15000],[b,atB+15000]]);
+});
+
+test("two clients recover a collapsed roster with one ask and one reply",async t=>{
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,db,shown}=rig(),a=client(100000),b=client(100000),item=id();
+    t.after(async()=>{a["clearPresenceWake"]();b["clearPresenceWake"]();await db.close()});
+    let drop=false;
+    const packets:{sender:string;ask?:boolean}[]=[];
+    function wire(src:VaultClient,dst:VaultClient){
+        let order=0;
+        src.relay=async (item,value)=>{
+            const {type,ask}=value as {type?:string;ask?:boolean};
+            packets.push({sender:src.sessionId,ask:type==="presence"?ask:undefined});
+            assert.ok(packets.length<=6,"unexpected repeating presence reply");
+            if(!drop)await dst["incomingRelay"](item,await src.codec.sealRelay(item,{
+                session:src.sessionId,order:++order,expires:Date.now()+5000,value
+            }));
+            return true;
+        };
+    }
+    wire(a,b);wire(b,a);
+    t.mock.timers.tick(1);
+    await a.focus(item,true);
+    await b.focus(item,true);
+    assert.deepEqual(a.present(item),[b.sessionId]);
+    assert.deepEqual(b.present(item),[a.sessionId]);
+    packets.length=0;
+    drop=true;
+    t.mock.timers.tick(15000);
+    assert.equal(packets.length,2);
+    assert.ok(packets.every(packet=>packet.ask===false));
+    t.mock.timers.tick(15000);
+    assert.deepEqual(a.present(item),[]);
+    assert.deepEqual(b.present(item),[]);
+    drop=false;
+    packets.length=0;shown.length=0;
+    const edit={session:b.sessionId,baseRev:"head",n:1,from:0,to:0,insert:"a"};
+    await b.relay(item,edit);
+    assert.deepEqual(packets,[
+        {sender:b.sessionId,ask:undefined},{sender:a.sessionId,ask:true},{sender:b.sessionId,ask:false}
+    ]);
+    assert.deepEqual(a.present(item),[b.sessionId]);
+    assert.deepEqual(b.present(item),[a.sessionId]);
+    assert.deepEqual(shown,[presenceFrame(a.sessionId,true),presenceFrame(b.sessionId)]);
+    await b.relay(item,{...edit,n:2,insert:"ab"});
+    assert.deepEqual(shown[shown.length-1],{...edit,n:2,insert:"ab"});
+    assert.equal(packets.length,4);
+});
+
+test("unknown activity probes only focused notes, and never admits the sender",async t=>{
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:1000});
+    const {client,shown,db}=rig(),v=client(100000),item=id(),other=id(),session=id(),sent:unknown[]=[];
+    t.after(async()=>{v["clearPresenceWake"]();await db.close()});
+    v.relay=async (_item,value)=>{sent.push(value);return true};
+    await v.focus(item,true);
+    sent.length=0;
+    t.mock.timers.tick(1);
+    const move={session,baseRev:"head",n:1,block:0};
+    const receive=async(item:string,order:number,value:unknown)=>v["incomingRelay"](item,await v.codec.sealRelay(item,{
+        session,order,expires:Date.now()+5000,value
+    }));
+    await receive(other,1,move);
+    await receive(item,2,{...move,session:id()});
+    await receive(item,3,{...move,block:"invalid"});
+    assert.deepEqual(sent,[]);
+    await receive(item,4,move);
+    await receive(item,5,{...move,n:2});
+    assert.deepEqual(sent,[presenceFrame(v.sessionId,true)]);
+    assert.deepEqual(shown,[]);
+    assert.deepEqual(v.present(item),[]);
+    assert.equal(v["live"].has(session),false);
+    t.mock.timers.tick(15000);
+    await receive(item,6,{...move,n:3});
+    assert.equal(sent.length,2);
 });
