@@ -393,7 +393,10 @@ export class Item<B extends Header, C> {
                 s.placement = { ...s.placement, id: id(), shown: attempt.mine, path, deleted: false };
             }
             else if (reply.reason === 'epoch' && p.epoch !== this.link.epoch()) attempt.sending = false;
-            else attempt.sending = false; // An answer with no matching branch: never resend blindly; the next prepare() re-decides.
+            // A capacity refusal, and a revision refusal without the current head, stay pending:
+            // the connection retries them after its reset, a reconnect re-reads or resends them.
+            else if (reply.reason === 'full' || reply.reason === 'rev' && !reply.head) { }
+            else attempt.sending = false; // A contradictory answer with no matching branch: never resend blindly; the next prepare() re-decides.
         });
     }
     pull(head: B) {
