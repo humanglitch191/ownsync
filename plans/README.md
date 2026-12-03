@@ -9,7 +9,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
 | 001 | Verification baseline + AGENTS.md | P1 | S | — | DONE (5c42a0a; verify 119 s clean) |
-| 002 | Dependency/lockfile hygiene | P1 | S | (001) | TODO |
+| 002 | Dependency/lockfile hygiene | P1 | S | (001) | IN PROGRESS (reconciled into the queue after the 003 priority; drift-adjusted: engines done by 001) |
 | 003 | Release pipeline: test gate, caching, action pinning | P1 | S | — | DONE (f9c86b8..2332b58; suites gate Build/attest/publish on the tagged commit) |
 | 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | DONE (2ca33e8..8a1d5eb; 130/130 server tests) |
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | DONE (70846ee; alarm branches on time-since-expiry — the plan's sealed-presence branch would have wiped used rooms at 2 min) |
@@ -24,9 +24,9 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | DONE (92668e2; workerd SQLite caps statements at 100 bound params — batch size recorded in code) |
 | 016 | Reconnect sweep — REVISED: measure first, then `touched`-set gating (first post-startup pass full) | P1 | M | 011, 013/014 | DONE (5c71e58; 7 verify rounds on gpt-6.2-sol, all findings closed — marks reconciled with state at answers/settle/first-pass, both branches; bench: clean reconnect 14,000 reads→0, pending 700; 11 regressions incl. daily-limit and fresh-client disk-load) |
-| 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
+| 017 | Status panel incremental updates | P2 | M | (016 nice) | IN PROGRESS (bundled with 019; measurement-gated per the review requirement) |
 | 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
-| 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
+| 019 | Startup: connect during openKnown | P2 | M | (016 first) | IN PROGRESS (bundled with 017; Step 0 safety verification mandatory after the 011/012/016 landings) |
 | 020 | Snapshot day-check cache | P2 | S–M | — | DONE (7ef42bc; key spelled snapshot-days to dodge recover()'s snapshot/ scan; "day" refusal self-heals the cache) |
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | DONE (ef53f34+60a1c80; main.js ~unchanged bytes as planned; manual on-device smoke noted: startup, one legacy move screen, one QR) |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
