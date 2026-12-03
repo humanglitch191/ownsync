@@ -8,6 +8,7 @@ import {createJiti} from "jiti";
 import {EditorState} from "@codemirror/state";
 import {TypingCopy,TypingStore} from "../../src/adapter/typingCopy.ts";
 import {ProjectionPort} from "../../src/adapter/files.ts";
+import type {State} from "../../src/engine/item.ts";
 import type {Value} from "../../src/engine/client/seal.ts";
 import type {Put,VersionInfo} from "../../../server/src/itemsCodec.ts";
 import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
@@ -855,4 +856,480 @@ test("a transient empty editor during same-text catch-up does not strand the pro
     assert.equal(puts,1);
     assert.equal(waiting,undefined);
     assert.equal(writesBeforeEdit,1);
+});
+
+// Reconnect-gate fixtures: a settled vault on a database that counts item-row
+// transactions, an attach adapter whose host view is the texts map (the file
+// session.ts reads from disk), and a client factory over the same storage.
+class GateDatabase extends ClientDatabase{
+    itemReads=0;keysScans=0;
+    async update<T,R>(key:string,change:(old:T|undefined)=>{put?:T;remove?:true;result:R}):Promise<R>{
+        if(key.startsWith('item/'))this.itemReads++;
+        return super.update<T,R>(key,change);
+    }
+    async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
+}
+function gateRig(merge:(base:Value,mine:Value)=>{value:Value;hunks:readonly unknown[]}=
+    ()=>assert.fail('unexpected merge')){
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const texts=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            return {disk:texts.get(h.item)??'',adapter:{sample:()=>({value:texts.get(h.item)??'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){texts.set(h.item,String(q.target));return 'installed'}},
+                merge};
+        }};
+    const client=()=>new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    return {keys,db,texts,problems,adapter,client};
+}
+// One settled note row; with `pending`, the row instead carries a persisted
+// pending attempt the way an offline save leaves it (disk and mine at the new
+// text, base at the old one, attempt left sending).
+async function seedNote(v:VaultClient,db:ClientDatabase,texts:Map<string,string>,item:string,inc:string,
+                        path:string,content:string,pending?:string){
+    texts.set(item,pending??content);
+    const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+    await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+        adapter:{sample:()=>({value:texts.get(item)!,generation:0,diskGeneration:0}),prepare(){},
+            install(q:{target:unknown}){texts.set(item,String(q.target));return 'installed' as const},
+            alternatePath:()=>base.path!},
+        merge:()=>assert.fail('unexpected merge')},pending??content);
+    if(pending!==undefined){
+        const rowKey='item/'+JSON.stringify([v.codec.vault,item,inc]);
+        const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowKey,s=>({result:s}));
+        assert.ok(stored);
+        const op=id();
+        const attempt={put:{op,item,inc,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+            hold:false,keep:[],release:[],chunks:[],
+            head:{...stored.base,op,rev:stored.base.rev+1,content:pending}},
+            mine:pending,sending:true};
+        await db.update<State<Opened,Value>,void>(rowKey,s=>({put:{...s!,disk:pending,mine:pending,attempts:[attempt]},result:undefined}));
+    }
+    return base;
+}
+
+test('a persisted pending offline edit publishes on the first sweep after restart',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    t.after(async()=>{void db.close()});
+    const item=id(),inc=id();
+    await seedNote(client(),db,texts,item,inc,'note.md','saved text','saved text typed offline before closing');
+    const sent:{t:string;op?:string;expect?:number}[]=[];
+    const reader=client();
+    reader.connection.send=f=>{sent.push(f);return true};
+    await reader.openKnown(); // restart: startup opens every item and publishes nothing
+    assert.equal(sent.length,0);
+    const passes=t.mock.method(reader,'syncPass');
+    reader['changeStatus']('connecting');
+    reader['changeStatus']('synced'); // the first post-startup sweep is full by design
+    await passes.mock.calls[0]!.result;
+    await reader.settled();
+    const put=sent.find(f=>f.t==='put');
+    assert.ok(put,'the first sweep publishes the persisted pending edit');
+    // The worker's acknowledgement clears the attempt: the edit is fully sent.
+    await reader['receive']({t:'ok',op:put.op!,rev:put.expect!+1});
+    await reader.settled();
+    assert.equal(await (await reader.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,[]);
+});
+
+test('a second reconnect sweep performs no state reads for untouched items',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const items:string[]=[];
+    for(let n=0;n<4;n++)items.push(id()),await seedNote(v,db,texts,items[n]!,id(),`note ${n}.md`,'settled '+n);
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the full startup pass settles the gate
+    assert.equal(v['settledOnce'],true);
+    db.itemReads=0;
+    await sweep(); // a later reconnect with no mutations and no inbox rows
+    assert.equal(db.itemReads,0,'untouched items cost zero state()/turn reads');
+    for(const item of items)assert.equal(await v.itemStatus(item),'ready');
+    assert.deepEqual(problems,[]);
+});
+
+test('a host-mutation flow with no marking-method call still publishes on reconnect',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'gate.md','saved');
+    const marked=['create','replace','resolve','restoreVersion','answerMissing','retryItem'] as const;
+    const spies=marked.map(name=>t.mock.method(v,name));
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled(); // startup sync settles the gate
+    assert.equal(v['settledOnce'],true);
+    assert.equal(puts.length,0);
+    // The Obsidian modify path (session.ts observe): a save while offline mutates
+    // through LocalItem only — no marking method of the original list is involved.
+    v['changeStatus']('offline');
+    const local=await v.item(item);
+    const text='saved then typed offline';
+    texts.set(item,text);
+    await local.diskSaved(text,local.captureDiskSave());
+    await v.flush(item);
+    for(const spy of spies)assert.equal(spy.mock.callCount(),0);
+    assert.deepEqual(await db.keys(v['prefix']+'in/'),[]);
+    const pending=await local.enqueue();
+    assert.ok(pending && pending.head.content==='saved then typed offline');
+    assert.equal(v['touchedItems'].has(item),true,'flush marks the host-mutation path');
+    // Reconnect: the gated sweep must still publish it.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.op,pending.op);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.deepEqual(problems,[]);
+});
+
+test('a put sent during the settling pass and never acknowledged re-sends on reconnect',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'drop.md','saved','saved typed offline before the drop');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass sends the persisted put
+    assert.equal(puts.length,1);
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the send site marks the item');
+    // The connection drops before any ok arrives: the gated reconnect must
+    // re-send the unacknowledged put rather than skip its item.
+    await sweep();
+    assert.equal(puts.length,2,'the gated sweep re-sends the unacknowledged put');
+    assert.equal(puts[1]!.op,puts[0]!.op);
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,[]);
+});
+
+test('a put refused at its first dispatch re-sends on reconnect and retires after the acknowledgement',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'fail.md','saved','saved typed offline before the drop');
+    const puts:{op:string;expect:number;refused:boolean}[]=[];
+    // The settling pass prepares the put but the connection refuses the frame:
+    // no dispatch, no inflight — and the settle clear already ran before it.
+    let refuse=true;
+    v.connection.send=f=>{if(f.t==='put'){puts.push({op:f.op,expect:f.expect,refused:refuse});if(refuse)return false}return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass: preparation mark, dispatch refused
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.refused,true,'the settling-pass dispatch was refused');
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the preparation mark survives the refused dispatch');
+    // The gated reconnect re-sends the SAME operation, not a new one.
+    refuse=false;
+    await sweep();
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.refused,false);
+    assert.equal(puts[1]!.op,puts[0]!.op,'the gated sweep retries the refused op');
+    // The acknowledgement clears the attempt and retires the mark.
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false,'a clean acknowledgement retires the mark');
+    // A later clean sweep pays nothing for this item.
+    db.itemReads=0;
+    await sweep();
+    assert.equal(db.itemReads,0);
+    assert.deepEqual(problems,[]);
+});
+
+test('a chunk refusal keeps the pending put marked so reconnect re-sends it',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'chunk.md','saved','saved typed offline before the refusal');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass sends the put
+    assert.equal(puts.length,1);
+    // The worker answers with a chunk refusal: the attempt stays pending, the
+    // item is blocked, and the answer's retire check must keep the mark.
+    await v['receive']({t:'refused',op:puts[0]!.op,reason:'chunk',head:null});
+    await v.settled();
+    assert.equal(v['touchedItems'].has(item),true,'a refusal keeping work keeps the mark');
+    const pending=await (await v.item(item)).enqueue();
+    assert.ok(pending && pending.op===puts[0]!.op,'the attempt stays pending');
+    // Reconnect clears the block; the gated sweep re-sends the SAME operation.
+    await sweep();
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.op,puts[0]!.op);
+    // The acknowledgement then clears the attempt and retires the mark.
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,['Error: Put refused: chunk']);
+});
+
+test('a replacement queued behind a running answer keeps its mark across the offline drop',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const texts=new Map<string,string>(),problems:string[]=[];
+    // Production keeps the editor view and the disk file separate: sample() reads
+    // the editor, install writes the file, and a host save reports the file.
+    const editor=new Map<string,string>(),file=new Map<string,string>();
+    // A gate in the projection verify parks the answer's follow-up publish
+    // mid-action, so a mutation can be queued behind it deterministically.
+    let hold=false,parked=false,resume:(value:{kind:'installed'})=>void=()=>{};
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            return {disk:file.get(h.item),adapter:{sample:()=>({value:editor.get(h.item)!,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){file.set(h.item,String(q.target));return 'installed' as const},
+                verify(){if(hold){hold=false;parked=true;return new Promise<{kind:'installed'}>(r=>{resume=r})}
+                    return Promise.resolve({kind:'installed'})}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'race.md','saved','typed offline before the answer');
+    editor.set(item,texts.get(item)!);file.set(item,texts.get(item)!);
+    // The host save after an offline edit: Obsidian wrote the editor's text.
+    const save=async()=>{file.set(item,editor.get(item)!);
+        const local=await v.item(item);
+        await local.diskSaved(file.get(item)!,local.captureDiskSave())};
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled(); // the settling pass sends the put
+    assert.equal(puts.length,1);
+    // Park the answer's handler inside its follow-up publish.
+    hold=true;
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await new Promise<void>(resolve=>{const check=()=>{parked?resolve():setTimeout(check,0)};check()});
+    // Queue the replacement behind the parked answer, then drop the connection
+    // before the answer's tail (and retire) or the replacement's action can run.
+    // The editor still shows the old text while the parked tail's freeze observes
+    // it (a mid-flight answer must not capture not-yet-accepted editor text); the
+    // screen passed to replace matches the editor at queue time.
+    const observed={value:editor.get(item)!,generation:0,diskGeneration:0};
+    const replacement=v.replace(item,'typed a replacement during the answer',observed,puts[0]!.op);
+    v['changeStatus']('offline');
+    resume({kind:'installed'}); // the answer's tail completes and retires — after the queue, before the replacement
+    assert.equal(await replacement,true);
+    // The host view now shows the accepted replacement; Obsidian's autosave
+    // reports it as the new disk contents.
+    editor.set(item,'typed a replacement during the answer');
+    await save();
+    await v.settled();
+    // The replacement's action marked after the answer's retire; its offline
+    // publish froze a durable held attempt (freeze runs before publish's offline
+    // status guard) without ever reaching the preparation site.
+    assert.equal(v['touchedItems'].has(item),true);
+    const local=await v.item(item);
+    const pending=await local.enqueue();
+    assert.ok(pending && pending.head.content==='typed a replacement during the answer');
+    assert.equal(pending.hold,true);
+    assert.equal(puts.length,1);
+    // The gated reconnect publishes the replacement; the acknowledgement clears
+    // the attempt. The mark stays for now — the held replacement leaves dirty
+    // set (the disk report is outstanding), which the retire condition counts
+    // as pending work.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,2);
+    assert.equal(puts[1]!.op,pending.op);
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),true,'dirty work keeps the mark past the ack');
+    // The next host save clears dirty — the item is fully clean and retires at
+    // the acknowledgement of the further edit it produces.
+    editor.set(item,'typed a replacement during the answer, then more');
+    await save();
+    assert.equal((await local.state()).dirty,false);
+    await v.flush(item);
+    await v.settled();
+    assert.equal(puts.length,3);
+    await v['receive']({t:'ok',op:puts[2]!.op,rev:puts[2]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a daily-limit settle keeps the marks of items with durable pending work',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'limit.md','saved text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    // An Obsidian-style offline save: the host reports the new disk contents;
+    // flush marks in-chain and freezes a durable attempt that cannot dispatch.
+    const local=await v.item(item);
+    texts.set(item,'saved text typed offline before the daily limit');
+    await local.diskSaved(texts.get(item)!,local.captureDiskSave());
+    await v.flush(item);
+    await v.settled();
+    assert.ok(await local.enqueue(),'the offline save froze a durable attempt');
+    // The first sweep runs at daily limit: nothing dispatches, the attempt stays,
+    // and the settle's retirement pass must keep the item's mark.
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await v.settled();
+    assert.equal(puts.length,0);
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the settle retirement pass keeps pending marks');
+    // The gated sweep at synced publishes the durable attempt.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,1);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a created item is marked before its first durable placement',async t=>{
+    const {db,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    // Prevent create's trailing flush from publishing: the mark must already
+    // exist when the placement itself becomes durable. The no-op implementation
+    // matters — a bare mock would call through to the real flush.
+    const flush=t.mock.method(v,'flush',async()=>{});
+    const item=await v.create('created.md','note');
+    assert.equal(flush.mock.callCount(),1);
+    assert.equal(v['touchedItems'].has(item),true,'the mark lands with the placement, before any publish');
+    const state=await (await v.item(item)).state();
+    assert.equal(state.placement?.path,'created.md');
+    assert.equal(state.placement?.deleted,false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a fresh client marks disk-loaded pending work at its first pass',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const item=id(),inc=id();
+    // Client A persists a pending offline edit, then closes.
+    await seedNote(client(),db,texts,item,inc,'fresh.md','saved text','saved text typed offline before closing');
+    // A fresh client B opens the same vault: the attempt is durable on disk and
+    // B's in-memory mark set starts empty.
+    const b=client();
+    t.after(async()=>{b.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    b.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await b.openKnown();
+    assert.equal(b['touchedItems'].has(item),false);
+    // B's first sweep runs at daily limit: nothing dispatches, but the first
+    // pass's mark-or-retire reconciliation must claim the disk-loaded work.
+    const passes=t.mock.method(b,'syncPass');
+    b['changeStatus']('connecting');
+    b['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await b.settled();
+    assert.equal(puts.length,0);
+    assert.equal(b['settledOnce'],true);
+    assert.equal(b['touchedItems'].has(item),true,'the first pass marks disk-loaded pending work');
+    // The gated sweep at synced publishes it; the acknowledgement retires.
+    b['changeStatus']('connecting');
+    b['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await b.settled();
+    assert.equal(puts.length,1);
+    await b['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await b.settled();
+    assert.equal(await (await b.item(item)).enqueue(),undefined);
+    assert.equal(b['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a fresh client marks a drained inbox item whose attempt survives the first pass',async t=>{
+    // A real merge: the drained delivery combines with the local pending text
+    // instead of failing like the assert.fail default of the other rigs.
+    const {db,texts,problems,client}=gateRig((base,mine)=>({value:mine,hunks:[]}));
+    const item=id(),inc=id();
+    // Client A persists a pending offline edit and a catch-up inbox frame, then closes.
+    const a=client();
+    await seedNote(a,db,texts,item,inc,'inbox.md','saved text','saved text typed offline before closing');
+    const h:Opened={...a['initial'](item,inc,'note'),deleted:false,path:'inbox.md',rev:2,op:id(),
+        content:'a newer delivery from another device'};
+    const saved=await a.codec.put({head:h,item,inc,op:h.op,expect:1,epoch:0,path:h.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail('inline note'));
+    await a['receive']({t:'item',...saved,rev:2,seq:3,at:0});
+    await a.settled();
+    // A fresh client B opens the same vault and runs its first sweep at daily limit.
+    const b=client();
+    t.after(async()=>{b.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    b.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await b.openKnown();
+    assert.equal(b['touchedItems'].has(item),false);
+    const passes=t.mock.method(b,'syncPass');
+    b['changeStatus']('connecting');
+    b['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await b.settled();
+    // The inbox drained; the merged delivery left a durable attempt that could
+    // not dispatch; the reconciliation marked the item.
+    assert.deepEqual(await db.keys(b['prefix']+'in/'),[]);
+    assert.equal(puts.length,0);
+    const local=await b.item(item);
+    const pending=await local.enqueue();
+    assert.ok(pending,'the drained delivery leaves a durable attempt');
+    assert.equal(pending.head.content,'saved text typed offline before closing');
+    assert.equal(b['settledOnce'],true);
+    assert.equal(b['touchedItems'].has(item),true,'the first pass reconciles inbox items too');
+    // The gated sweep at synced publishes it; the acknowledgement retires.
+    b['changeStatus']('connecting');
+    b['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await b.settled();
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.op,pending.op);
+    await b['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await b.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(b['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
 });

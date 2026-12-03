@@ -79,6 +79,18 @@ export class VaultClient {
     private failed = new Set<string>();
     private blocked = new Set<string>();
     private oversized=new Map<string,number>();
+    // Negative size cache: items known to fit the current budget, so ordinary
+    // items skip the oversize re-read until the budget generation changes.
+    private fitItems=new Set<string>();
+    private lastBudget=0;
+    // The reconnect gate: every mutation path marks its item here, and after the
+    // first full post-startup pass the sweep revisits only inbox rows and marked
+    // items. flush() marks as well — Obsidian's host events mutate through
+    // LocalItem methods (diskSaved/outsideSave/diskRemoved/retry) whose only
+    // engine entry point is flush(), so without marking there a reconnect would
+    // skip their persisted pending attempts.
+    private touchedItems=new Set<string>();
+    private settledOnce=false;
     private generation=0;
     private status:Status="offline";
     private readonly screen=fresh();
@@ -117,6 +129,7 @@ export class VaultClient {
             read:(n,stage)=>chunkStore(db.update<Uint8Array,Uint8Array|undefined>(this.prefix+"chunk/"+stage+"/"+n,x=>({result:x}))),
             write:(n,b,stage)=>chunkStore(db.update(this.prefix+"chunk/"+stage+"/"+n,()=>({put:b,result:undefined})))
         },budget,(epoch,head,slot,owner)=>this.permits(epoch,head,slot,owner));
+        this.lastBudget=this.codec.allowance.bytes;
         const sink:ConnectionSink={
             cursor:async()=>{
                 let seq=await db.update<number,number>(this.prefix+"cursor",v=>({result:v??0}));
@@ -243,8 +256,13 @@ export class VaultClient {
     }
     async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
         checkPath(path);
-        const local=await this.open({...this.initial(item,inc,kind),path});
-        await local.retry({path,deleted:false});
+        // The creation placement becomes durable the moment retry() lands; the
+        // mark must already be there, inside the chain, before that mutation.
+        await this.serialize(item,async()=>{
+            this.touchedItems.add(item);
+            const local=await this.open({...this.initial(item,inc,kind),path});
+            await local.retry({path,deleted:false});
+        });
         await this.flush(item);
         return item;
     }
@@ -384,6 +402,7 @@ export class VaultClient {
     }
     async answerMissing(item:string,answer:"delete everywhere"|"bring back",expected?:{op:string;path:string},absent?:()=>Promise<boolean>){
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const local=await this.item(item);
             const state=await local.state();
             if(!local.missing || expected && (state.base.op!==expected.op || state.base.path!==expected.path) || absent && !await absent())return false;
@@ -411,9 +430,11 @@ export class VaultClient {
     }
     resumePending(){return this.recover()}
     private async recover(){
+        const full=!this.settledOnce;
         const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+','), inbox=this.prefix+"in/";
         const pendingKeys=await this.db.keys(inbox);
-        const ids=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
+        const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
+        const ids=new Set(inboxItems);
         const rows=new Map(localKeys.map(key=>[JSON.parse(key.slice(5))[1] as string,key]));
         for(const item of rows.keys())ids.add(item);
         if(this.status==="synced"){
@@ -422,11 +443,59 @@ export class VaultClient {
                 this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
             }
         }
+        // First-pass reconciliation: durable work loaded from disk starts
+        // unmarked, and a daily-limit publish exits at the status guard before
+        // the preparation site. Mirror the retire predicate, one state read per
+        // item, so after any first pass the marks are exactly the items with
+        // durable pending work — in-session or loaded from disk, inbox rows
+        // included. The settle's retirement visit below re-checks the items
+        // that were already marked before this pass.
+        const reconcile=async(item:string)=>{
+            const local=await this.sessions.get(item);
+            if(!local)return;
+            const after=await local.state();
+            if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
+                this.touchedItems.add(item);
+            else this.touchedItems.delete(item);
+        };
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
             if(await this.sizePaused(item))return;
-            if(rows.has(item))await this.storedItem(item,rows.get(item));
-            await this.drain(item);await this.publish(item);
+            if(inboxItems.has(item)){
+                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                await this.drain(item);await this.publish(item);
+                if(full)await reconcile(item);
+                return;
+            }
+            // The first pass after startup is full by design — persisted pending
+            // offline edits flush there; later passes trust that any mutation goes
+            // through a marking path, flush() included.
+            if(full){
+                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                await this.publish(item);
+                await reconcile(item);
+                return;
+            }
+            if(this.touchedItems.has(item))await this.publish(item);
         }));
+        if(full){
+            this.settledOnce=true;
+            // The settle point retires per item, inside each item's own chain —
+            // the same conditional predicate as the answer tail. Items whose
+            // full-pass work is fully consumed drop their marks; items with
+            // durable pending work (an offline or daily-limit attempt that could
+            // not dispatch, a held replacement, an unreported disk save) keep
+            // them so gated sweeps resume them. Mutations queued after these
+            // actions land later in the same chain and re-mark, so the order
+            // is safe. Marks made after this snapshot are left for later sweeps.
+            for(const item of [...this.touchedItems])
+                this.observe(item,this.serialize(item,async()=>{
+                    const local=await this.storedItem(item);
+                    if(!local)return;
+                    const after=await local.state();
+                    if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
+                        this.touchedItems.delete(item);
+                }));
+        }
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
@@ -434,7 +503,10 @@ export class VaultClient {
             await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
             this.failed.delete(f.item);
             if(this.status==="synced" || this.status==="daily limit")
-                this.observe(f.item,this.serialize(f.item,async()=>{await this.drain(f.item);await this.publish(f.item)}));
+                this.observe(f.item,this.serialize(f.item,async()=>{
+                    this.touchedItems.add(f.item);
+                    await this.drain(f.item);await this.publish(f.item);
+                }));
             return;
         }
         if(f.t==="ok" || f.t==="refused"){
@@ -474,6 +546,22 @@ export class VaultClient {
                 });
                 if(this.inflight.get(item)===f.op)this.inflight.delete(item);
                 await this.publish(item);
+                // Retire only when nothing is pending after the answer and its
+                // follow-up publish — the same fields waitingReason reads. An
+                // answer that leaves work (a refusal keeping the attempt, a
+                // blocked item, a put still in flight, or one merely prepared
+                // and undispatched) keeps its mark so gated sweeps resume it.
+                // The check runs after the publish because the ok-advance
+                // projects a fresh intent that only that publish consumes.
+                // Ordering rule: every touchedItems mutation — add and delete —
+                // happens inside a per-item serialize action, so marks and
+                // retires are totally ordered by the chain: a queued mutation's
+                // mark lands after a running answer's retire, never before it.
+                // Marks are reconciled with state at the answer tail, at the
+                // settle point, and at the first pass's completion alike.
+                const after=await local.state();
+                if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
+                    this.touchedItems.delete(item);
             }));
             return;
         }
@@ -520,9 +608,14 @@ export class VaultClient {
     }
     private async sizePaused(item:string){
         if(this.oversized.get(item)===this.codec.allowance.bytes)return true;
+        if(this.codec.allowance.bytes===this.lastBudget && this.fitItems.has(item))return false;
         const limit=await this.db.update<number,number|undefined>(this.prefix+"oversize/"+item,n=>({result:n}));
-        if(limit!==this.codec.allowance.bytes)return false;
-        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");return true;
+        if(limit!==this.codec.allowance.bytes){
+            if(this.codec.allowance.bytes===this.lastBudget)this.fitItems.add(item);
+            return false;
+        }
+        this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");
+        this.fitItems.delete(item);return true;
     }
     private async pauseSize(item:string){
         this.oversized.set(item,this.codec.allowance.bytes);this.adapter.itemStatus?.(item,"too large for this device");
@@ -545,9 +638,10 @@ export class VaultClient {
     async retryItem(item:string){
         this.noRoom.delete(item);
         await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
-        this.oversized.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
+        this.oversized.delete(item);this.fitItems.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
         this.inflight.delete(item);
         await this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             await this.storedItem(item);
             await this.drain(item);await this.publish(item);
         });
@@ -555,6 +649,7 @@ export class VaultClient {
     async changeBudget(bytes:number){
         if(bytes===this.codec.allowance.bytes)return;
         this.codec.allowance.resize(bytes);
+        this.fitItems.clear();this.lastBudget=bytes;
         await this.retrySizePaused();
     }
     async retrySizePaused(){
@@ -688,6 +783,7 @@ export class VaultClient {
     }
     async flush(item:string){
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const empty=await this.drain(item);
             await this.publish(item);
             if(empty && this.status==="synced" && this.waitingForList){
@@ -749,6 +845,11 @@ export class VaultClient {
             await local.retry();await local.freeze();p=await local.enqueue();
         }
         if(!p || !this.connection.canWrite(p.epoch))return;
+        // A prepared put must keep its item marked even when the dispatch below
+        // fails (a generation change mid-seal, or the connection refusing the
+        // frame): with no inbox row, only a marked item is re-examined by the
+        // gated sweeps, and the settle clear runs before this pass's tasks.
+        this.touchedItems.add(item);
         const generation=this.generation;
         let wire;
         try{wire=await this.codec.put(p,piece=>this.upload(piece))}
@@ -758,6 +859,7 @@ export class VaultClient {
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
         return this.serialize(item,async()=>{
+            this.touchedItems.add(item);
             const local=await this.item(item);
             const accepted=await local.replace(value,screen,op,release);
             if(accepted)await this.publish(item);
