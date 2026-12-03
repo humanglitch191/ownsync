@@ -229,6 +229,19 @@ test("pairing mailbox: put once, get once, then gone", async () => {
 	assert.equal((await fetch(`http://localhost:${PORT}/pair/${vault()}`, { method: "PUT", body: new Uint8Array(2000) })).status, 400);
 });
 
+test("a flood of pairing PUTs from one network is refused before any room is made", async () => {
+	const home = `http://localhost:${PORT}`, ip = { "CF-Connecting-IP": "2001:db8:f00d::1" };
+	// Twenty unique rooms from one /64 go through; the twenty-first within the hour is told to wait.
+	for (let i = 0; i < 20; i++) assert.equal((await fetch(`${home}/pair/${vault()}`, { method: "PUT", headers: ip, body: bytes("sealed") })).status, 204);
+	const refusedRoom = vault();
+	const refused = await fetch(`${home}/pair/${refusedRoom}`, { method: "PUT", headers: ip, body: bytes("sealed") });
+	assert.equal(refused.status, 429);
+	assert.equal(await refused.text(), "try again later");
+	// Nothing was left behind: the refused room was never made, and another network still pairs.
+	assert.equal((await fetch(`${home}/pair/${refusedRoom}`, { method: "GET" })).status, 404);
+	assert.equal((await fetch(`${home}/pair/${vault()}`, { method: "PUT", headers: { "CF-Connecting-IP": "2001:db8:f00d:1::1" }, body: bytes("sealed") })).status, 204);
+});
+
 test("membership records: readable without a token, stored in order, first come first served, shown to the others", async () => {
 	const v = vault(), tok = token();
 	const stranger = await connect(v);
@@ -342,6 +355,23 @@ test("devices report a status: one short ID per connection, last online from the
 	s = await statsUntil(v, (s) => s.devices.every((d) => !d.online));
 	assert.equal(s.devices.length, 64);
 	assert.ok(!s.devices.some((d) => d.id === "ABCD0001"), "the device seen longest ago went");
+});
+
+test("names with bidi overrides and zero-width characters are stored stripped, as the plugin's own display path does", async () => {
+	const v = vault(), tok = token();
+	const a = await connect(v, tok);
+	await a.catchUp(0);
+	try {
+		const names = (json: unknown) => fetch(`http://localhost:${PORT}/vault/${v}/names`, { method: "POST", body: new Uint8Array([...tok, ...bytes(JSON.stringify(json))]) });
+		const home = `http://localhost:${PORT}`;
+		// A bidi override (U+202E), a zero-width joiner (U+200D) and a normal word: only the word is stored.
+		const spoofed = await names({ device: "ABCD0666", name: "\u202EP\u200Dixel\u202E", vault: "Perso\u202Enal" });
+		assert.equal(spoofed.status, 200);
+		assert.deepEqual(((await spoofed.json()) as { names?: Record<string, string> }).names, { ABCD0666: "Pixel" });
+		const again = await names({ device: "ABCD0666", name: "\u202EP\u200Dixel", vault: "Perso\u202Enal" });
+		assert.deepEqual(((await again.json()) as { names?: Record<string, string> }).names, { ABCD0666: "Pixel" });
+		assert.equal((await stats(home, v)).name, "Personal");
+	} finally { a.ws.close(); }
 });
 
 test("leaving reports just this installation on the dashboard and keeps the vault token and log", async () => {

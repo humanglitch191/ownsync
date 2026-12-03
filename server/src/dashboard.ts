@@ -81,8 +81,8 @@ const LATEST_MS = 12 * 60 * 60 * 1000;
 const SESSION_MS = 12 * 60 * 60 * 1000, CHALLENGE_MS = 5 * 60 * 1000, ENROL_MS = 10 * 60 * 1000, MAX_ENROLMENTS = 5;
 // The setup key works this long after a deploy; then only a new SETUP_KEY (a new deploy) opens it again.
 export const SETUP_WINDOW_MS = 10 * 60 * 1000;
-// Wrong setup keys per connection per hour, and from everywhere together: only a large botnet reaches the second.
-const MAX_TRIES = 10, MAX_TRIES_ALL = 1000, LOCK_MS = 60 * 60 * 1000;
+// Wrong setup keys per connection per hour: this cap alone is the guess-rate brake.
+const MAX_TRIES = 10, LOCK_MS = 60 * 60 * 1000;
 const COOKIE = "__Host-vs";
 const UNKNOWN_PASSKEY = "That passkey isn't one this dashboard knows.";
 const LOST_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
@@ -133,8 +133,10 @@ export class Dashboard {
 		// Wrong tries count against the setup key they were made against: setting a new one starts afresh.
 		this.sql.exec("DELETE FROM tries WHERE at < ? OR key != ?", now - LOCK_MS, setupKey);
 		const mine = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tries WHERE who = ?", who).one().n;
-		const all = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tries").one().n;
-		if (mine >= MAX_TRIES || all >= MAX_TRIES_ALL) return { error: "locked" };
+		// The per-/64 cap alone is the brake: it bounds any single network's guess rate, a distributed attacker's
+		// aggregate rate is bounded by their footprint, and the proof is a constant-time equality against a 12+
+		// character passphrase — a global cap only ever rejected the legitimate owner.
+		if (mine >= MAX_TRIES) return { error: "locked" };
 		if (!same(given, expected)) {
 			this.sql.exec("INSERT INTO tries (at, key, who) VALUES (?, ?, ?)", now, setupKey, who);
 			return { error: "wrong key" };

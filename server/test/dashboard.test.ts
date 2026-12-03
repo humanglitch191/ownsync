@@ -191,6 +191,17 @@ test("wrong setup keys lock out that connection (an IPv6 /64) after 10 in an hou
 	assert.deepEqual((await setup(SETUP_KEY, { ip: "2001:db8:0:8::1" })).body, { error: "used" }); // the next /64 gets the real answer
 });
 
+test("a correct setup key proof enrols even after a thousand wrong tries from distinct addresses", async () => {
+	const NEW = "proof-under-pressure-0123";
+	// A botnet sprays a thousand wrong proofs, each from its own address, against a fresh setup key.
+	const spray = (i: number) => setup(`wrong-guess-${i}`, { ip: `198.51.${Math.floor(i / 256)}.${i % 256}`, newKey: NEW });
+	for (let i = 0; i < 1000; i += 50) await Promise.all(Array.from({ length: 50 }, (_, k) => spray(i + k)));
+	// The real owner, from a clean address, still enrols: only the per-connection cap is the brake.
+	const good = await setup(NEW, { ip: "203.0.113.77", newKey: NEW });
+	assert.equal(good.status, 200);
+	assert.ok(good.body.token);
+});
+
 test("a new setup key (the owner redeployed) replaces every passkey and ends every session", async () => {
 	const NEW = "a-brand-new-setup-key";
 	const old = await OWNER_KEY.get((await call("/api/login/options", {})).body as { challenge: string });
