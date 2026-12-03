@@ -1,9 +1,9 @@
 import {hex,sha256} from '../../../protocol/ownsync';
 import {Modal, type App} from 'obsidian';
 import {Flow,type List,type Result} from './flow';
-import {ListModal} from './listModal';
+import {ListModal,type Tab} from './listModal';
 import {deletedList,historyList,recoveryTabs,snapshotsList,type RecoveryHost,type HistoryVersion,type DeletedItem,type SnapshotSummary,type SnapshotNote} from './recovery';
-import {missingList,type Missing} from './missing';
+import {keptList,missingList,type Kept,type Missing} from './missing';
 import {unsavedList,type Unsaved} from './unsaved';
 import type {VaultSession} from '../session';
 import type {VersionKey} from '../engine/item';
@@ -69,7 +69,7 @@ export class SessionScreens {
             }
             return completed(failed,rows.length);
         };
-        this.modal('missing',()=>{
+        const gone=():List<Missing>=>{
             const list=missingList({missing:()=>[],bringBack:r=>answer(r,'bring back'),deleteEverywhere:r=>answer(r,'delete everywhere')});
             list.load=async()=>{
                 const rows:Missing[]=[];
@@ -80,7 +80,28 @@ export class SessionScreens {
                 }
                 return rows;
             };
-            return new ListModal(this.app,new Flow(list,say));
+            return list;
+        };
+        const kept=():List<Kept>=>keptList({
+            kept:async()=>{
+                const rows:Kept[]=[];
+                for(const delivery of await s.quarantined())
+                    rows.push({item:delivery.item,seq:delivery.seq,name:s.pathOf(delivery.item)??delivery.item});
+                return rows;
+            },
+            text:async k=>show((await s.recoverQuarantined(k.item,k.seq)).content),
+            copy:async k=>{
+                const content=(await s.recoverQuarantined(k.item,k.seq)).content;
+                return typeof content==='string'?content:undefined;
+            },
+            drop:async k=>this.current()&&await s.dropQuarantined(k.item,k.seq)?'done':'changed',
+        });
+        this.modal('missing',()=>{
+            const tabs:Tab<unknown>[]=[
+                {label:'Gone from this device',list:()=>gone()},
+                {label:'Kept for review',list:()=>kept()},
+            ];
+            return new ListModal(this.app,new Flow(gone(),say),tabs);
         });
     }
     openTyping(){
