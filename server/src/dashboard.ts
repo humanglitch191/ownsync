@@ -151,6 +151,14 @@ export class Dashboard {
 		return { token: b64url(token) };
 	}
 
+	// The shared shape of the vault-scoped routes: the vault must exist, and an RPC error becomes an HTTP one.
+	// The refusal status stays per-route (move 409, the rest 400) because the dashboard's tests pin it.
+	private vaultRoute(m: RegExpMatchArray, fn: (vault: VaultRpc) => Promise<unknown>, refusal = 409): Promise<Response> {
+		const id = m[1]!;
+		if (!this.vaults().some((v) => v.id === id)) return Promise.resolve(fail(404, "no such vault"));
+		return fn(this.vault(id)).then((r) => "error" in (r as { error?: string }) ? fail(refusal, (r as { error: string }).error) : json(r));
+	}
+
 	async handle(req: Request): Promise<Response> {
 		const url = new URL(req.url), path = url.pathname, site = this.site();
 		if (req.method === "GET" && path === "/api/overview") {
@@ -207,51 +215,30 @@ export class Dashboard {
 		const session = await this.session(req);
 		if (!session) return fail(401, "signed out");
 		const label = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/label$/);
-		if (label) {
-			if (!this.vaults().some((v) => v.id === label[1])) return fail(404, "no such vault");
+		if (label) return this.vaultRoute(label, async () => {
 			this.sql.exec("UPDATE vaults SET label = ? WHERE id = ?", String(body.label ?? "").trim().slice(0, 40), label[1]!);
-			return json({ ok: true });
-		}
+			return { ok: true };
+		});
 		// A name the owner gives a device here (the random ID stays its name otherwise). Typed on this page, so
 		// stored readable, like a vault's label: devices never send their names to the server.
 		const device = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/devices\/([0-9A-F]{8})\/label$/);
-		if (device) {
-			if (!this.vaults().some((v) => v.id === device[1])) return fail(404, "no such vault");
+		if (device) return this.vaultRoute(device, async () => {
 			const name = String(body.label ?? "").trim().slice(0, 40);
 			if (name) this.sql.exec("INSERT OR REPLACE INTO device_labels (vault, device, label) VALUES (?, ?, ?)", device[1]!, device[2]!, name);
 			else this.sql.exec("DELETE FROM device_labels WHERE vault = ? AND device = ?", device[1]!, device[2]!);
-			return json({ ok: true });
-		}
+			return { ok: true };
+		});
 		const move = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/move$/);
-		if (move) {
-			if (!this.vaults().some(v => v.id === move[1])) return fail(404, "no such vault");
-			const result = await this.vault(move[1]!).moveOwner(String(body.op), Number(body.generation), String(body.id ?? ""), move[1]!);
-			return "error" in result ? fail(409, String(result.error)) : json(result);
-		}
+		if (move) return this.vaultRoute(move, (v) => v.moveOwner(String(body.op), Number(body.generation), String(body.id ?? ""), move[1]!));
 		// Clean up (DESIGN.md section 10): what can be removed, and removing it. The Vault checks the ranges on its own clock.
 		const cleanup = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/cleanup(\/sizes)?$/);
-		if (cleanup) {
-			if (!this.vaults().some((v) => v.id === cleanup[1])) return fail(404, "no such vault");
-			const vault = this.vault(cleanup[1]!);
-			if (cleanup[2]) return json(await vault.cleanupSizes());
-			const result = await vault.cleanUp(body.ranges, body.zone, body.months);
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (cleanup) return this.vaultRoute(cleanup, (v) => cleanup[2] ? v.cleanupSizes() : v.cleanUp(body.ranges, body.zone, body.months), 400);
 		// Daily vault snapshots and history backup, for every device of the vault. Turning one off deletes nothing.
 		const settings = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/settings$/);
-		if (settings) {
-			if (!this.vaults().some((v) => v.id === settings[1])) return fail(404, "no such vault");
-			const result = await this.vault(settings[1]!).setSettings(body);
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (settings) return this.vaultRoute(settings, (v) => v.setSettings(body), 400);
 		// Delete history backups, or all vault snapshots: everything of that kind on the Worker. Devices keep their notes.
 		const clear = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/(history|snapshots)\/clear$/);
-		if (clear) {
-			if (!this.vaults().some((v) => v.id === clear[1])) return fail(404, "no such vault");
-			const vault = this.vault(clear[1]!);
-			const result = clear[2] === "history" ? await vault.clearHistory() : await vault.clearSnapshots();
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (clear) return this.vaultRoute(clear, (v) => clear[2] === "history" ? v.clearHistory() : v.clearSnapshots(), 400);
 		if (path === "/api/vault-code") {
 			const owner = await this.mint();
 			return json({ code: `${site.origin}#${owner}`, link: `obsidian://ownsync-setup?${new URLSearchParams({ host: site.origin, code: owner })}` });
