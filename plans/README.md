@@ -38,7 +38,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4 — satisfied) | IN PROGRESS (bundled with 025) |
 | 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | DONE (bc96efd+e0caf9a; real-Worker move test with sensitivity check; fixture extended at runtime only) |
 | 030 | Protocol vectors + shared items harness | P3 | S–M | — | DONE (db36cc0+090ff17; vectors.json 4.2 MB from padded multi-part pins — git compresses the fill; itemsConnection held out legitimately) |
-| 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | TODO |
+| 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | IN PROGRESS (wrangler-boot root cause already fixed by the 023 wave's repo.mjs guard — this plan adds the readiness deadline and the concurrency split) |
 | 032 | God-file seam extraction (pure moves) | P3 | M | 026, 027 | TODO |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) | REJECTED (one-line rationale).
