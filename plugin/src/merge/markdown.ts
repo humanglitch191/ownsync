@@ -1,3 +1,4 @@
+// Adding a field here requires adding it to `hunksEqual` below.
 export type Hunk = {
     start: number;
     end: number;
@@ -18,6 +19,10 @@ type Edit = {
 const words = (s: string) => s.match(/[\p{L}\p{M}\p{N}_]+|\s+|[^\s]/gu) ?? [];
 const isWord = (s: string) => /[\p{L}\p{N}_]/u.test(s);
 const lines = (s: string) => s.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+const hunksEqual = (a: Hunk[], b: Hunk[]) => a === b || a.length === b.length && a.every((h, i) => {
+    const o = b[i]!;
+    return h.start === o.start && h.end === o.end && h.base === o.base && h.mine === o.mine && h.theirs === o.theirs;
+});
 const clean = (text: string): Result => ({ text, hunks: [] });
 const ask = (base: string, mine: string, theirs: string): Result => ({ text: mine, hunks: [{ start: 0, end: mine.length, base, mine, theirs }] });
 const equal = (x: string[], y: string[]) => x.length === y.length && x.every((v, i) => v === y[i]);
@@ -235,7 +240,7 @@ function mergeRegion(base: string, mine: string, theirs: string, lineMode: boole
         return out;
     }
     const f = alignment(false), r = alignment(true);
-    if (f.text !== r.text || JSON.stringify(f.hunks) !== JSON.stringify(r.hunks)) return ask(base,mine,theirs);
+    if (f.text !== r.text || !hunksEqual(f.hunks, r.hunks)) return ask(base,mine,theirs);
     if (!lineMode && !preservesTokens(base,mine,theirs,f,true)) return ask(base,mine,theirs);
     return f;
 }
