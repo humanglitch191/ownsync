@@ -23,6 +23,12 @@ export class Vault extends ProductionVault {
 		}
 		return super.fetch(req);
 	}
+	// For the abandoned-parts reclaim test: the table session ids the object currently holds, which a
+	// test cannot read off a WebSocket's attachment.
+	tableSessions(): (string | undefined)[] {
+		return this.ctx.getWebSockets().filter(ws => ws.readyState === WebSocket.OPEN)
+			.map(ws => (ws.deserializeAttachment() as { table?: string }).table);
+	}
 }
 
 export default {
@@ -38,6 +44,8 @@ export default {
 			catch { /* the eviction cuts the inner request short */ }
 			return new Response(null, { status: 204 });
 		}
+		const sessions = new URL(req.url).pathname.match(/^\/test-sessions\/([0-9a-f]{32})$/);
+		if (sessions) return Response.json(await env.VAULT.get(env.VAULT.idFromName(sessions[1]!)).tableSessions());
 		const stats = new URL(req.url).pathname.match(/^\/test-stats\/([0-9a-f]{32})$/);
 		if (stats) return Response.json(await env.VAULT.get(env.VAULT.idFromName(stats[1]!)).stats());
 		// Clean up as the dashboard asks for it, with the Worker's clock and the per-request limit set by the test.

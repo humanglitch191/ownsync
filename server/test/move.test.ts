@@ -169,13 +169,25 @@ test("a spent reserve fences a frozen request for the day; a fresh claim takes t
 		assert.equal((await h.call({ ...request, op: "freeze" })).phase, "frozen");
 		await h.meter({ spend: 75_000 });
 		assert.equal((await h.call({ ...request, op: "stage", notes: [note(1)] })).error, "daily reserve");
-		// The day turns: the stale frozen request is fenced, and a fresh claim's request freezes instead.
+		// The day turns: the stale frozen request is fenced, and only the owner can hand the move to a
+		// fresh claim — cancel, reclaim to idle, then a new holder with a generation of its own. The
+		// restart after the clock moves also refreshes the Worker's deploy stamp for the owner's setup.
 		await h.meter({ now: Date.UTC(2026, 1, 2) });
+		await h.restart();
 		assert.equal((await h.call({ ...request, op: "publish", count: 0, clean: true })).error, "claim or batch");
-		const next = { ...request, batch: (await h.call({ op: "status" })).batch };
-		assert.equal((await h.call({ ...next, op: "freeze" })).phase, "frozen");
+		assert.equal((await h.call({ op: "cancel", generation })).error, "owner required");
+		await h.login();
+		assert.equal((await h.admin({ op: "cancel", generation })).phase, "cancelled");
+		for (;;) { const r = await h.admin({ op: "reclaim", generation }); assert.ok(!r.error, JSON.stringify(r)); if (!r.more) break; }
+		const fresh = await h.call({ op: "status" });
+		assert.equal(fresh.phase, "idle");
+		const second = await h.call({ ...fresh, op: "claim", generation: fresh.generation, epoch: 0, members: [], holder: id(5, 64), clean: true });
+		assert.equal(second.phase, "stage", JSON.stringify(second));
+		assert.ok(second.generation !== fresh.generation, "the takeover claim has a generation of its own");
+		const takeover = { ...fresh, holder: id(5, 64), generation: second.generation, batch: 0 };
+		assert.equal((await h.call({ ...takeover, op: "freeze" })).phase, "frozen");
 		await h.meter({ spend: 75_000 });
-		assert.equal((await h.call({ ...next, op: "publish", count: 0, clean: true })).error, "daily reserve");
+		assert.equal((await h.call({ ...takeover, op: "publish", count: 0, clean: true })).error, "daily reserve");
 		assert.equal((await h.call({ op: "status" })).phase, "stage");
 	} finally { await h.close(); }
 });

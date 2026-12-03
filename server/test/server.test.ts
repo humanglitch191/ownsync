@@ -197,6 +197,36 @@ test("a legacy snapshot closes update-needed; a catch-up behind it stays empty",
 	fresh.ws.close();
 });
 
+test("a seeded snapshot entry reaches the devices behind it, and not those past it", async () => {
+	// The snapshot write is refused now (plan 023 Phase 1), so the sequence it left behind — the entries
+	// it replaced gone, itself a place in the sequence — is a fixture, seeded straight into the vault's
+	// database, and the Worker's object is evicted so the next connection re-reads the stored head.
+	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
+	const existing = new Set(readdirSync(directory));
+	const v = vault(), tok = token();
+	const a = await connect(v, tok);
+	await a.catchUp(0);
+	a.ws.close();
+	const [file] = readdirSync(directory).filter((file) => /^[0-9a-f]{64}\.sqlite$/.test(file) && !existing.has(file));
+	assert.ok(file);
+	const db = new DatabaseSync(join(directory, file));
+	const insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, ?, ?)");
+	insert.run(2, doc(2), 0, bytes("b1"));
+	insert.run(4, doc(1), 1, bytes("A-upto-3")); // the snapshot: it replaced doc 1's older entries
+	insert.run(5, doc(1), 0, bytes("a3"));
+	db.close();
+	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
+	const fresh = await connect(v, tok);
+	assert.deepEqual(await fresh.catchUp(0), { got: ["2:2:u:b1", "4:1:S:A-upto-3", "5:1:u:a3"], head: 5, pages: 1 });
+	// A device that hasn't read past the snapshot gets it, wherever it was: its position doesn't prove it
+	// holds the entries the snapshot replaced.
+	const behind = await connect(v, tok);
+	assert.deepEqual(await behind.catchUp(3), { got: ["4:1:S:A-upto-3", "5:1:u:a3"], head: 5, pages: 1 });
+	const past = await connect(v, tok);
+	assert.deepEqual(await past.catchUp(4), { got: ["5:1:u:a3"], head: 5, pages: 1 });
+	for (const x of [fresh, behind, past]) x.ws.close();
+});
+
 test("catch-up comes in pages and still delivers everything in order", async () => {
 	// Legacy writes are refused now (plan 023 Phase 1), so the pageful of entries is a fixture: rows go
 	// straight into the vault's own database, as the lease and retention tests already do for snapshots,
@@ -943,6 +973,32 @@ test("Clean up removes a seeded past-retired version's chunks, a bound at a time
 
 const DAY = 86_400_000;
 
+test("a retirement the device list has not confirmed yet survives the cleanup run", async () => {
+	// The list that confirms retirements is a fixture now (plan 023 closed the mark frames that wrote
+	// it): seeded as of last July, so a version retired before it is confirmed and cleaned, and a
+	// version retired after it is not the dashboard's to remove yet.
+	const { v, a, db } = await snapshotVaultWithDb();
+	try {
+		const year = new Date().getUTCFullYear() - 1;
+		const confirmed = Date.UTC(year, 0, 15), listed = Date.UTC(year, 6, 1), unconfirmed = Date.UTC(year, 11, 1);
+		db.prepare("INSERT INTO lists (device, at) VALUES ('ABCD0001', ?)").run(listed);
+		const version = db.prepare("INSERT INTO versions (tag, retired_at, deleted) VALUES (?, ?, 0)");
+		const claim = db.prepare("INSERT INTO version_chunks (name, tag) VALUES (?, ?)");
+		const chunk = db.prepare("INSERT INTO chunks (name, envelope, uploaded_at) VALUES (?, ?, ?)");
+		version.run(name(101), confirmed);
+		claim.run(name(11), name(101)); chunk.run(name(11), bytes("confirmed gone"), confirmed);
+		version.run(name(102), unconfirmed);
+		claim.run(name(21), name(102)); chunk.run(name(21), bytes("not confirmed yet"), unconfirmed);
+		assert.deepEqual(await cleanupSizes(v), [{ at: confirmed / 900_000 * 900_000, old: "confirmed gone".length, deleted: 0 }]);
+		assert.deepEqual(await cleanupPost(v, { ranges: [[Date.UTC(year, 0, 1), Date.UTC(year + 1, 0, 1)]], zone: "UTC", months: 12 }), { removed: 1, more: false });
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks WHERE name = ?").get(name(11))!.n, 0, "the confirmed retirement's chunk went");
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM chunks WHERE name = ?").get(name(21))!.n, 1, "the unconfirmed retirement's chunk stays");
+	} finally {
+		db.close();
+		a.ws.close();
+	}
+});
+
 test("a legacy mark frame closes update-needed, so no device list confirms anything", async () => {
 	const { v, a, db } = await snapshotVaultWithDb();
 	try {
@@ -1164,6 +1220,27 @@ test("genesis closes update-needed on a legacy vault, whatever its head or row c
 		assert.deepEqual((await old.catchUp(0)).got, []);
 		old.ws.close();
 	} finally { legacy.ws.close(); }
+});
+
+test("a kept hello reclaims abandoned genesis parts and preserves a live session's", async () => {
+	// Staging is refused now (plan 023 Phase 1), so the parts are a fixture — orphan sessions and one
+	// belonging to the peer that still holds the table. The reclaim itself runs on every kept hello.
+	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
+	const peer = await tablePeer(v, tok, false);
+	try {
+		const [live] = (await (await fetch(`http://localhost:${PORT}/test-sessions/${v}`)).json()) as (string | undefined)[];
+		assert.ok(live, "the table-negotiated peer holds a live session id");
+		const part = db.prepare("INSERT INTO genesis_parts (session, part, data) VALUES (?, ?, ?)");
+		part.run("orphan-one", 1, bytes("abandoned"));
+		part.run("orphan-two", 1, bytes("abandoned"));
+		part.run(live, 1, bytes("still staging"));
+		const newcomer = await connect(v, tok);
+		await newcomer.catchUp(0); // its hello runs the reclaim
+		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts WHERE session != ?").get(live)!.n, 0, "the orphans went");
+		assert.deepEqual(db.prepare("SELECT part, lower(hex(data)) AS data FROM genesis_parts WHERE session = ?").all(live).map((r) => ({ ...r })),
+			[{ part: 1, data: Buffer.from(bytes("still staging")).toString("hex") }]);
+		newcomer.ws.close();
+	} finally { db.close(); legacy.ws.close(); peer.ws.close(); }
 });
 
 
