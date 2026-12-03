@@ -70,11 +70,18 @@ export class VaultClient {
     afterCatchUp?:()=>Promise<void>;
     private readonly link;
     private readonly prefix:string;
+    // Sessions are keyed "item/incarnation": a second incarnation of one item id
+    // is its own session, so a frame always routes to the head it names. Item-id
+    // lookups resolve through `current`, the incarnation opened last.
     private sessions = new Map<string,Promise<Local>>();
+    private current = new Map<string,string>();
     private tasks = new Map<string,Promise<void>>();
     private waiting = new Map<string,Reply>();
     private requests = new Map<string,Promise<unknown>>();
-    private inflight = new Map<string,string>(); // item -> op, transient until disconnect or an answer
+    // item -> the dispatched put and the composite session key that sent it,
+    // transient until disconnect or an answer. A reply is answered by the session
+    // that dispatched the put, even when a newer incarnation of the item opened since.
+    private inflight = new Map<string,{op:string;key:string}>();
     private noRoom=new Set<string>();
     private failed = new Set<string>();
     private blocked = new Set<string>();
@@ -230,7 +237,9 @@ export class VaultClient {
             version:1,rev:0,epoch:this.keys.epoch,op:"0".repeat(32),path:null,deleted:true,last:{},content:null};
     }
     private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>,attached?:(path:string|null)=>void):Promise<Local> {
-        const known=this.sessions.get(h.item);
+        const key=h.item+"/"+h.incarnation;
+        this.current.set(h.item,key);
+        const known=this.sessions.get(key);
         if(known)return known;
         const pending=(async()=>{
             if(stored===undefined && h.rev){
@@ -250,8 +259,8 @@ export class VaultClient {
             if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
             return local;
         })();
-        this.sessions.set(h.item,pending);
-        pending.catch(()=>{if(this.sessions.get(h.item)===pending)this.sessions.delete(h.item)});
+        this.sessions.set(key,pending);
+        pending.catch(()=>{if(this.sessions.get(key)===pending)this.sessions.delete(key)});
         return pending;
     }
     async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
@@ -271,8 +280,15 @@ export class VaultClient {
         if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
     }
     async itemKind(item:string){return (await this.storedState(item))?.base.kind}
+    // The session an item-id lookup resolves to: the caller's incarnation when it
+    // knows one, else the incarnation opened last. Cannot misroute frames — those
+    // always name their own head.
+    private localFor(item:string,inc?:string):Promise<Local>|undefined {
+        const key=inc!==undefined?item+"/"+inc:this.current.get(item);
+        return key!==undefined?this.sessions.get(key):undefined;
+    }
     private async storedItem(item:string,key?:string){
-        const known=this.sessions.get(item);
+        const known=await this.localFor(item,key!==undefined?String(JSON.parse(key.slice(5))[2]):undefined);
         if(known)return known;
         const stored=await this.storedState(item,key);
         if(!stored)return;
@@ -451,7 +467,7 @@ export class VaultClient {
         // included. The settle's retirement visit below re-checks the items
         // that were already marked before this pass.
         const reconcile=async(item:string)=>{
-            const local=await this.sessions.get(item);
+            const local=await this.localFor(item);
             if(!local)return;
             const after=await local.state();
             if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
@@ -510,11 +526,14 @@ export class VaultClient {
             return;
         }
         if(f.t==="ok" || f.t==="refused"){
-            const item=Array.from(this.inflight).find(([,op])=>op===f.op)?.[0];
-            if(!item)return;
+            const flight=Array.from(this.inflight).find(([,sent])=>sent.op===f.op);
+            const item=flight?.[0];
+            if(!item || !flight)return;
             // An unanswered put survives locally. Reconnect re-reads the head or resends it.
             this.observe(item,this.serialize(item,async()=>{
-                const local=await this.item(item);
+                const local=await this.sessions.get(flight[1]!.key);
+                // A session deleted mid-flight took its attempt with it: nothing to apply.
+                if(!local)return;
                 await this.codec.allowance.delivery(async owner=>{
                     if(f.t==="ok"){
                         const attempt=(await local.state()).attempts?.find(a=>a.put.op===f.op);
@@ -525,12 +544,22 @@ export class VaultClient {
                         }else await local.receive({kind:"ok",op:f.op,rev:f.rev},()=>{if(attempt)this.codec.checkLive(attempt.put.epoch)});
                     }
                     else {
-                        if(f.head){
-                            if(f.head.item!==item)throw Error("Wrong refusal item");
+                        if(f.head && f.head.item!==item)throw Error("Wrong refusal item");
+                        // A head from another incarnation of this item id can never apply to
+                        // this session: keep it for review like an undeliverable delivery —
+                        // never a silent drop, and never an inbox row that retries forever.
+                        // Any future frame type that stores heads must repeat this guard.
+                        const other=!!f.head && f.head.inc!==(await local.state()).base.incarnation;
+                        if(other && f.head){
+                            const quarantined=await this.countQuarantine(item,f.head);
+                            this.adapter.problem(item,quarantined?
+                                Error("A delivery for this item could not be applied; it is kept for review in Ownsync"):
+                                new MismatchedHeader());
+                        }else if(f.head){
                             // The cursor alone cannot recover the head nested in this reply.
                             await this.db.update(this.inbox(f.head),()=>({put:f.head,result:undefined}));
                         }
-                        const h=f.head?await this.openCurrent(f.head,0,n=>this.chunk(n),owner):null;
+                        const h=f.head && !other ? await this.openCurrent(f.head,0,n=>this.chunk(n),owner):null;
                         if(h){
                             this.codec.retainOpened(owner,h);
                             await this.verifyCopies(local,h,owner);this.codec.checkOpened(h)
@@ -540,11 +569,11 @@ export class VaultClient {
                             await local.receive({kind:"refused",op:f.op,reason:f.reason,head:h},()=>{if(h)this.codec.checkOpened(h)});
                             if(f.reason==="full" || f.reason==="epoch" && !this.connection.canWrite(this.keys.epoch))this.blocked.add(item);
                         } else throw Error("Unknown put refusal: "+f.reason);
-                        if(f.head)await this.db.update(this.inbox(f.head),()=>({remove:true,result:undefined}));
+                        if(f.head && !other)await this.db.update(this.inbox(f.head),()=>({remove:true,result:undefined}));
                         if(this.blocked.has(item))this.adapter.problem(item,Error("Put refused: "+f.reason));
                     }
                 });
-                if(this.inflight.get(item)===f.op)this.inflight.delete(item);
+                if(this.inflight.get(item)?.op===f.op)this.inflight.delete(item);
                 await this.publish(item);
                 // Retire only when nothing is pending after the answer and its
                 // follow-up publish — the same fields waitingReason reads. An
@@ -633,7 +662,7 @@ export class VaultClient {
     async itemStatus(item:string){
         if(this.noRoom.has(item))return "no room for this file on this device";
         if(await this.sizePaused(item))return "too large for this device";
-        return (await this.sessions.get(item))?.missing?"missing on this device":"ready";
+        return (await this.localFor(item))?.missing?"missing on this device":"ready";
     }
     async retryItem(item:string){
         this.noRoom.delete(item);
@@ -681,7 +710,10 @@ export class VaultClient {
                         await this.db.update(earlier.key,()=>({remove:true,result:undefined}));
                 }
                 this.failed.delete(item);
-                if(this.inflight.get(item)!==(await local.enqueue())?.op)this.inflight.delete(item);
+                // Only this session's own stale binding is cleaned up here; a put
+                // another incarnation dispatched stays bound to that incarnation.
+                const flying=this.inflight.get(item);
+                if(flying?.key===item+"/"+packet.inc && flying.op!==(await local.enqueue())?.op)this.inflight.delete(item);
             }catch(e){
                 if(e instanceof TooLarge){await this.pauseSize(item);break}
                 let quarantined=false;
@@ -794,7 +826,7 @@ export class VaultClient {
     }
     private async publish(item:string,recheckUnchanged=true):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
-        const local=await this.sessions.get(item); if(!local)return;
+        const local=await this.localFor(item); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
         if(rev!==undefined && this.connection.canWrite(this.keys.epoch) && (this.status==="synced" || this.status==="daily limit")){
             const generation=this.generation;
@@ -816,7 +848,7 @@ export class VaultClient {
         const intent=await local.prepare();
         const checked=intent&&await local.verify(intent);
         if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
-            this.sessions.delete(item);
+            this.sessions.delete(item+"/"+state.base.incarnation);
             if(checked.kind==="no-room")this.noRoom.add(item);
             await this.storedItem(item);
             this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
@@ -854,7 +886,8 @@ export class VaultClient {
         let wire;
         try{wire=await this.codec.put(p,piece=>this.upload(piece))}
         catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
-        if(generation===this.generation && this.connection.send({t:"put",...wire}))this.inflight.set(item,p.op);
+        if(generation===this.generation && this.connection.send({t:"put",...wire}))
+            this.inflight.set(item,{op:p.op,key:item+"/"+p.inc});
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){

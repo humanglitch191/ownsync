@@ -30,7 +30,8 @@ test('revival publication with '+scenario, async t=>{
     const open=async(disk:string)=>{
         const local=await LocalItem.open(db,{device:'phone',initialBase:base,link:c['link'],adapter:port,
             merge:(b,m,r)=>markdownStrategy(String(b),String(m),String(r))},disk);
-        c['sessions'].set(item,Promise.resolve(local));c['status']='synced';
+        c['sessions'].set(item+"/"+base.incarnation,Promise.resolve(local));
+        c['current'].set(item,item+"/"+base.incarnation);c['status']='synced';
         t.mock.method(c,'version',async()=>{fetches++;return theirs});
         t.mock.method(c.connection,'send',(f:Parameters<typeof c.connection.send>[0])=>{if(f.t==='put')puts++;return true});
         return local;
