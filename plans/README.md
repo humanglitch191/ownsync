@@ -23,7 +23,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | DONE (92668e2; workerd SQLite caps statements at 100 bound params — batch size recorded in code) |
-| 016 | Reconnect sweep — REVISED: measure first, then `touched`-set gating (first post-startup pass full) | P1 | M | 011, 013/014 | IN PROGRESS (measurement-gated: may close REJECTED-with-evidence if the sweep is already cheap) |
+| 016 | Reconnect sweep — REVISED: measure first, then `touched`-set gating (first post-startup pass full) | P1 | M | 011, 013/014 | DONE (5c71e58; 7 verify rounds on gpt-6.2-sol, all findings closed — marks reconciled with state at answers/settle/first-pass, both branches; bench: clean reconnect 14,000 reads→0, pending 700; 11 regressions incl. daily-limit and fresh-client disk-load) |
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
 | 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
