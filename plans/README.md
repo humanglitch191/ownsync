@@ -18,7 +18,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 008 | Owner code into secret storage | P2 | S | — | DONE (348368f; one-time localStorage migration in start()) |
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | IN PROGRESS (ruling recorded; bundled with 023) |
-| 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | IN PROGRESS (independent verify planned before merge) |
+| 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | DONE (f37445b; two-model verify trail — 6.1 full pass found the drop-result defect, 6.2 verified the fix and signed MERGE-READY) |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | TODO |
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
@@ -70,4 +70,4 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) | REJECTED 
 
 ## Coordinating the fleet
 
-Recommended executor routing (cheapest capable): plans 001/002/003/006/007/010/022 and the mechanical sweeps in 026/028 suit `oc-quick` (DeepSeek flash); the engine-touching plans (011, 012, 016-020, 027, 032) and the protocol changes (004, 005, 009, 015, 023-025) suit `oc-implement` (GLM) or `sol-implement` with an independent `sol-verify` pass; 023's ruling and 010's decision record are the owner's (coordinator drafts, owner decides). Every executor works on its own branch; the coordinator merges and never force-pushes.
+Recommended executor routing (cheapest capable): plans 001/002/003/006/007/010/022 and the mechanical sweeps in 026/028 suit `oc-quick` (DeepSeek flash); the engine-touching plans (011, 012, 016-020, 027, 032) and the protocol changes (004, 005, 009, 015, 023-025) suit `oc-implement` (GLM) or `sol-implement` with an independent verifier pass; plan 023's Phase-0/1 ruling steps and 010's decision record are the owner's (coordinator drafts, owner decides). Every executor works on its own branch; the coordinator merges and never force-pushes. Owner instruction 2026-12-03: independent verification passes run on `gpt-6.2-sol` (latest Sol), not the profile's 6.1 default.
