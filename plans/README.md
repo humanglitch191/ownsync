@@ -31,7 +31,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | DONE (ef53f34+60a1c80; main.js ~unchanged bytes as planned; manual on-device smoke noted: startup, one legacy move screen, one QR) |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | IN PROGRESS (Phase 1 gate; Phase 2 deferred one release) |
-| 024 | Delete 0.1.x genesis machinery | P2 | S–M | (before/with 023) | TODO |
+| 024 | Delete 0.1.x genesis machinery | P2 | S–M | 023 Phase 2 (deferred one release by the Option A ruling) | BLOCKED (ruling: deletion follows Phase 1 being live for a release cycle; the frames are already gated closed by 023 Phase 1) |
 | 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
 | 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | IN PROGRESS |
 | 027 | Remove keys.remove()/nextRecovery | P2 | M | — | DONE (482632b+9d9a5fb; one two-rotation test case deleted, named in the commit) |
