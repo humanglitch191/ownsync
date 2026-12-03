@@ -365,3 +365,14 @@ test("removal confirmation names the recovery kit of the final accepted head", a
 	assert.deepEqual(owner!.keys.state.head!.recoveryPub, newer.pub);
 	assert.equal(owner!.alerts[owner!.alerts.length - 1], "Device removed. A newer recovery kit is in force.");
 });
+
+test("a state from an older build with a stale nextRecovery opens clean, and the field is dropped", async () => {
+	const { devs: [a] } = await vault(1);
+	const stale = structuredClone(a!.keys.state) as KeyState & { nextRecovery?: unknown };
+	stale.nextRecovery = { pub: P.randomBytes(32), sealed: P.randomBytes(16) };
+	const keys = await VaultKeys.open(VAULT, {
+		load: async () => stale, save: async () => {}, loadRing: () => JSON.stringify({ 0: P.hex(a!.keys.vmk) }), saveRing() {},
+	});
+	assert.deepEqual(keys.state.head, a!.keys.state.head);
+	assert.equal("nextRecovery" in (keys.state as object), false);
+});

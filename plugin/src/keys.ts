@@ -91,7 +91,11 @@ export class VaultKeys extends EventTarget {
 		}
 		if (!ring.size) throw new Error("this device has no key for the vault");
 		const state = await ports.load();
-		if (state) return new VaultKeys(await vaultIdOf(vaultIdSetting), ring, state, ports, opts);
+		if (state) {
+			// A state from an older build may still hold a deferred recovery key nothing reads any more; drop it.
+			delete (state as { nextRecovery?: unknown }).nextRecovery;
+			return new VaultKeys(await vaultIdOf(vaultIdSetting), ring, state, ports, opts);
+		}
 		return VaultKeys.fresh(vaultIdSetting, ports, opts, ring);
 	}
 
