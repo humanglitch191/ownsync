@@ -15,22 +15,22 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | TODO |
 | 006 | Unicode format-char sanitizer for stored names | P1 | S | — | TODO |
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | TODO |
-| 008 | Owner code into secret storage | P2 | S | — | TODO |
+| 008 | Owner code into secret storage | P2 | S | — | IN PROGRESS |
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | TODO |
-| 011 | Poison-frame escape (wire recoverUnreadable) + receive final-else | P1 | M | — | TODO |
+| 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | TODO |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | TODO |
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | IN PROGRESS |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | IN PROGRESS |
-| 015 | Worker put: batched chunk-size queries | P2 | S | — | TODO |
+| 015 | Worker put: batched chunk-size queries | P2 | S | — | IN PROGRESS |
 | 016 | Reconnect sweep: negative cache + gating | P1 | M | 011 | TODO |
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
-| 018 | Typing drafts: base + delta journal | P3 | M | — | TODO |
+| 018 | Typing drafts: base + delta journal | P3 | M | — | REJECTED (owner ruling 2026-12-03: the whole-document store is the simplest correct store; revisit only with measured lag on large notes) |
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
-| 020 | Snapshot day-check cache | P2 | S–M | — | TODO |
+| 020 | Snapshot day-check cache | P2 | S–M | — | IN PROGRESS |
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | TODO |
 | 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
-| 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | owner ruling gates Phase 1 | TODO |
+| 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | ruling recorded: Option A (2026-12-03) | TODO |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | (before/with 023) | TODO |
 | 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
 | 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | TODO |
@@ -49,7 +49,9 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) | REJECTED 
 - **004 before 005** (the Pairing PUT body must be bounded before the room logic is hardened).
 - **011 before 016** (the poison-frame escape must exist before the reconnect sweep is gated — a wedged row needs its exit first).
 - **016 before 019** (both touch the drain/publish reachability; land the sweep fix first).
-- **023's Phase 1 (the ruling + gate) unlocks**: 024 (smaller blast radius), 025 (wire.ts shrinks first), 028 Step 4 (plain-text error sites), and — one release later — 023 Phase 2, the audit's single largest deletion (~500-800 src lines + the bulk of `server.test.ts`).
+- **023's ruling is recorded: Option A** (refuse legacy writes now — `decisions-2026-12-03.md` in the coordination repo). Phase 1 executes directly; it unlocks: 024 (smaller blast radius), 025 (wire.ts shrinks first), 028 Step 4 (plain-text error sites), and — one release later — 023 Phase 2, the audit's single largest deletion (~500-800 src lines + the bulk of `server.test.ts`).
+- **011 was rewritten on 2026-12-03** per the owner's quarantine-once ruling (three honest cycles → sealed head kept locally, cursor advances, one notice, recovery in existing screens). It now depends on 013/014 landing first (same file, `plugin/src/session.ts`).
+- **018 is REJECTED** by owner ruling — the whole-document typing store is the simplest correct store; complexity in a crash-recovery store is a bad trade. Do not re-audit without measured lag reports.
 - **026 and 027 before 032** (the seam moves should not carry dead weight).
 - 012 is investigation-first: it may close as REJECTED with evidence; that outcome is as valuable as a fix.
 

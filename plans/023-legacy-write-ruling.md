@@ -63,7 +63,8 @@ Write into the coordination repo's decisions file (match its style; read `decisi
 - Option A (recommended): refuse legacy **writes** on all vaults now — legacy sessions become read+membership only (exactly what a `moveReader` session is today: `index.ts:240` shows the pattern). Pre-0.2.7-plugin users on un-migrated vaults get "update needed" on write, exactly as the constitution promises; the move/import flow remains their sanctioned migration path.
 - Option B: defer one release cycle with a dashboard-visible count of write-bearing legacy sessions (the Owner DO can count refused-after-write frames cheaply), refuse in the next release.
 - Either way Phase 2 (deletion of the write path) follows once no writes are accepted.
-STOP here until the owner records the ruling.
+
+**Ruling recorded 2026-12-03: Option A** (the owner's decision, `decisions-2026-12-03.md` in the coordination repo). Skip the proposal above and proceed directly to Phase 1.
 
 ### Step 2 (Phase 1, Option A only): Gate legacy writes
 
