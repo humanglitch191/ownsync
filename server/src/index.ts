@@ -9,7 +9,7 @@ import { MAX_ENVELOPE } from "./wire";
 import { leaveProof } from "./leaveProof";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
-import { CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
+import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
 import { ItemStore, dailyWriteLimit, storageRefusal } from "./items";
 import { DAY, DELETED_DAYS } from "./itemsHistory";
@@ -420,27 +420,8 @@ export class Vault extends DurableObject<Env> {
 		return Response.json({ left: true });
 	}
 
-	private async readBoundedBody(req: Request, limit: number): Promise<Uint8Array> {
-		const reader = req.body?.getReader();
-		if (!reader) return new Uint8Array(0);
-		// Keep one extra byte so validation can reject an oversized body after checking its token.
-		const parts: Uint8Array[] = [];
-		let length = 0;
-		while (length <= limit) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			const part = value.subarray(0, limit + 1 - length);
-			parts.push(part);
-			length += part.length;
-		}
-		const body = new Uint8Array(length);
-		let offset = 0;
-		for (const part of parts) {
-			body.set(part, offset);
-			offset += part.length;
-		}
-		if (length > limit) void reader.cancel().catch(() => {});
-		return body;
+	private readBoundedBody(req: Request, limit: number): Promise<Uint8Array> {
+		return boundedBody(req, limit);
 	}
 
 	private history(operation: string | undefined, body: Uint8Array): Response {

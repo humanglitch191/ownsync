@@ -152,6 +152,30 @@ export function validClientSize(bytes: Uint8Array): boolean {
 	return bytes.length <= MAX_ENVELOPE + 64;
 }
 
+/** A request body's first `limit + 1` bytes at most, whatever `Content-Length` claims: the extra byte lets
+ * validation reject an oversized body after checking its token. A longer body is cut short and its reader cancelled. */
+export async function boundedBody(req: Request, limit: number): Promise<Uint8Array> {
+	const reader = req.body?.getReader();
+	if (!reader) return new Uint8Array(0);
+	const parts: Uint8Array[] = [];
+	let length = 0;
+	while (length <= limit) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		const part = value.subarray(0, limit + 1 - length);
+		parts.push(part);
+		length += part.length;
+	}
+	const body = new Uint8Array(length);
+	let offset = 0;
+	for (const part of parts) {
+		body.set(part, offset);
+		offset += part.length;
+	}
+	if (length > limit) void reader.cancel().catch(() => {});
+	return body;
+}
+
 function build(type: number, ...fields: (Uint8Array | [bytes: 1 | 2 | 4 | 8, value: number])[]): Uint8Array {
 	const size = fields.reduce((n, f) => n + (f instanceof Uint8Array ? f.length : f[0]), 1);
 	const out = new Uint8Array(size), view = new DataView(out.buffer);
