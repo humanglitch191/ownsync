@@ -876,7 +876,7 @@ function gateRig(){
     const texts=new Map<string,string>(),problems:string[]=[];
     const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
         async attach(h){
-            return {disk:texts.get(h.item),adapter:{sample:()=>({value:texts.get(h.item)!,generation:0,diskGeneration:0}),
+            return {disk:texts.get(h.item)??'',adapter:{sample:()=>({value:texts.get(h.item)??'',generation:0,diskGeneration:0}),
                 prepare(){},alternatePath:()=>h.path!,install(q){texts.set(h.item,String(q.target));return 'installed'}},
                 merge:()=>assert.fail('unexpected merge')};
         }};
@@ -1186,5 +1186,61 @@ test('a replacement queued behind a running answer keeps its mark across the off
     await v.settled();
     assert.equal(await local.enqueue(),undefined);
     assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a daily-limit settle keeps the marks of items with durable pending work',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'limit.md','saved text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    // An Obsidian-style offline save: the host reports the new disk contents;
+    // flush marks in-chain and freezes a durable attempt that cannot dispatch.
+    const local=await v.item(item);
+    texts.set(item,'saved text typed offline before the daily limit');
+    await local.diskSaved(texts.get(item)!,local.captureDiskSave());
+    await v.flush(item);
+    await v.settled();
+    assert.ok(await local.enqueue(),'the offline save froze a durable attempt');
+    // The first sweep runs at daily limit: nothing dispatches, the attempt stays,
+    // and the settle's retirement pass must keep the item's mark.
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('daily limit');
+    await passes.mock.calls[0]!.result;
+    await v.settled();
+    assert.equal(puts.length,0);
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the settle retirement pass keeps pending marks');
+    // The gated sweep at synced publishes the durable attempt.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,1);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a created item is marked before its first durable placement',async t=>{
+    const {db,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    // Prevent create's trailing flush from publishing: the mark must already
+    // exist when the placement itself becomes durable.
+    const flush=t.mock.method(v,'flush');
+    const item=await v.create('created.md','note');
+    assert.equal(flush.mock.callCount(),1);
+    assert.equal(v['touchedItems'].has(item),true,'the mark lands with the placement, before any publish');
+    const state=await (await v.item(item)).state();
+    assert.equal(state.placement?.path,'created.md');
+    assert.equal(state.placement?.deleted,false);
     assert.deepEqual(problems,[]);
 });

@@ -256,8 +256,13 @@ export class VaultClient {
     }
     async create(path:string,kind:"note"|"attachment",item=fresh(),inc=fresh()) {
         checkPath(path);
-        const local=await this.open({...this.initial(item,inc,kind),path});
-        await local.retry({path,deleted:false});
+        // The creation placement becomes durable the moment retry() lands; the
+        // mark must already be there, inside the chain, before that mutation.
+        await this.serialize(item,async()=>{
+            this.touchedItems.add(item);
+            const local=await this.open({...this.initial(item,inc,kind),path});
+            await local.retry({path,deleted:false});
+        });
         await this.flush(item);
         return item;
     }
@@ -453,7 +458,25 @@ export class VaultClient {
             }
             if(this.touchedItems.has(item))await this.publish(item);
         }));
-        if(full){this.settledOnce=true;this.touchedItems.clear()}
+        if(full){
+            this.settledOnce=true;
+            // The settle point retires per item, inside each item's own chain —
+            // the same conditional predicate as the answer tail. Items whose
+            // full-pass work is fully consumed drop their marks; items with
+            // durable pending work (an offline or daily-limit attempt that could
+            // not dispatch, a held replacement, an unreported disk save) keep
+            // them so gated sweeps resume them. Mutations queued after these
+            // actions land later in the same chain and re-mark, so the order
+            // is safe. Marks made after this snapshot are left for later sweeps.
+            for(const item of [...this.touchedItems])
+                this.observe(item,this.serialize(item,async()=>{
+                    const local=await this.storedItem(item);
+                    if(!local)return;
+                    const after=await local.state();
+                    if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
+                        this.touchedItems.delete(item);
+                }));
+        }
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
@@ -515,6 +538,8 @@ export class VaultClient {
                 // happens inside a per-item serialize action, so marks and
                 // retires are totally ordered by the chain: a queued mutation's
                 // mark lands after a running answer's retire, never before it.
+                // Retirement is per-item, conditional, and in-chain — at the
+                // answer tail and at the settle point alike.
                 const after=await local.state();
                 if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
                     this.touchedItems.delete(item);
