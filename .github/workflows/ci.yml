@@ -28,7 +28,7 @@ jobs:
         working-directory: protocol
         run: npm test
 
-      # The plugin's tests run the Worker under wrangler dev, and two server tests use the plugin's
+      # The server's tests run the Worker under wrangler dev, and two server tests use the plugin's
       # IndexedDB stand-in, so both are installed first.
       - name: Install
         run: |
