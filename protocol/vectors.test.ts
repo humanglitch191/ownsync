@@ -88,6 +88,10 @@ const outputs: Hex = {
 		wraps: [{ recipientId: B.id, wrapped: await v.wrapVmk({ ...wrapArgs, sender: A, recipient: B }) }, { recipientId: v.RECOVERY_ID, wrapped: await v.wrapVmk({ ...wrapArgs, sender: A, recipient: R }) }],
 	})),
 	pairingPayload: v.hex(v.packPairing({ vmk: I.vmk1, epoch: 1, number: 1, hash: rotationHash, pairerId: A.id })),
+	historyFrame: v.hex(v.packHistory("3f9a1c0e5b7d2a46", at, "hello ownsync")!),
+	// A two-part frame pads every part to the part size, so these pins are a megabyte each.
+	snapshotPart0: v.hex(v.packVaultSnapshotPart({ id: fill(0xd0, 16), day: 7, takenAt: at, partIndex: 0, partCount: 2 }, v.unhex(fill(0x90, v.VAULT_SNAPSHOT_PART_BYTES)))),
+	snapshotPart1: v.hex(v.packVaultSnapshotPart({ id: fill(0xd0, 16), day: 7, takenAt: at, partIndex: 1, partCount: 2 }, v.unhex(fill(0xa0, 5)))),
 };
 const O = Object.fromEntries(Object.entries(outputs).map(([k, x]) => [k, k === "recoveryCode" ? x : v.unhex(x)])) as Record<string, Uint8Array>;
 
@@ -222,4 +226,35 @@ test("a document ID may be up to 255 bytes, as a split copy under another device
 	assert.deepEqual(v.unpackEntry(v.packEntry(long, new Uint8Array([7]))), { docId: long, update: new Uint8Array([7]) });
 	assert.throws(() => v.packEntry(long + "x", new Uint8Array(0)), /document ID too long/);
 	await assert.rejects(v.scopedChunkName(new Uint8Array(32), new Uint8Array(16), "x".repeat(65), 0, new Uint8Array(0)), /version ID too long/);
+});
+
+test("a history copy pins its padded JSON frame, opens only for its own note, and refuses the future", () => {
+	assert.equal(O.historyFrame.length, 1024);
+	assert.deepEqual(v.unpackHistory(O.historyFrame, "3f9a1c0e5b7d2a46"), { takenAt: at, text: "hello ownsync" });
+	assert.equal(v.unpackHistory(O.historyFrame, "3f9a1c0e5b7d2a47"), undefined); // another note's copy
+	assert.equal(v.unpackHistory(O.historyFrame, "3f9a1c0e5b7d2a46", at - 6 * 60_000), undefined); // taken in its future
+	assert.equal(v.unpackHistory(v.concat(O.historyFrame, new Uint8Array(1)), "3f9a1c0e5b7d2a46"), undefined); // not a bucket
+	assert.equal(v.packHistory("n", at, "x".repeat(1024 * 1024 + 1)), undefined); // over the plaintext limit
+});
+
+test("vault snapshot parts pin the part boundary, round-trip, and reject tampered headers", () => {
+	const id = fill(0xd0, 16);
+	assert.equal(O.snapshotPart0.length, 36 + v.VAULT_SNAPSHOT_PART_BYTES);
+	assert.deepEqual(v.unpackVaultSnapshotPart(O.snapshotPart0), { id, day: 7, takenAt: at, partIndex: 0, partCount: 2, bytes: v.unhex(fill(0x90, v.VAULT_SNAPSHOT_PART_BYTES)) });
+	assert.deepEqual(v.unpackVaultSnapshotPart(O.snapshotPart1), { id, day: 7, takenAt: at, partIndex: 1, partCount: 2, bytes: v.unhex(fill(0xa0, 5)) });
+	const tampered = O.snapshotPart1.slice();
+	tampered[tampered.length - 1] = 1; // nonzero padding
+	assert.throws(() => v.unpackVaultSnapshotPart(tampered), /padding/);
+	assert.throws(() => v.unpackVaultSnapshotPart(new Uint8Array(35)), /truncated/);
+	assert.throws(() => v.packVaultSnapshotPart({ id: id.slice(0, 31) + "g", day: 7, takenAt: at, partIndex: 0, partCount: 1 }, new Uint8Array(1)), /invalid snapshot ID/);
+	assert.throws(() => v.packVaultSnapshotPart({ id, day: 7, takenAt: at, partIndex: 0, partCount: 2 }, v.unhex(fill(0xa0, 5))), /invalid snapshot part header/); // a short non-last part
+});
+
+test("a vault snapshot gzips and gunzips to the same text, and the limit and truncation reject", async () => {
+	const text = new TextDecoder().decode(I.plaintext);
+	const gzip = await v.gzipVaultSnapshot(I.plaintext);
+	assert.equal(await v.gunzipVaultSnapshot([gzip]), text);
+	assert.equal(await v.gunzipVaultSnapshot([gzip], I.plaintext.length), text); // exactly at the limit
+	await assert.rejects(v.gunzipVaultSnapshot([gzip], I.plaintext.length - 1), /decompression limit/);
+	await assert.rejects(v.gunzipVaultSnapshot([gzip.subarray(0, -2)])); // a truncated stream
 });

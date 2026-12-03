@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { build } from "esbuild";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MAX_MARK } from "../src/wire.ts";
+import { benchHarness } from "./itemsHarness.ts";
 
 test("a refused history sweep commits finished items and drains 500,000 versions across bounded save-days", async t => {
-	const {outputFiles} = await build({entryPoints:[new URL("./itemsYearWorker.ts", import.meta.url).pathname],
-		bundle:true, format:"esm", external:["cloudflare:workers"], write:false});
-	const mf = new Miniflare(convertV4MiniflareOptions({modules:true, compatibilityDate:"2026-03-02",
-		script:outputFiles[0]!.text, durableObjects:{BENCH:{className:"Bench",useSQLite:true}}}));
+	const {mf} = await benchHarness({entry: "./itemsYearWorker.ts"}, {durableObjects: {BENCH: {className: "Bench", useSQLite: true}}});
 	t.after(() => mf.dispose());
 	const call = async (action: string, day = 8) => {
 		const r = await mf.dispatchFetch(`https://bench.invalid/${action}?n=10000&depth=50&day=${day}`);
