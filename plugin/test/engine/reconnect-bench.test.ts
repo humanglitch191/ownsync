@@ -31,30 +31,37 @@ class CountingDatabase extends ClientDatabase{
 
 // The permanent reconnect-sweep measurement: seed a settled vault (N items, no
 // inbox rows, 5% carrying persisted pending offline edits), start a fresh client
-// the way session.ts does, then time one full sweep plus one reconnect sweep.
+// the way session.ts does, then time the full startup sweep and the gated
+// reconnect sweeps (one with everything acked and settled, one after a fresh
+// round of Obsidian-style offline saves on the pending 5%).
 // Future sweep changes re-run this and compare the printed tables.
 test("reconnect bench: one full sweep over a settled vault",async t=>{
     const N=2000,PENDING=N/20;
     const key=randomBytes(32);
     const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
     const db=new CountingDatabase(id());
-    let sent=0;
     t.after(()=>{v.disconnect();void db.close()});
     const texts=new Map<string,string>(),problems:string[]=[];
     const adapter:VaultAdapter={
         status(){},problem(_,e){problems.push(String(e))},
-        async attach(h,_read,stored){
-            return {disk:stored?.disk,adapter:{sample:()=>({value:texts.get(h.item)!,generation:0,diskGeneration:0}),
+        async attach(h){
+            return {disk:texts.get(h.item),adapter:{sample:()=>({value:texts.get(h.item)!,generation:0,diskGeneration:0}),
                 prepare(){},alternatePath:()=>h.path!,
                 install(q){texts.set(h.item,String(q.target));return 'installed'}},
                 merge:()=>assert.fail('unexpected merge')};
         }
     };
     const v=new VaultClient('',keys,db,adapter,'bench',new OpenBudget(100000));
-    v.connection.send=()=>{sent++;return true};
+    let sent=0;
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{
+        if(f.t==='put'){sent++;puts.push({op:f.op,expect:f.expect})}
+        return true;
+    };
     // Seed settled rows the way a live vault looks: small note bodies on disk,
     // no inbox rows; every twentieth item also carries a persisted pending edit
     // (an attempt left sending by an offline save or a dropped acknowledgement).
+    const pendingItems:string[]=[];
     const seeded=Date.now();
     for(let i=0;i<N;i++){
         const item=id(),inc=id(),text='word '.repeat(4+i%20).trim();
@@ -67,6 +74,7 @@ test("reconnect bench: one full sweep over a settled vault",async t=>{
         await LocalItem.open(db,{device:'bench',initialBase:base,link:v['link'],
             adapter:port,merge:()=>assert.fail('unexpected merge')},text);
         if(i%20===0){
+            pendingItems.push(item);
             const pending=text+' plus a pending offline edit '+i;
             const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowKey,s=>({result:s}));
             assert.ok(stored);
@@ -85,7 +93,7 @@ test("reconnect bench: one full sweep over a settled vault",async t=>{
     await v.openKnown();
     const openMs=Date.now()-opened;
     const passes=t.mock.method(v,'syncPass');
-    const sweep=async(label:string)=>{
+    const sweep=async(label:string,expectedPuts:number)=>{
         db.reset();sent=0;
         const at=Date.now();
         v['changeStatus']('connecting');
@@ -97,8 +105,24 @@ test("reconnect bench: one full sweep over a settled vault",async t=>{
             ` sizePausedReads=${db.sizePausedReads} otherTx=${db.otherTx} puts=${sent} elapsed=${ms}ms`+
             ` (seed=${seedMs}ms openKnown=${openMs}ms)`);
         assert.deepEqual(problems,[]);
-        assert.equal(sent,PENDING);
+        assert.equal(sent,expectedPuts);
     };
-    await sweep('first-sync');
-    await sweep('reconnect');
+    // The startup sync is the one full pass; it publishes the 100 persisted attempts.
+    await sweep('first-sync',PENDING);
+    // The worker's acknowledgements arrive on the live connection (unmeasured), so
+    // the steady state has no pending work at all.
+    for(const p of puts)await v['receive']({t:'ok',op:p.op,rev:p.expect+1});
+    await v.settled();
+    await sweep('reconnect-acked',0);
+    // A fresh round of Obsidian-style offline saves on the 5%: host mutations reach
+    // the engine only through LocalItem + flush(), exactly as session.ts does it.
+    v['changeStatus']('offline');
+    for(const item of pendingItems){
+        const local=await v.item(item);
+        const text=texts.get(item)!+' typed again offline';
+        texts.set(item,text);
+        await local.diskSaved(text,local.captureDiskSave());
+        await v.flush(item);
+    }
+    await sweep('reconnect-pending',PENDING);
 });

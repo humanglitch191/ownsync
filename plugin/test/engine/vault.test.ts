@@ -8,6 +8,7 @@ import {createJiti} from "jiti";
 import {EditorState} from "@codemirror/state";
 import {TypingCopy,TypingStore} from "../../src/adapter/typingCopy.ts";
 import {ProjectionPort} from "../../src/adapter/files.ts";
+import type {State} from "../../src/engine/item.ts";
 import type {Value} from "../../src/engine/client/seal.ts";
 import type {Put,VersionInfo} from "../../../server/src/itemsCodec.ts";
 import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
@@ -855,4 +856,142 @@ test("a transient empty editor during same-text catch-up does not strand the pro
     assert.equal(puts,1);
     assert.equal(waiting,undefined);
     assert.equal(writesBeforeEdit,1);
+});
+
+// Reconnect-gate fixtures: a settled vault on a database that counts item-row
+// transactions, an attach adapter whose host view is the texts map (the file
+// session.ts reads from disk), and a client factory over the same storage.
+class GateDatabase extends ClientDatabase{
+    itemReads=0;keysScans=0;
+    async update<T,R>(key:string,change:(old:T|undefined)=>{put?:T;remove?:true;result:R}):Promise<R>{
+        if(key.startsWith('item/'))this.itemReads++;
+        return super.update<T,R>(key,change);
+    }
+    async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
+}
+function gateRig(){
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const texts=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            return {disk:texts.get(h.item),adapter:{sample:()=>({value:texts.get(h.item)!,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,install(q){texts.set(h.item,String(q.target));return 'installed'}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const client=()=>new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    return {keys,db,texts,problems,adapter,client};
+}
+// One settled note row; with `pending`, the row instead carries a persisted
+// pending attempt the way an offline save leaves it (disk and mine at the new
+// text, base at the old one, attempt left sending).
+async function seedNote(v:VaultClient,db:ClientDatabase,texts:Map<string,string>,item:string,inc:string,
+                        path:string,content:string,pending?:string){
+    texts.set(item,pending??content);
+    const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+    await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+        adapter:{sample:()=>({value:texts.get(item)!,generation:0,diskGeneration:0}),prepare(){},
+            install(q:{target:unknown}){texts.set(item,String(q.target));return 'installed' as const},
+            alternatePath:()=>base.path!},
+        merge:()=>assert.fail('unexpected merge')},pending??content);
+    if(pending!==undefined){
+        const rowKey='item/'+JSON.stringify([v.codec.vault,item,inc]);
+        const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowKey,s=>({result:s}));
+        assert.ok(stored);
+        const op=id();
+        const attempt={put:{op,item,inc,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+            hold:false,keep:[],release:[],chunks:[],
+            head:{...stored.base,op,rev:stored.base.rev+1,content:pending}},
+            mine:pending,sending:true};
+        await db.update<State<Opened,Value>,void>(rowKey,s=>({put:{...s!,disk:pending,mine:pending,attempts:[attempt]},result:undefined}));
+    }
+    return base;
+}
+
+test('a persisted pending offline edit publishes on the first sweep after restart',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    t.after(async()=>{void db.close()});
+    const item=id(),inc=id();
+    await seedNote(client(),db,texts,item,inc,'note.md','saved text','saved text typed offline before closing');
+    const sent:{t:string;op?:string;expect?:number}[]=[];
+    const reader=client();
+    reader.connection.send=f=>{sent.push(f);return true};
+    await reader.openKnown(); // restart: startup opens every item and publishes nothing
+    assert.equal(sent.length,0);
+    const passes=t.mock.method(reader,'syncPass');
+    reader['changeStatus']('connecting');
+    reader['changeStatus']('synced'); // the first post-startup sweep is full by design
+    await passes.mock.calls[0]!.result;
+    await reader.settled();
+    const put=sent.find(f=>f.t==='put');
+    assert.ok(put,'the first sweep publishes the persisted pending edit');
+    // The worker's acknowledgement clears the attempt: the edit is fully sent.
+    await reader['receive']({t:'ok',op:put.op!,rev:put.expect!+1});
+    await reader.settled();
+    assert.equal(await (await reader.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,[]);
+});
+
+test('a second reconnect sweep performs no state reads for untouched items',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const items:string[]=[];
+    for(let n=0;n<4;n++)items.push(id()),await seedNote(v,db,texts,items[n]!,id(),`note ${n}.md`,'settled '+n);
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the full startup pass settles the gate
+    assert.equal(v['settledOnce'],true);
+    db.itemReads=0;
+    await sweep(); // a later reconnect with no mutations and no inbox rows
+    assert.equal(db.itemReads,0,'untouched items cost zero state()/turn reads');
+    for(const item of items)assert.equal(await v.itemStatus(item),'ready');
+    assert.deepEqual(problems,[]);
+});
+
+test('a host-mutation flow with no marking-method call still publishes on reconnect',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'gate.md','saved');
+    const marked=['create','replace','resolve','restoreVersion','answerMissing','retryItem'] as const;
+    const spies=marked.map(name=>t.mock.method(v,name));
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled(); // startup sync settles the gate
+    assert.equal(v['settledOnce'],true);
+    assert.equal(puts.length,0);
+    // The Obsidian modify path (session.ts observe): a save while offline mutates
+    // through LocalItem only — no marking method of the original list is involved.
+    v['changeStatus']('offline');
+    const local=await v.item(item);
+    const text='saved then typed offline';
+    texts.set(item,text);
+    await local.diskSaved(text,local.captureDiskSave());
+    await v.flush(item);
+    for(const spy of spies)assert.equal(spy.mock.callCount(),0);
+    assert.deepEqual(await db.keys(v['prefix']+'in/'),[]);
+    const pending=await local.enqueue();
+    assert.ok(pending && pending.head.content==='saved then typed offline');
+    assert.equal(v['touchedItems'].has(item),true,'flush marks the host-mutation path');
+    // Reconnect: the gated sweep must still publish it.
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[1]!.result;
+    await v.settled();
+    assert.equal(puts.length,1);
+    assert.equal(puts[0]!.op,pending.op);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.deepEqual(problems,[]);
 });
