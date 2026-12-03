@@ -10,7 +10,7 @@ import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type
 import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
-import {noteEditors,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
+import {noteEditors,openNotePaths,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
 import {TypingCopy,TypingStore} from './adapter/typingCopy';
 import {markdownStrategy} from './merge/markdown';
 import {createLiveLetters,createLiveSession,type LiveEditFrame,type ParagraphFrame} from './ui/live';
@@ -439,8 +439,11 @@ export class VaultSession extends Component {
         for(const loc of this.paths.values())if(loc.path && loc.kind==='note')for(const view of noteEditors(this.app,loc.path))this.watch(view,view.state.doc);
         const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
         const focused=async()=>{
+            const known:string[]=[];
+            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note')known.push(loc.path);
+            const open=openNotePaths(this.app,known);
             const ids=new Set<string>();
-            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&hasOpenNote(this.app,loc.path))ids.add(loc.item);
+            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&open.has(loc.path))ids.add(loc.item);
             await this.client.focusItems(ids);
         };
         this.registerEvent(workspace.on('file-open',()=>this.event(focused)));
