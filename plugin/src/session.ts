@@ -469,6 +469,11 @@ export class VaultSession extends Component {
             this.client.afterCatchUp=undefined;this.joining=false;
             await enrollFiles();
         };
+        // The connection opens while local reconciliation still runs: incoming
+        // frames buffer durably in the inbox, and every per-item step on both
+        // paths — openKnown's opens, the inbox drain — runs inside the same
+        // serialize(item) chains, so the overlap stays ordered per item.
+        if(online&&!this.closed)this.client.connect();
         await this.client.openKnown();
         if(!this.joining)await enrollFiles();
         while(this.buffered?.length)await this.buffered.shift()!();
@@ -496,7 +501,6 @@ export class VaultSession extends Component {
                 }else if(win.navigator.onLine){this.client.connect();this.event(()=>this.client.syncPass());this.event(focused)}
             });
         }
-        if(online&&!this.closed)this.client.connect();
         await focused();
     }
     private committed(key:string|TypingCopy,error?:unknown){
