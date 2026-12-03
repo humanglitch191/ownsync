@@ -600,7 +600,7 @@ export class VaultClient {
             return;
         }
         const key=f.t==="version"||f.t==="missingVersion" ? "version/"+[f.item,f.rev,f.n].join("/") :
-            f.t==="versionInfo"||f.t==="versionsDone" ? "versions/"+f.item :
+            f.t==="versionInfo"||f.t==="versionsDone"||f.t==="versionsMore" ? "versions/"+f.item :
             f.t==="snapshot"||f.t==="snapshotsDone" ? "snapshots" :
             f.t==="snapshotAnswer" ? "snapshot/"+f.id : f.t==="chunkAnswer" ? "put/"+f.id : "get/"+f.id;
         this.waiting.get(key)?.accept(f);
@@ -942,6 +942,8 @@ export class VaultClient {
         const rows:VersionInfo[]=[];
         return this.query("versions/"+item,{t:"versions",item},f=>{
             if(f.t==="versionInfo")rows.push(f);
+            // The first request keeps the old single-turn wire; a paged worker resumes through this loop.
+            if(f.t==="versionsMore" && !this.connection.send({t:"versionsPage",item,rev:f.rev,n:f.n}))throw Error("Connection unavailable");
             if(f.t==="versionsDone")return {result:rows};
         });
     }
