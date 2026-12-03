@@ -1,0 +1,104 @@
+import "fake-indexeddb/auto";
+import "../sim.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
+import {randomBytes} from "node:crypto";
+import {VaultClient,type VaultAdapter} from "../../src/engine/client/vault.ts";
+import {ClientDatabase} from "../../src/engine/client/database.ts";
+import {LocalItem} from "../../src/engine/client/localItem.ts";
+import {OpenBudget} from "../../src/engine/client/seal.ts";
+import type {Opened,Value} from "../../src/engine/client/seal.ts";
+import type {State} from "../../src/engine/item.ts";
+import type {VaultKeys} from "../../src/keys";
+
+const id=()=>randomBytes(16).toString("hex");
+
+/** Test-only instrumentation. Every update() is classified by key so the bench can
+ *  count transaction classes without a single production counter. `item/` rows are
+ *  the state()/turn reads that deserialize note bodies; `oversize/` rows are the
+ *  sizePaused reads; everything else is bookkeeping. */
+class CountingDatabase extends ClientDatabase{
+    keysScans=0;stateReads=0;sizePausedReads=0;otherTx=0;
+    async update<T,R>(key:string,change:(old:T|undefined)=>{put?:T;remove?:true;result:R}):Promise<R>{
+        if(key.startsWith('item/'))this.stateReads++;
+        else if(key.includes('/oversize/'))this.sizePausedReads++;
+        else this.otherTx++;
+        return super.update<T,R>(key,change);
+    }
+    async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
+    reset(){this.keysScans=0;this.stateReads=0;this.sizePausedReads=0;this.otherTx=0}
+}
+
+// The permanent reconnect-sweep measurement: seed a settled vault (N items, no
+// inbox rows, 5% carrying persisted pending offline edits), start a fresh client
+// the way session.ts does, then time one full sweep plus one reconnect sweep.
+// Future sweep changes re-run this and compare the printed tables.
+test("reconnect bench: one full sweep over a settled vault",async t=>{
+    const N=2000,PENDING=N/20;
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new CountingDatabase(id());
+    let sent=0;
+    t.after(()=>{v.disconnect();void db.close()});
+    const texts=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={
+        status(){},problem(_,e){problems.push(String(e))},
+        async attach(h,_read,stored){
+            return {disk:stored?.disk,adapter:{sample:()=>({value:texts.get(h.item)!,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){texts.set(h.item,String(q.target));return 'installed'}},
+                merge:()=>assert.fail('unexpected merge')};
+        }
+    };
+    const v=new VaultClient('',keys,db,adapter,'bench',new OpenBudget(100000));
+    v.connection.send=()=>{sent++;return true};
+    // Seed settled rows the way a live vault looks: small note bodies on disk,
+    // no inbox rows; every twentieth item also carries a persisted pending edit
+    // (an attempt left sending by an offline save or a dropped acknowledgement).
+    const seeded=Date.now();
+    for(let i=0;i<N;i++){
+        const item=id(),inc=id(),text='word '.repeat(4+i%20).trim();
+        const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path:`note ${i}.md`,rev:1,op:id(),content:text};
+        texts.set(item,text);
+        const rowKey='item/'+JSON.stringify([v.codec.vault,item,inc]);
+        const port={sample:()=>({value:texts.get(item)!,generation:0,diskGeneration:0}),prepare(){},
+            install(q:{target:unknown}){texts.set(item,String(q.target));return 'installed' as const},
+            alternatePath:()=>base.path!};
+        await LocalItem.open(db,{device:'bench',initialBase:base,link:v['link'],
+            adapter:port,merge:()=>assert.fail('unexpected merge')},text);
+        if(i%20===0){
+            const pending=text+' plus a pending offline edit '+i;
+            const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowKey,s=>({result:s}));
+            assert.ok(stored);
+            const op=id();
+            const attempt={put:{op,item,inc,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+                hold:false,keep:[],release:[],chunks:[],
+                head:{...stored.base,op,rev:stored.base.rev+1,content:pending}},
+                mine:pending,sending:true};
+            texts.set(item,pending);
+            await db.update<State<Opened,Value>,void>(rowKey,s=>({put:{...s!,disk:pending,mine:pending,attempts:[attempt]},result:undefined}));
+        }
+    }
+    const seedMs=Date.now()-seeded;
+    // Startup, as session.ts runs it: openKnown opens every stored item.
+    const opened=Date.now();
+    await v.openKnown();
+    const openMs=Date.now()-opened;
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async(label:string)=>{
+        db.reset();sent=0;
+        const at=Date.now();
+        v['changeStatus']('connecting');
+        v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;
+        await v.settled();
+        const ms=Date.now()-at;
+        console.log(`reconnect bench ${label}: items=${N} keysScans=${db.keysScans} stateTurnReads=${db.stateReads}`+
+            ` sizePausedReads=${db.sizePausedReads} otherTx=${db.otherTx} puts=${sent} elapsed=${ms}ms`+
+            ` (seed=${seedMs}ms openKnown=${openMs}ms)`);
+        assert.deepEqual(problems,[]);
+        assert.equal(sent,PENDING);
+    };
+    await sweep('first-sync');
+    await sweep('reconnect');
+});
