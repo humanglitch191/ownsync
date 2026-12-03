@@ -8,10 +8,10 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
-| 001 | Verification baseline + AGENTS.md | P1 | S | — | TODO |
+| 001 | Verification baseline + AGENTS.md | P1 | S | — | IN PROGRESS |
 | 002 | Dependency/lockfile hygiene | P1 | S | (001) | TODO |
 | 003 | Release pipeline: test gate, caching, action pinning | P1 | S | — | TODO |
-| 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | TODO |
+| 004 | Bounded request-body reads (no Content-Length trust) | P1 | S | — | IN PROGRESS |
 | 005 | Pairing room hardening (rate limit + tombstone TTL) | P1 | S–M | 004 | TODO |
 | 006 | Unicode format-char sanitizer for stored names | P1 | S | — | TODO |
 | 007 | Setup lock: correct proofs always enrol | P2 | S | — | TODO |
@@ -20,8 +20,8 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | TODO |
 | 011 | Poison-frame escape (wire recoverUnreadable) + receive final-else | P1 | M | — | TODO |
 | 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | TODO |
-| 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | TODO |
-| 014 | pathOf/readAttachment indexes | P1 | S | — | TODO |
+| 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | IN PROGRESS |
+| 014 | pathOf/readAttachment indexes | P1 | S | — | IN PROGRESS |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | TODO |
 | 016 | Reconnect sweep: negative cache + gating | P1 | M | 011 | TODO |
 | 017 | Status panel incremental updates | P2 | M | (016 nice) | TODO |
@@ -29,14 +29,14 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 019 | Startup: connect during openKnown | P2 | M | (016 first) | TODO |
 | 020 | Snapshot day-check cache | P2 | S–M | — | TODO |
 | 021 | Bundle: Function-wrapped move reader, lazy qrcode | P2 | S–M | — | TODO |
-| 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | TODO |
+| 022 | Merge hunksEqual (drop JSON.stringify compare) | P3 | S | — | DONE (0bef685) |
 | 023 | Legacy-write ruling → gate → retire (A3+B1) | P1 (ruling) | M→L | owner ruling gates Phase 1 | TODO |
 | 024 | Delete 0.1.x genesis machinery | P2 | S–M | (before/with 023) | TODO |
 | 025 | Byte primitives consolidation | P2 | S–M | (after 023/024) | TODO |
 | 026 | Plugin dead code + lib0 + export sweep | P2 | S | — | TODO |
 | 027 | Remove keys.remove()/nextRecovery | P2 | M | — | TODO |
 | 028 | Server route idioms + dead exports | P3 | S | (023 for Step 4) | TODO |
-| 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | TODO |
+| 029 | Tests: move wire + exportRemovedNotes | P2 | M | — | IN PROGRESS |
 | 030 | Protocol vectors + shared items harness | P3 | S–M | — | TODO |
 | 031 | Test timeouts + plugin parallel split | P3 | S–M | (002 nice) | TODO |
 | 032 | God-file seam extraction (pure moves) | P3 | M | 026, 027 | TODO |
