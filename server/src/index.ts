@@ -249,7 +249,7 @@ export class Vault extends DurableObject<Env> {
 		const [, , id, action, operation] = url.pathname.split("/");
 		this.name ??= id ?? null;
 		const moveReader = this.frozen && url.searchParams.get("move") === "read" && itemEngineOffered(req);
-		if (this.frozen && !action && !moveReader) return new Response("Move in progress", { status: 503 });
+		if (this.frozen && !action && !moveReader) return Response.json({ error: "Move in progress" }, { status: 503 });
 		if (this.items && !action && req.headers.get("Upgrade") === "websocket" && !itemEngineOffered(req))
 			return new Response("Update needed", {status: 426});
 		// A move poll or a refused batch must not flush the meter into the reserved rows.
@@ -271,15 +271,15 @@ export class Vault extends DurableObject<Env> {
 			const stored = this.token === null ? undefined : this.sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM auth").toArray()[0]?.token_hash;
 			if (!stored || token.length !== 32 || !crypto.subtle.timingSafeEqual(hash, stored)) return Response.json({ error: "unauthorized" }, { status: 401 });
 			if (action === "move") return this.moveRequest(body.subarray(32), toHex(hash));
-			if (this.frozen && action !== "names" && !((action === "history" && operation === "list") || (action === "snapshot" && (operation === "list" || operation === "get")))) return new Response("Move in progress", { status: 409 });
-			if (this.items && (action === "history" || action === "snapshot")) return new Response("use engine protocol", {status: 409});
+			if (this.frozen && action !== "names" && !((action === "history" && operation === "list") || (action === "snapshot" && (operation === "list" || operation === "get")))) return Response.json({ error: "Move in progress" }, { status: 409 });
+			if (this.items && (action === "history" || action === "snapshot")) return Response.json({ error: "use engine protocol" }, { status: 409 });
 			if (action === "history") return this.history(operation, body.subarray(32));
 			if (action === "snapshot") return this.snapshot(operation, body.subarray(32));
 			if (action === "names") {
 				if (body.length > 32 + 1024) return Response.json({ error: "too large" }, { status: 413 });
 				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown; removedDevice?: unknown };
 				try { n = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
-				if (this.frozen && (!n || typeof n !== "object" || Object.keys(n).length)) return new Response("Move in progress", { status: 409 });
+				if (this.frozen && (!n || typeof n !== "object" || Object.keys(n).length)) return Response.json({ error: "Move in progress" }, { status: 409 });
 			// No control or format characters (bidi overrides, zero-width marks, surrogates,
 			// line/paragraph separators): kept to printable text, as the plugin's own display path does.
 			const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, "").trim().slice(0, 40) : "");
@@ -313,7 +313,7 @@ export class Vault extends DurableObject<Env> {
 			await this.erase();
 			return Response.json({ deleted: true });
 		}
-		if (req.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426, headers: { "X-Ownsync-Table": "1" } });
+		if (req.headers.get("Upgrade") !== "websocket") return Response.json({ error: "expected websocket" }, { status: 426, headers: { "X-Ownsync-Table": "1" } });
 		const { 0: client, 1: server } = new WebSocketPair();
 		this.ctx.acceptWebSocket(server);
 		server.serializeAttachment({ token: null, live: false, moveReader, engine: !moveReader && itemEngineOffered(req), multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
@@ -420,7 +420,7 @@ export class Vault extends DurableObject<Env> {
 		if (!expected || tokenHash !== this.token || !crypto.subtle.timingSafeEqual(body.subarray(0, 32), expected)) {
 			return Response.json({ error: "unauthorized" }, { status: 401 });
 		}
-		if (this.frozen) return new Response("Move in progress", { status: 409 });
+		if (this.frozen) return Response.json({ error: "Move in progress" }, { status: 409 });
 		const id = toHex(device).toUpperCase();
 		const wasStopped = this.sql.exec("SELECT 1 FROM devices WHERE id = ? AND update_needed = 1 AND left_vault = 0", id).toArray().length > 0;
 		this.ctx.storage.transactionSync(() => {
