@@ -39,6 +39,16 @@ jobs:
           grep -q "export const VERSION = \"$GITHUB_REF_NAME\";" server/src/dashboard.ts
           node scripts/sync-manifest.mjs && git diff --exit-code manifest.json versions.json
 
+      - name: Plugin tests
+        run: npm ci --prefix plugin && npm test --prefix plugin
+
+      # The server's tests use the plugin's IndexedDB stand-in, so the plugin is installed first (as in ci.yml).
+      - name: Server tests
+        run: npm ci --prefix server && npm test --prefix server
+
+      - name: Protocol tests
+        run: npm test --prefix protocol
+
       - name: Build
         working-directory: plugin
         env:
