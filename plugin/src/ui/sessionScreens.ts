@@ -94,7 +94,11 @@ export class SessionScreens {
                 const content=(await s.recoverQuarantined(k.item,k.seq)).content;
                 return typeof content==='string'?content:undefined;
             },
-            drop:async k=>this.current()&&await s.dropQuarantined(k.item,k.seq)?'done':'changed',
+            drop:async k=>{
+                if(!this.current())return 'changed';
+                await s.dropQuarantined(k.item,k.seq);
+                return 'done';
+            },
         });
         this.modal('missing',()=>{
             const tabs:Tab<unknown>[]=[
