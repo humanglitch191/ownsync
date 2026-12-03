@@ -80,7 +80,7 @@ test('Leave finishes after interruption at each persistent cleanup boundary', as
             assert.equal(plugin.settings.host, host);
             assert.equal(secrets.get(ringId), '');
             assert.equal(secrets.get('ownsync-owner-code'), '');
-            assert.equal(JSON.parse(secrets.get(proofId)!).length, 1);
+            assert.equal(JSON.parse(secrets.get(proofId) as string).length, 1);
             assert.equal(local.size, 0);
             assert.deepEqual((await db.databases()).map(entry => entry.name), ['ownsync-history-installation']);
         });
