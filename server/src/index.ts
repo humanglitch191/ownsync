@@ -1200,8 +1200,8 @@ export class Vault extends DurableObject<Env> {
 				ws.serializeAttachment({...s, waitingMultipart:device});
 				ws.send(encodeServer(s.deviceUpdates ? {t:"multipartBlocked",device} : {t:"multipart",enabled:false}));
 			}
-			const expiry = old?.last_online ?? unknown;
-			if (!activeOld && expiry !== undefined) this.ctx.waitUntil(this.ctx.storage.setAlarm(expiry + SCOPED_SINCE_MS));
+			// No alarm schedules the re-check (ruling 2026-12-03, plan 010): a connection is the correct
+			// trigger, and this runs on every status, close, leave and names request already.
 			return;
 		}
 		this.write("INSERT INTO settings(key,value) VALUES ('multipart',1)");
@@ -1211,8 +1211,6 @@ export class Vault extends DurableObject<Env> {
 			ws.send(encodeServer({t:"multipart",enabled:true}));
 		}
 	}
-
-	async alarm() { this.refreshMultipart(); }
 
 	// One short ID per connection, so a device can't fill the list from one socket; the newest MAX_DEVICES are kept.
 	private status(ws: WebSocket, session: Session, f: Extract<ClientFrame, { t: "status" }>): void {
