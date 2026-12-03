@@ -25,3 +25,47 @@ export const missingList = (host: MissingHost): List<Missing> => {
 		all: [{ ...back, label: m => `Bring back all ${m.length}` }, { ...remove, label: m => `Delete all ${m.length} everywhere` }],
 	};
 };
+
+/** Deliveries that could not be applied after three honest connection cycles. Kept sealed, for review only. */
+export interface Kept { item: string; seq: number; name: string }
+export interface KeptHost {
+	kept(): Promise<readonly Kept[]>;
+	text(delivery: Kept): Promise<string | undefined>;
+	copy(delivery: Kept): Promise<string | undefined>;
+	drop(delivery: Kept): Promise<Result>;
+}
+const keptShown = (host: KeptHost, kept: Kept): List<Kept> => ({
+	title: "Kept delivery",
+	empty: "This delivery is no longer kept on this device.",
+	load: async () => (await host.kept()).filter(row => row.item === kept.item && row.seq === kept.seq),
+	key: row => JSON.stringify([row.item, row.seq]),
+	name: row => row.name,
+	detail: () => "This delivery could not be applied. Showing it does not apply it.",
+	preview: async row => host.text(row),
+	each: [{
+		label: () => "Copy",
+		run: async ([row]) => {
+			const text = await host.copy(row!);
+			if (text === undefined) return "failed";
+			await navigator.clipboard.writeText(text);
+			return "done";
+		},
+		done: "Copied.",
+	}],
+	back: () => keptList(host),
+});
+export const keptList = (host: KeptHost): List<Kept> => ({
+	title: "Kept for review",
+	empty: "No undeliverable content is kept on this device.",
+	load: async () => host.kept(),
+	key: row => JSON.stringify([row.item, row.seq]),
+	name: row => row.name,
+	detail: row => `Could not be applied · kept copy ${row.seq}`,
+	open: { label: "Show", list: row => keptShown(host, row) },
+	each: [{
+		label: () => "Drop record",
+		ask: ([row]) => `Drop the kept copy of ${row!.name}? The content will no longer be recoverable here.`,
+		run: async ([row]) => host.drop(row!),
+		done: "Kept copy dropped.", kind: "danger" as const,
+	}],
+});

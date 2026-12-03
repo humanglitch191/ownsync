@@ -125,6 +125,9 @@ export class VaultSession extends Component {
         const local=await this.client.item(item),state=await local.state();
         return {state,screen:local.sample(),missing:local.missing};
     }
+    quarantined(){return this.client.quarantinedDeliveries()}
+    recoverQuarantined(item:string,seq:number){return this.client.recoverUnreadable(item,seq)}
+    dropQuarantined(item:string,seq:number){return this.client.dropQuarantined(item,seq)}
     displayedNotes(){return [...this.paths.values()].filter(loc=>loc.kind==='note'&&loc.path).map(loc=>loc.path!)}
     savedTypingCopies(){return this.typing.savedCopies()}
     discardTyping(offer:Parameters<TypingStore['discard']>[0]){return this.typing.discard(offer)}

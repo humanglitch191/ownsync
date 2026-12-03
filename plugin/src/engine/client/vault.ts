@@ -3,7 +3,7 @@ import {snapshotPages,snapshotPageCapacity,SNAPSHOT_PAGE_REFS} from "../../../..
 import type {Head,ItemClientFrame,ItemServerFrame,VersionKey} from "../../../../server/src/itemsCodec";
 import type {VaultKeys} from "../../keys";
 import type {Status} from "./connection";
-import {FlushClock,resolveRange,storedPath,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
+import {FlushClock,MismatchedHeader,resolveRange,storedPath,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
 import {EngineConnection,type ConnectionSink} from "./connection";
 import {InventorySocket} from "./inventorySocket.ts";
 import {MissingOpening,readInventory} from "./inventory";
@@ -24,6 +24,9 @@ type Frame = Exclude<ItemServerFrame,{t:"more"|"done"}>;
 type Snapshot = Extract<Frame,{t:"snapshot"}>;
 type VersionInfo = Extract<Frame,{t:"versionInfo"}>;
 type Reply = {accept:(f:Frame)=>void; reject:(e:Error)=>void};
+// A delivery that failed to apply: the sealed wire head plus the honest-cycle count.
+// failures=-1 marks a delivery already quarantined and noticed; it never re-notifies.
+type Quarantined = { head: Head; failures: number; lastGeneration: number };
 export interface VaultAdapter {
     // Return a host view belonging to this item, independent of any other item's path claim.
     // An unavailable observation rejects and is retried. Empty text is an actual observation.
@@ -586,14 +589,26 @@ export class VaultClient {
                 if(this.inflight.get(item)!==(await local.enqueue())?.op)this.inflight.delete(item);
             }catch(e){
                 if(e instanceof TooLarge){await this.pauseSize(item);break}
+                let quarantined=false;
                 if(e instanceof MissingOpening)this.waitForList(true);
-                else {
-                    this.failed.add(item);
-                    this.adapter.problem(item,e);
-                    if(frame && e instanceof InvalidPath)
-                        await this.db.update(this.prefix+"unreadable/"+item+"/"+frame.seq,()=>({put:frame,result:undefined}));
+                else{
+                    // "A delivery that cannot be applied after three honest connection cycles quarantines
+                    // once: sealed head kept locally, Worker retention keeps it re-fetchable, cursor
+                    // advances, one notice — never a silent skip." Quarantine-class failures are only
+                    // InvalidPath and the incarnation-mismatch error of item.ts check(); everything
+                    // else keeps today's retention behavior.
+                    if(frame && (e instanceof InvalidPath || e instanceof MismatchedHeader))
+                        quarantined=await this.countQuarantine(item,frame);
+                    if(quarantined){
+                        await this.db.update(key,()=>({remove:true,result:undefined}));
+                        this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
+                    }
+                    else{
+                        this.failed.add(item);
+                        this.adapter.problem(item,e);
+                    }
                 }
-                if(frame)unprocessed.push({key,inc:frame.inc,rev:frame.rev});
+                if(frame && !quarantined)unprocessed.push({key,inc:frame.inc,rev:frame.rev});
             }
         }
         if(this.waitingForList && pending.length && (unprocessed.length<pending.length || this.failed.has(item))){
@@ -606,10 +621,55 @@ export class VaultClient {
         }
         return pending.length===0;
     }
+    private static readonly QUARANTINE_AFTER=3;
+    // Read-or-create the quarantine record, then count one honest connection cycle
+    // (this.generation increments on every reconnect; same-cycle retries do not
+    // double-count). At the threshold the record is kept as the noticed marker and
+    // the caller releases the inbox row.
+    private async countQuarantine(item:string,frame:Head):Promise<boolean>{
+        const key=this.prefix+"unreadable/"+item+"/"+frame.seq;
+        const record=await this.readQuarantined(key,frame);
+        if(record.failures<0)return false; // already quarantined and noticed: no recount, no second notice
+        if(record.lastGeneration===this.generation)return false;
+        record.lastGeneration=this.generation;
+        record.failures++;
+        const quarantined=record.failures>=VaultClient.QUARANTINE_AFTER;
+        if(quarantined)record.failures=-1;
+        await this.db.update<Quarantined,void>(key,()=>({put:record,result:undefined}));
+        return quarantined;
+    }
+    // A legacy record predating the count is a bare wire Head: one honest cycle
+    // already burned, so it parses as failures=1 and needs two more cycles.
+    private async readQuarantined(key:string,fresh:Head):Promise<Quarantined>;
+    private async readQuarantined(key:string):Promise<Quarantined|undefined>;
+    private async readQuarantined(key:string,fresh?:Head):Promise<Quarantined|undefined>{
+        const stored=await this.db.update<Quarantined|Head,Quarantined|Head|undefined>(key,row=>({result:row}));
+        if(stored===undefined)return fresh!==undefined?{head:fresh,failures:0,lastGeneration:-1}:undefined;
+        if(typeof (stored as Partial<Quarantined>).failures==="number" && typeof (stored as Partial<Quarantined>).lastGeneration==="number" &&
+            typeof (stored as Partial<Quarantined>).head==="object" && (stored as Partial<Quarantined>).head!==null){
+            const record=stored as Quarantined;
+            return {head:record.head,failures:record.failures,lastGeneration:record.lastGeneration};
+        }
+        return {head:stored as Head,failures:1,lastGeneration:-1};
+    }
+    async quarantinedDeliveries():Promise<{item:string;seq:number}[]>{
+        const rows:{item:string;seq:number}[]=[];
+        for(const key of await this.db.keys(this.prefix+"unreadable/")){
+            const [item,position]=key.slice((this.prefix+"unreadable/").length).split("/");
+            const seq=Number(position);
+            if(item && Number.isSafeInteger(seq) && seq>=0)rows.push({item,seq});
+        }
+        return rows.sort((a,b)=>a.item<b.item?-1:a.item>b.item?1:a.seq-b.seq);
+    }
+    async dropQuarantined(item:string,seq:number){
+        if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
+        // The inbox row is already gone at quarantine time; this releases only the kept copy.
+        await this.db.update(this.prefix+"unreadable/"+itemPart(item)+"/"+seq,()=>({remove:true,result:undefined}));
+    }
     async recoverUnreadable(item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
         const key=this.prefix+"unreadable/"+itemPart(item)+"/"+seq;
-        const wire=await this.db.update<Head,Head|undefined>(key,h=>({result:h}));
+        const wire=(await this.readQuarantined(key))?.head;
         if(!wire || wire.item!==item || wire.seq!==seq)throw Error("Recovery version unavailable");
         return this.codec.recoverContent(wire,n=>this.chunk(n));
     }
