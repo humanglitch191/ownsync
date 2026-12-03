@@ -17,7 +17,10 @@ const moveReader = {
         build.onLoad({filter: /^reader$/, namespace: "ownsync"}, async () => {
             const reader = await esbuild.build({entryPoints:["src/import/obsidianMove.ts"], bundle:true,
                 format:"iife", globalName:"moveReader", target:"es2018", external, minify:true, write:false, metafile:true});
-            return {contents:"export function loadMoveReader(){"+reader.outputFiles[0].text+";return moveReader;}",
+            // The bundled IIFE is embedded as a JSON string and compiled by new Function on first call,
+            // so no device parses the legacy move reader at startup — only a legacy 0.2.6 vault entry does.
+            return {contents:"export function loadMoveReader(){const src=" + JSON.stringify(reader.outputFiles[0].text)
+                + ";return new Function(src + ';return moveReader;')();}",
                 watchFiles:Object.keys(reader.metafile.inputs).map(p=>resolve(p))};
         });
     }
