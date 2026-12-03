@@ -232,6 +232,20 @@ test("old chunk upload is renewed; recovery disables unreferenced chunk cleanup"
 	await v.control({ clock:start + 5*day, recovery: false, maintenance: true });
 	assert.equal((await a.ask({ t: "chunkGet", id: f.id })).t, "chunkMissing");
 });
+test("a thousand-chunk put batches its size probes; a repeated id counts twice", { timeout: 60000 }, async t => {
+	const v = vault(t), a = await v.connect();
+	const ids = Array.from({ length: 1000 }, (_, i) => id(i + 1, 64));
+	for (const k of ids) assert.equal((await a.ask({ t: "chunkPut", id: k, epoch: 1, sealed: body("x") }) as { reason: string }).reason, "ok");
+	const chunks = [...ids.slice(0, 500), ids[0]!, ...ids.slice(500)];
+	const p = put(1, 0, { chunks });
+	assert.equal((await a.ask(p)).t, "ok");
+	await a.ask(put(2, 1, { hold: true }));
+	const held = await a.ask({ t: "versions", item: p.item });
+	assert.ok(held.t === "versionInfo" && held.reason === "hold");
+	assert.equal(held.size, chunks.length + p.head.length);
+	assert.deepEqual(await a.next(), { t: "versionsDone", item: p.item });
+	assert.equal((await a.ask(put(3, 2, { chunks: [ids[0]!, "ff".repeat(32), ids[1]!] })) as { reason: string }).reason, "chunk");
+});
 test("the 50-version cap excludes unresolved copies; the byte cap counts chunk bodies", { timeout: 25000 }, async t => {
 	const v = vault(t), a = await v.connect(), start = Date.UTC(2026, 0, 1);
 	await a.ask(put(1, 0, { keep: [{ head: body("hold"), chunks: [] }] }));
