@@ -3,7 +3,7 @@
 // bare `crypto` uses and casts below keep one source compiling under both the DOM lib
 // (plugin) and the Workers runtime types (server), which spell some members differently.
 
-export { leaveProof } from "../server/src/leaveProof.ts";
+export { leaveProof } from "./leaveProof.ts";
 
 const subtle = crypto.subtle;
 const te = new TextEncoder();

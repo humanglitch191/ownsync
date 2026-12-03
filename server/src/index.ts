@@ -6,7 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { VaultMove, MoveError, type MoveRequest } from "./move";
 import { MAX_ENVELOPE } from "./wire";
-import { leaveProof } from "./leaveProof";
+import { leaveProof } from "../../protocol/leaveProof.ts";
 import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
