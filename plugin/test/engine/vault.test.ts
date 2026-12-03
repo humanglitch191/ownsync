@@ -191,6 +191,25 @@ test("a snapshot restores expired name chunks without changing its frozen manife
     await db.close();
 });
 
+test("the snapshot day record answers done days and trims to the newest 31",async()=>{
+    const {client,db}=rig(),c=client(100000);
+    try{
+        assert.equal(await c.snapshotDayCached(100),false);
+        await c.snapshotDayDone(100);
+        assert.equal(await c.snapshotDayCached(100),true);
+        assert.equal(await c.snapshotDayCached(101),false);
+        for(let day=101;day<140;day++)await c.snapshotDayDone(day);
+        const days=(await db.entries<{days:number[]}>(c["prefix"]+"snapshot-days"))[0]!.days;
+        assert.equal(days.length,31);
+        assert.equal(days[0],139);
+        assert.equal(days[30],109);
+        assert.equal(await c.snapshotDayCached(109),true);
+        assert.equal(await c.snapshotDayCached(108),false);
+        // The day record must not look like a pending snapshot to the resume scan.
+        assert.equal((await db.keys(c["prefix"]+"snapshot/")).length,0);
+    }finally{await db.close()}
+});
+
 test("a durable item epoch protects a clash before a new client has attached the item",async()=>{
     const {client,db}=rig(),c=client(3000),item=id(),inc=id();
     const row="item/"+JSON.stringify([c.codec.vault,item,inc]);
