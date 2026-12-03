@@ -19,7 +19,7 @@ All plans are written for execution in this repo (`/home/paseo/workspace/ownsync
 | 009 | Page the versions listing | P2 | S–M | — | TODO |
 | 010 | Alarms ruling; drop the Vault multipart alarm | P3 | S | — | DONE (c748c1a; ruling recorded as decision 4; refreshMultipart lazy on connect/close/leave/names; Pairing alarm kept and extended by 005) |
 | 011 | Poison-frame escape — REVISED: quarantine-once after 3 honest cycles | P1 | M | 013/014 | DONE (f37445b; two-model verify trail — 6.1 full pass found the drop-result defect, 6.2 verified the fix and signed MERGE-READY) |
-| 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | IN PROGRESS (investigation-first; REJECTED-with-evidence is a valid outcome) |
+| 012 | Incarnation session keying (investigate first) | P2 | S–M | (011 informs) | DONE (1e5580d; CONFIRMED by repro on unmodified code, then fixed — sessions and put replies route by the frame's own incarnation, in-flight ops bound to their sending session, refused heads of other incarnations quarantined+reported, never inboxed; 2 verify rounds) |
 | 013 | focused(): one workspace pass (openNotePaths) | P1 | S | — | DONE (434cb8a; deferred-embed regression added per review) |
 | 014 | pathOf/readAttachment indexes | P1 | S | — | DONE (f686a9a; 409/409 suite green) |
 | 015 | Worker put: batched chunk-size queries | P2 | S | — | DONE (92668e2; workerd SQLite caps statements at 100 bound params — batch size recorded in code) |
