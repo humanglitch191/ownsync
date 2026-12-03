@@ -995,3 +995,30 @@ test('a host-mutation flow with no marking-method call still publishes on reconn
     assert.equal(await local.enqueue(),undefined);
     assert.deepEqual(problems,[]);
 });
+
+test('a put sent during the settling pass and never acknowledged re-sends on reconnect',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'drop.md','saved','saved typed offline before the drop');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass sends the persisted put
+    assert.equal(puts.length,1);
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the send site marks the item');
+    // The connection drops before any ok arrives: the gated reconnect must
+    // re-send the unacknowledged put rather than skip its item.
+    await sweep();
+    assert.equal(puts.length,2,'the gated sweep re-sends the unacknowledged put');
+    assert.equal(puts[1]!.op,puts[0]!.op);
+    await v['receive']({t:'ok',op:puts[1]!.op,rev:puts[1]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,[]);
+});

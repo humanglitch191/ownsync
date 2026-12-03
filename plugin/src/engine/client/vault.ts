@@ -790,7 +790,14 @@ export class VaultClient {
         let wire;
         try{wire=await this.codec.put(p,piece=>this.upload(piece))}
         catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
-        if(generation===this.generation && this.connection.send({t:"put",...wire}))this.inflight.set(item,p.op);
+        if(generation===this.generation && this.connection.send({t:"put",...wire})){
+            // A put in flight must stay marked: a dropped connection clears
+            // inflight without an ok, and only a marked item is re-examined by
+            // the gated sweeps. The settle clear runs before per-item tasks,
+            // so first-pass send marks survive into later reconnects.
+            this.touchedItems.add(item);
+            this.inflight.set(item,p.op);
+        }
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
