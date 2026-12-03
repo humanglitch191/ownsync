@@ -12,9 +12,12 @@
 		"typecheck": "wrangler types && tsc -p ."
 	},
 	"devDependencies": {
-		"@cloudflare/workers-types": "^5.20261113.1",
-		"typescript": "5.8",
-		"wrangler": "^4.161.0"
+		"esbuild": "0.28.2",
+		"fake-indexeddb": "6.2.8",
+		"miniflare": "5.20261110.2-beta",
+		"typescript": "5.8.3",
+		"wrangler": "^4.161.0",
+		"ws": "8.21.0"
 	},
 	"cloudflare": {
 		"bindings": {
