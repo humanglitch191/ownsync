@@ -1022,3 +1022,38 @@ test('a put sent during the settling pass and never acknowledged re-sends on rec
     assert.equal(await (await v.item(item)).enqueue(),undefined);
     assert.deepEqual(problems,[]);
 });
+
+test('a put refused at its first dispatch re-sends on reconnect and retires after the acknowledgement',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),inc=id();
+    await seedNote(v,db,texts,item,inc,'fail.md','saved','saved typed offline before the drop');
+    const puts:{op:string;expect:number}[]=[];
+    // The settling pass prepares the put but the connection refuses the frame:
+    // no dispatch, no inflight — and the settle clear already ran before it.
+    let refuse=true;
+    v.connection.send=f=>{if(f.t==='put'){if(refuse)return false;puts.push({op:f.op,expect:f.expect})}return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep(); // the settling pass: preparation mark, dispatch refused
+    assert.equal(puts.length,0);
+    assert.equal(v['settledOnce'],true);
+    assert.equal(v['touchedItems'].has(item),true,'the preparation mark survives the refused dispatch');
+    // The gated reconnect re-sends the same operation.
+    refuse=false;
+    await sweep();
+    assert.equal(puts.length,1);
+    // The acknowledgement clears the attempt and retires the mark.
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.equal(v['touchedItems'].has(item),false,'a clean acknowledgement retires the mark');
+    // A later clean sweep pays nothing for this item.
+    db.itemReads=0;
+    await sweep();
+    assert.equal(db.itemReads,0);
+    assert.deepEqual(problems,[]);
+});

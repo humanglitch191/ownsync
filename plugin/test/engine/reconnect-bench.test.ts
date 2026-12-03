@@ -11,6 +11,18 @@ import type {Opened,Value} from "../../src/engine/client/seal.ts";
 import type {State} from "../../src/engine/item.ts";
 import type {VaultKeys} from "../../src/keys";
 
+// Recorded sweep tables (N=2000 items, 95% clean / 5% persisted pending attempts,
+// no inbox rows, fake-indexeddb harness; transaction counts are device-independent,
+// elapsed is harness-specific). Re-run and compare when touching the sweep.
+//
+// BEFORE (baseline, commit 9fed067 — every sweep full, no gate, no size cache):
+//   full sweep:           keysScans 2003  stateTurnReads 14000 (7N)  sizePaused 6000 (3N)  puts 100  elapsed ~8.5 s
+// AFTER (sizePaused negative cache + touched-set gate + send/retire marking):
+//   first-sync (full):    keysScans 3     stateTurnReads 14000        sizePaused 2000        puts 100  elapsed ~3.4 s
+//   reconnect-acked:       keysScans 3     stateTurnReads 0           sizePaused 0           puts 0    elapsed ~16 ms
+//   reconnect-pending:    keysScans 3     stateTurnReads 700 (7x100)  sizePaused 0           puts 100  elapsed ~136 ms
+//   no-ack reconnect (unacknowledged puts stay marked and re-send): 700 reads, puts 100.
+
 const id=()=>randomBytes(16).toString("hex");
 
 /** Test-only instrumentation. Every update() is classified by key so the bench can

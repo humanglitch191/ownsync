@@ -503,6 +503,10 @@ export class VaultClient {
                 });
                 if(this.inflight.get(item)===f.op)this.inflight.delete(item);
                 await this.publish(item);
+                // An item with nothing in flight and no mark-source since the
+                // settle is settled: retire the mark so later gated sweeps skip
+                // its no-op publish. Any new mutation or prepared put re-marks.
+                if(!this.inflight.has(item))this.touchedItems.delete(item);
             }));
             return;
         }
@@ -786,18 +790,16 @@ export class VaultClient {
             await local.retry();await local.freeze();p=await local.enqueue();
         }
         if(!p || !this.connection.canWrite(p.epoch))return;
+        // A prepared put must keep its item marked even when the dispatch below
+        // fails (a generation change mid-seal, or the connection refusing the
+        // frame): with no inbox row, only a marked item is re-examined by the
+        // gated sweeps, and the settle clear runs before this pass's tasks.
+        this.touchedItems.add(item);
         const generation=this.generation;
         let wire;
         try{wire=await this.codec.put(p,piece=>this.upload(piece))}
         catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
-        if(generation===this.generation && this.connection.send({t:"put",...wire})){
-            // A put in flight must stay marked: a dropped connection clears
-            // inflight without an ok, and only a marked item is re-examined by
-            // the gated sweeps. The settle clear runs before per-item tasks,
-            // so first-pass send marks survive into later reconnects.
-            this.touchedItems.add(item);
-            this.inflight.set(item,p.op);
-        }
+        if(generation===this.generation && this.connection.send({t:"put",...wire}))this.inflight.set(item,p.op);
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){
