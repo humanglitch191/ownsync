@@ -6,9 +6,9 @@
 // installed updater would fail to deploy the release.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -46,22 +46,23 @@ symlinkSync(join(serverRoot, "node_modules"), join(payload, "node_modules"), "di
 test("the export drops the workflow's excludes at every depth, not just the root", () => {
 	// The probe that caught this test's first version filtering only the root: a payload built that way
 	// keeps nested .git, .github and .gitignore entries that the updater's rsync drops, so the test would
-	// build more than an installed updater deploys. Scratch tree, same exportTree, every exclude at depth.
+	// build more than an installed updater deploys. Every excluded name is seeded at every depth — root,
+	// src/ and deep nesting — so no assertion below can pass on an entry that was never there.
 	const scratch = join(root, "scratch");
-	for (const [dir, file] of [
-		["", "keep.txt"], [".git", "HEAD"], ["src", "keep.ts"], ["src", ".gitignore"],
-		["src/.git", "HEAD"], ["src/.github/workflows", "nested.yml"], ["src/deep", "keep.txt"],
-		["src/deep", ".gitignore"], ["src/deep/nested/.git", "config"],
-	] as const) mkdirSync(join(scratch, dir, file), { recursive: true });
+	const place = (path: string) => {
+		mkdirSync(dirname(join(scratch, path)), { recursive: true });
+		writeFileSync(join(scratch, path), "x");
+	};
+	place("keep.txt");
+	place("src/keep.ts");
+	place("src/deep/keep.txt");
+	for (const where of ["", "src/", "src/deep/nested/"]) for (const name of excluded) place(`${where}${name}/HEAD`);
 	const exported = join(root, "exported");
 	exportTree(scratch, exported);
 	assert.ok(existsSync(join(exported, "keep.txt")), "the export dropped an ordinary file at the root");
 	assert.ok(existsSync(join(exported, "src/keep.ts")), "the export dropped an ordinary file at depth");
-	for (const [where, name] of [
-		["", excluded[0]!], ["", excluded[1]!], ["", excluded[2]!],
-		["src", excluded[0]!], ["src", excluded[1]!], ["src", excluded[2]!],
-		["src/deep", excluded[2]!], ["src/deep/nested", excluded[0]!],
-	] as const) assert.ok(!existsSync(join(exported, where, name)), `the export kept ${join(where, name)}, which the updater's rsync drops`);
+	for (const where of ["", "src", "src/deep/nested"]) for (const name of excluded)
+		assert.ok(!existsSync(join(exported, where, name)), `the export kept ${join(where, name)}, which the updater's rsync drops`);
 });
 
 test("the updater's server/-only payload builds on its own", { timeout: 180_000 }, async () => {
