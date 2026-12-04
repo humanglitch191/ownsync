@@ -605,10 +605,13 @@ export class VaultClient {
                         // Any future frame type that stores heads must repeat this guard.
                         const other=!!f.head && f.head.inc!==(await local.state()).base.incarnation;
                         if(other && f.head){
-                            const quarantined=await this.countQuarantine(item,f.head);
-                            this.adapter.problem(item,quarantined?
-                                Error("A delivery for this item could not be applied; it is kept for review in Ownsync"):
-                                new MismatchedHeader());
+                            // Three states, one record: a still-counting mismatch reports the
+                            // honest failure; a newly-quarantined one gives its single notice; an
+                            // already-noticed replay never re-notifies.
+                            const kept=await this.countQuarantine(item,f.head);
+                            if(kept==="quarantined")
+                                this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
+                            else if(kept==="counting")this.adapter.problem(item,new MismatchedHeader());
                         }else if(f.head){
                             // The cursor alone cannot recover the head nested in this reply.
                             await this.db.update(this.inbox(f.head),()=>({put:f.head,result:undefined}));
@@ -770,26 +773,29 @@ export class VaultClient {
                 if(flying?.key===item+"/"+packet.inc && flying.op!==(await local.enqueue())?.op)this.inflight.delete(item);
             }catch(e){
                 if(e instanceof TooLarge){await this.pauseSize(item);break}
-                let quarantined=false;
+                let state:"counting"|"quarantined"|"noticed"="counting";
                 if(e instanceof MissingOpening)this.waitForList(true);
                 else{
                     // "A delivery that cannot be applied after three honest connection cycles quarantines
                     // once: sealed head kept locally, Worker retention keeps it re-fetchable, cursor
                     // advances, one notice — never a silent skip." Quarantine-class failures are only
                     // InvalidPath and the incarnation-mismatch error of item.ts check(); everything
-                    // else keeps today's retention behavior.
+                    // else keeps today's retention behavior. A replay of an already-quarantined
+                    // delivery releases its inbox row immediately — the record is already kept and
+                    // noticed, and a replayed delivery must not re-pin the cursor.
                     if(frame && (e instanceof InvalidPath || e instanceof MismatchedHeader))
-                        quarantined=await this.countQuarantine(item,frame);
-                    if(quarantined){
+                        state=await this.countQuarantine(item,frame);
+                    if(state!=="counting"){
                         await this.db.update(key,()=>({remove:true,result:undefined}));
-                        this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
+                        if(state==="quarantined")
+                            this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
                     }
                     else{
                         this.failed.add(item);
                         this.adapter.problem(item,e);
                     }
                 }
-                if(frame && !quarantined)unprocessed.push({key,inc:frame.inc,rev:frame.rev});
+                if(frame && state==="counting")unprocessed.push({key,inc:frame.inc,rev:frame.rev});
             }
         }
         if(this.waitingForList && pending.length && (unprocessed.length<pending.length || this.failed.has(item))){
@@ -805,19 +811,27 @@ export class VaultClient {
     private static readonly QUARANTINE_AFTER=3;
     // Read-or-create the quarantine record, then count one honest connection cycle
     // (this.generation increments on every reconnect; same-cycle retries do not
-    // double-count). At the threshold the record is kept as the noticed marker and
-    // the caller releases the inbox row.
-    private async countQuarantine(item:string,frame:Head):Promise<boolean>{
+    // double-count). The answer names the state this failure leaves the delivery
+    // in, and the caller treats each state differently:
+    //   "counting"    — retained for the next honest cycle;
+    //   "quarantined" — this failure crossed the threshold: the record is kept
+    //                   as the noticed marker and the caller releases the inbox
+    //                   row together with its one notice;
+    //   "noticed"     — the record already shows a quarantined, noticed
+    //                   delivery: the caller releases the inbox row immediately
+    //                   on receipt; a replayed delivery must not re-pin the
+    //                   cursor or re-notify.
+    private async countQuarantine(item:string,frame:Head):Promise<"counting"|"quarantined"|"noticed">{
         const key=this.prefix+"unreadable/"+item+"/"+frame.seq;
         const record=await VaultClient.readQuarantined(this.db,key,frame);
-        if(record.failures<0)return false; // already quarantined and noticed: no recount, no second notice
-        if(record.lastGeneration===this.generation)return false;
+        if(record.failures<0)return "noticed";
+        if(record.lastGeneration===this.generation)return "counting";
         record.lastGeneration=this.generation;
         record.failures++;
         const quarantined=record.failures>=VaultClient.QUARANTINE_AFTER;
         if(quarantined)record.failures=-1;
         await this.db.update<Quarantined,void>(key,()=>({put:record,result:undefined}));
-        return quarantined;
+        return quarantined?"quarantined":"counting";
     }
     // A legacy record predating the count is a bare wire Head: one honest cycle
     // already burned, so it parses as failures=1 and needs two more cycles.
@@ -847,8 +861,13 @@ export class VaultClient {
     }
     async dropQuarantined(item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
-        // The inbox row is already gone at quarantine time; this releases only the kept copy.
-        await this.db.update(this.prefix+"unreadable/"+itemPart(item)+"/"+seq,()=>({remove:true,result:undefined}));
+        item=itemPart(item);
+        // The kept copy goes, and a still-live inbox row for the same delivery
+        // goes with it — the same key derivation the quarantine release uses —
+        // so a dropped delivery can neither re-pin the cursor nor, on its next
+        // honest cycle, recreate the entry.
+        await this.db.update(this.prefix+"unreadable/"+item+"/"+seq,()=>({remove:true,result:undefined}));
+        await this.db.update(this.prefix+"in/"+item+"/"+seq.toString().padStart(16,"0"),()=>({remove:true,result:undefined}));
     }
     private static async keptHead(db:ClientDatabase,prefix:string,item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");

@@ -1593,3 +1593,88 @@ test('a second incarnation of one item id does not hide the first pending edit',
     assert.equal(afterB!.attempts,undefined,'B keeps its settled state untouched');
     assert.deepEqual(problems,[]);
 });
+
+test("a replayed quarantined delivery releases immediately instead of re-pinning the cursor",async()=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    let attempts=0;
+    v.codec.openLive=async()=>{attempts++;throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    const inbox=()=>db.keys(v["prefix"]+"in/");
+    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
+    // Cycles one through three: quarantined once — the row is released, one notice.
+    await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await inbox(),[]);
+    assert.equal((await record()).failures,-1);
+    assert.equal(problems.length,3);
+    // REDLIVER the same frame: the record is already kept and noticed, so the
+    // replayed delivery must release immediately — no re-pin, no second notice.
+    await v["receive"](frame);
+    assert.equal((await inbox()).length,1);
+    const attempted=attempts,noticed=problems.length;
+    await v["drain"](item);
+    assert.equal(attempts,attempted+1);
+    assert.deepEqual(await inbox(),[]);
+    assert.equal(problems.length,noticed);
+    assert.equal((await record()).failures,-1);
+    // The cursor stays released: a later cycle delivers and attempts nothing.
+    await v["changeStatus"]("connecting");
+    const settled=attempts;
+    await v["drain"](item);
+    assert.equal(attempts,settled);
+    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:frame.seq}]);
+    await db.close();
+});
+
+test("dropping a quarantine record releases its live inbox row too",async()=>{
+    const {client,db}=rig(),v=client(10000),item=id(),frame=poison(item);
+    let attempts=0;
+    v.codec.openLive=async()=>{attempts++;throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    await v["drain"](item); // the first failure: counting, the inbox row retained
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    assert.equal((await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/")).length,1);
+    await v.dropQuarantined(item,frame.seq);
+    // Drop clears both stores: the kept copy AND the live inbox row that would
+    // otherwise re-pin the cursor and recreate the entry on the next cycle.
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    await v["changeStatus"]("connecting");
+    await v["drain"](item);
+    assert.equal(attempts,1);
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    await db.close();
+});
+
+test("a replayed mismatched refusal head never re-notifies",async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{void db.close()});
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    await seedNote(v,db,texts,item,incA,"a.md","A text","A pending edit");
+    await v.item(item); // open A's session; the item id resolves to A.
+    // Quarantine the (item, seq) slot through the drain path: three honest cycles.
+    const frame=poison(item,7);
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    const noticed=problems.length; // two honest failures plus the one quarantine notice
+    // The server refuses A's pending put and attaches a mismatched head at the
+    // SAME delivery sequence: the record is already kept and noticed, so the
+    // replayed refusal must not re-notify.
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    const op=stored!.attempts![0]!.put.op;
+    v["inflight"].set(item,{op,key:item+"/"+incA});
+    const baseB:Opened={...v['initial'](item,incB,'note'),deleted:false,path:'b.md',rev:6,op:id(),content:'B head'};
+    const saved=await v.codec.put({head:baseB,item,inc:incB,op:baseB.op,epoch:baseB.epoch,expect:baseB.rev-1,
+        path:baseB.path,deleted:false,hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail('inline note'));
+    await v["receive"]({t:"refused",op,reason:"rev",head:{...saved,rev:6,seq:7,at:0}});
+    await v.settled();
+    assert.equal(problems.length,noticed);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+});
