@@ -495,11 +495,15 @@ export class VaultClient {
         }
         // First-pass reconciliation: durable work loaded from disk starts
         // unmarked, and a daily-limit publish exits at the status guard before
-        // the preparation site. Mirror the retire predicate, one state read per
-        // item, so after any first pass the marks are exactly the items with
-        // durable pending work — in-session or loaded from disk, inbox rows
-        // included. The settle's retirement visit below re-checks the items
-        // that were already marked before this pass.
+        // the preparation site. The predicate runs BEFORE the publish attempt:
+        // the pre-publish state is already durable, so pending items get their
+        // mark before anything inside the publish can fail — a failed publish
+        // leaves the mark behind, and later gated sweeps resume the item.
+        // Mirror the retire predicate, one state read per item, so after any
+        // first pass the marks are exactly the items with durable pending work
+        // — in-session or loaded from disk, inbox rows included. The settle's
+        // retirement visit below re-checks the items that were already marked
+        // before this pass.
         const reconcile=async(item:string)=>{
             const local=await this.localFor(item);
             if(!local)return;
@@ -512,8 +516,9 @@ export class VaultClient {
             if(await this.sizePaused(item))return;
             if(inboxItems.has(item)){
                 if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.drain(item);await this.publish(item);
+                await this.drain(item);
                 if(full)await reconcile(item);
+                await this.publish(item);
                 return;
             }
             // The first pass after startup is full by design — persisted pending
@@ -521,8 +526,8 @@ export class VaultClient {
             // through a marking path, flush() included.
             if(full){
                 if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.publish(item);
                 await reconcile(item);
+                await this.publish(item);
                 return;
             }
             if(this.touchedItems.has(item))await this.publish(item);

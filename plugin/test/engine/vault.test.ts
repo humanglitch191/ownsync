@@ -1489,3 +1489,37 @@ test('a fresh client marks a drained inbox item whose attempt survives the first
     assert.equal(b['touchedItems'].has(item),false);
     assert.deepEqual(problems,[]);
 });
+
+test('a transient publish failure on the first pass strands no durable attempt',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const item=id(),inc=id();
+    // One durable offline edit, loaded from disk by a fresh client.
+    await seedNote(client(),db,texts,item,inc,'strand.md','saved text','saved text typed offline before the failure');
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    // One transient startup failure: the first publish's prepare() fails ONCE.
+    const real=LocalItem.prototype.prepare;
+    let failing=true;
+    t.mock.method(LocalItem.prototype,'prepare',function(this:LocalItem<Opened,Value>){
+        if(failing){failing=false;throw Error('Transient startup failure')}
+        return real.call(this);
+    });
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,0);
+    assert.deepEqual(problems,['Error: Transient startup failure']);
+    const local=await v.item(item);
+    assert.ok(await local.enqueue(),'the durable attempt survives the failed publish');
+    // Normal operation restored: the next sync pass must send the put.
+    await sweep();
+    assert.equal(puts.length,1,'the next pass publishes the durable attempt');
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.deepEqual(problems,['Error: Transient startup failure']);
+});
