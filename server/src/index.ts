@@ -714,6 +714,10 @@ export class Vault extends DurableObject<Env> {
 					try { return this.append(ws, f); }
 					catch (e) { return ws.close(1013, storageRefusal(e)); }
 				}
+				// The engine plugin's device report, sent once per connection after hello: the same bookkeeping
+				// frame the legacy path below keeps (LEGACY_SESSION_FRAMES). It writes no vault content, and the
+				// dashboard's device list depends on it — an engine vault's devices never report otherwise.
+				if (f.t === "status") return this.status(ws, session, f);
 				return ws.close(CLOSE.badMessage, "engine protocol required");
 			}
 			// The Worker speaks one protocol (plan 023 Phase 1, ruling Option A, 2026-12-03): on a vault that

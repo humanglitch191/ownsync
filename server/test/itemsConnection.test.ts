@@ -38,7 +38,7 @@ async function until(check: () => boolean, why: string) {
 async function fresh(setting: string, vmk = random(), epoch = 0, pin?: unknown) {
 	return VaultKeys.fresh(setting, {save: async () => {}, saveRing() {}}, {}, new Map([[epoch, vmk]]), pin);
 }
-function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Uint8Array) {
+function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Uint8Array, report?: { version: string; worker(): string | undefined }) {
 	const frames: ItemServerFrame[] = [], states: string[] = [], cursors: number[] = [], errors: unknown[] = [];
 	let seq = 0;
 	const link = new EngineConnection(host, keys, {
@@ -46,7 +46,7 @@ function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Ui
 		receive: async (f: ItemServerFrame) => { await Promise.resolve(); frames.push(f); },
 		defer: (_f: ItemServerFrame, e: unknown) => { throw e; },
 		status: (s: string) => states.push(s), problem: (e: unknown) => errors.push(e),
-	}, owner);
+	}, owner, report);
 	t.after(() => { link.disconnect(); assert.deepEqual(errors, []); });
 	link.connect();
 	const synced = () => until(() => states.at(-1) === "synced", "expected sync, got " + states);
@@ -127,6 +127,20 @@ test("admission, two devices, sealed operations, removal and the legacy gate", {
 	assert.equal(a.link.send(put(2)),false);
 	assert.equal((await a.ask(put(2,0,1),"ok")).t,"ok");
 	assert.ok(!b.frames.some(f=>f.t==="item" && f.item===id(2)));
+});
+
+// The dashboard's device list depends on the legacy status frame; since 0.2.7 only the engine client
+// reports, so its dispatch must take the frame (an engine vault's devices report no other way).
+test("an engine connection books its device for the dashboard right after hello", {timeout:30000}, async t => {
+	const setting = crypto.randomUUID(), keys = await fresh(setting), owner = Buffer.from(await claim(host), "hex");
+	const vault = Buffer.from(keys.vaultId).toString("hex");
+	const a = device(t, keys, owner, {version: "9.9.9-test mobile notes-only", worker: () => "0.2.14"});
+	await a.synced();
+	const short = Array.from(keys.me.id.subarray(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+	let row: Awaited<ReturnType<typeof stats>>["devices"][number] | undefined;
+	for (let i = 0; i < 800 && !row; i++) { row = (await stats(host, vault)).devices.find(d => d.id === short); if (!row) await delay(10); }
+	assert.ok(row, "the device never appeared on the dashboard");
+	assert.deepEqual([row.online, row.version, row.conflicts, row.mobile, row.notesOnly], [true, "9.9.9-test", 0, true, true]);
 });
 
 test("lost answer, ordered delivery, and a reconnect inside the second page", {timeout:30000}, async t=>{

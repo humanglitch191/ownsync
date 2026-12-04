@@ -44,9 +44,12 @@ export class VaultSession extends Component {
     private copies=new WeakMap<EditorView,{location:Location;copy:TypingCopy}>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
     private storedWorkerVersion?: string;
-    rememberWorkerVersion(worker: string | undefined) { this.storedWorkerVersion = worker; }
+    rememberWorkerVersion(worker: string | undefined) {
+        this.storedWorkerVersion = worker;
+        this.client.connection.reportStatus();
+    }
     constructor(private app:App,host:string,keys:VaultKeys,private db:ClientDatabase,private typing:TypingStore,
-        device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number}){
+        device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number},version=""){
         super();
         this.files=new Files(app);
         this.client=new VaultClient(host,keys,db,{
@@ -97,7 +100,7 @@ export class VaultSession extends Component {
                 for(const notice of notices)await ui.notice(notice);
                 for(const op of new Set(notices.map(n=>n.op)))if(!this.closed)await local.acknowledgeNotice(op);
             }
-        },device,budget,owner);
+        },device,budget,owner,version);
         const send=(frame:unknown,view:EditorView)=>{
             const loc=this.copies.get(view)?.location;
             if(loc && !this.closed && view.state.field(editorInfoField,false)?.file?.path===loc.path)

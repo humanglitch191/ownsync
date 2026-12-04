@@ -20,6 +20,8 @@ exports.Platform = { isDesktopApp: true };
 exports.Notice = class { hide() {} };
 
 exports.requireApiVersion = () => false;
+exports.setIcon = () => {};
+exports.requestUrl = async () => { throw Error("Unexpected request"); };
 
 exports.Setting = class {
 	constructor(container) {

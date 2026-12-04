@@ -1,6 +1,6 @@
 // Transport for already sealed engine packets. The caller owns its durable outbox,
 // verifies incoming items, and commits each callback before its promise resolves.
-import { CLOSE, decodeServer, encodeClient } from "../../../../server/src/wire";
+import { CLOSE, SHORT_ID_BYTES, decodeServer, encodeClient } from "../../../../server/src/wire";
 import { decodeItemServer, encodeItemClient, isItemServerFrame, type ItemClientFrame, type ItemServerFrame } from "../../../../server/src/itemsCodec";
 import { fetchRecords, vaultUrl } from "./membership";
 import { MAX_BACKOFF_MS, retryDailyLimit } from "../../dailyLimit";
@@ -8,8 +8,17 @@ import type { Stored, VaultKeys } from "../../keys";
 
 const backoff = (failures: number) => Math.min(100 * 2 ** failures, MAX_BACKOFF_MS);
 
+// The first Worker release whose engine dispatch accepts the legacy `status` frame (the dashboard's device
+// list). An older one closes the whole socket on it, so it goes only to a Worker the names reply has shown.
+const STATUS_WORKER = "0.2.14";
+const takesStatus = (worker: string | undefined) =>
+	!!worker && /^\d+\.\d+\.\d+$/.test(worker) && worker.localeCompare(STATUS_WORKER, undefined, { numeric: true }) >= 0;
+
 type Request = Exclude<ItemClientFrame, {t: "since"}>;
 type Delivery = Exclude<ItemServerFrame, {t: "more" | "done"}>;
+
+/** What the dashboard shows for this device: its plugin version and kind, and the Worker's own release. */
+export interface DeviceReport { version: string; worker(): string | undefined }
 
 export type Status = "connecting" | "catching up" | "synced" | "offline" | "unauthorized" | "needs owner code" | "removed" | "frozen" | "deleted" | "update needed" | "daily limit";
 export interface ConnectionSink {
@@ -33,18 +42,28 @@ export class EngineConnection {
 	private ready = false;
 	private caughtUp = false;
 	private helloSent = false;
+	private statusSent = false;
 	private offered?: number;
 	private writeRetry?: number;
 	private writeFailures = 0;
 	private state: Status = "offline";
 
-	constructor(private host: string, private keys: VaultKeys, private sink: ConnectionSink, private owner?: Uint8Array) {}
+	constructor(private host: string, private keys: VaultKeys, private sink: ConnectionSink, private owner?: Uint8Array, private report?: DeviceReport) {}
 
 	epoch() { return this.keys.epoch; }
 	canWrite(epoch: number) {
 		return epoch === this.epoch() && !this.keys.state.pending && !this.keys.state.removed && !this.keys.state.fork;
 	}
 	get status() { return this.state; }
+	// Called after hello and whenever the names reply reports the Worker's release.
+	reportStatus() {
+		const ws = this.socket;
+		if (!this.helloSent || this.statusSent || ws?.readyState !== WebSocket.OPEN ||
+			!this.report || !takesStatus(this.report.worker())) return;
+		// The short ID matches /names. The engine has no durable count of kept copies.
+		ws.send(encodeClient({t: "status", id: this.keys.me.id.subarray(0, SHORT_ID_BYTES), conflicts: 0, version: this.report.version}));
+		this.statusSent = true;
+	}
 	private setStatus(s: Status) {
 		if (s !== this.state) { this.state = s; this.sink.status(s); }
 	}
@@ -92,7 +111,7 @@ export class EngineConnection {
 		this.opening=undefined;
 		const ws = this.socket;
 		this.socket = undefined;
-		this.ready = this.caughtUp = this.helloSent = false;
+		this.ready = this.caughtUp = this.helloSent = this.statusSent = false;
 		this.offered = undefined;
 		ws?.close();
 		window.clearTimeout(this.retry);
@@ -168,6 +187,7 @@ export class EngineConnection {
 						if (ws !== this.socket) return;
 						this.helloSent = true;
 						ws.send(encodeClient({t: "hello", token, owner: this.owner}));
+						this.reportStatus();
 						this.setStatus("catching up");
 						this.offer(); // Removal is independent of the item scan.
 						const seq = await this.sink.cursor();

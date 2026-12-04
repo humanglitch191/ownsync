@@ -65,6 +65,20 @@ Your Worker's address is your dashboard. Pick a vault at the top of the sidebar.
 
 **Missed the 10 minutes, or lost every passkey?** In your Cloudflare dashboard, open Workers → your Worker → Settings → Variables and Secrets, and set a new `SETUP_KEY`. It works for 10 minutes, and the passkey you add with it replaces all the old ones.
 
+## Keeping your Worker updated
+
+Your Worker updates itself, or it doesn't, depending on one file in the repository Cloudflare made in your account when you deployed.
+
+**Have an Update Ownsync workflow** (on GitHub under **Actions → Update Ownsync**)? It checks daily and installs an unchanged signed release at least three days after it first saw it. **Run workflow** skips the wait and is required for releases that change how your Worker stores data. Cloudflare then redeploys your Worker in a minute or two. See [Updating](updating.md#update-the-worker-first) for details.
+
+**No Update Ownsync workflow?** Cloudflare's Deploy button doesn't add one, so your Worker stays on the version you deployed until you add it yourself:
+
+1. In the repository Cloudflare created, choose **Add file → Create new file** and name it `.github/workflows/update-ownsync.yml` (typing the folders creates them).
+2. Open [the workflow in Ownsync's repository](https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml), press **Raw**, copy everything, and paste it into your file. Commit.
+3. If GitHub asks you to enable workflows, do that.
+
+After the Worker updates, update the plugin in Obsidian under **Settings → Community plugins → Check for updates**.
+
 ## Read Status
 
 Open **Ownsync: Show sync status** from the command palette or select the Ownsync status indicator. **Review clashes** opens the list of unresolved versions. When a device keeps a clash copy, that device shows a notice. Another device can find it in the list, and a Markdown note can show its own banner. Ordinary saves and clean merges do not produce that notice.

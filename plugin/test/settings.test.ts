@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { setImmediate as tick } from "node:timers/promises";
 import { createJiti } from "jiti";
 import { shortId } from "../src/keys";
 
@@ -9,6 +10,77 @@ const jiti = createJiti(import.meta.url, { alias: { obsidian: stub, "ownsync:mov
 const { default: Ownsync, OwnsyncSettingTab } = jiti("../src/app/main.ts") as typeof import("../src/app/main.ts");
 type Plugin = InstanceType<typeof import("../src/app/main.ts").default>;
 type Row = { name: string; desc?: string; heading?: boolean; buttons: string[]; change?(on: boolean): Promise<void> };
+
+test("a replacement session discovers the Worker inside the names throttle", async t => {
+	const obsidian = jiti(stub) as Pick<typeof import("obsidian"), "requestUrl">;
+	const replies: ((worker?: string) => void)[] = [];
+	const requests = t.mock.method(obsidian, "requestUrl", () =>
+		new Promise(resolve => replies.push(worker => resolve({ status: 200, json: { worker } }))));
+	const plugin = new Ownsync({} as never, {} as never);
+	Object.assign(plugin, {
+		app: { vault: { getName: () => "Notes" }, secretStorage: { setSecret() {} } },
+		ribbonEl: { setAttribute() {} },
+		manifest: { version: "0.2.13" },
+	});
+	const target = { host: "https://worker.example", vaultId: "0123456789abcdef0123456789abcdef" };
+	Object.assign(plugin.settings, target);
+	const session = () => {
+		const versions: (string | undefined)[] = [];
+		const keys = Object.assign(new EventTarget(), {
+			vaultId: new Uint8Array(16), me: { id: new Uint8Array(16) }, state: {}, token: async () => new Uint8Array(32),
+		});
+		return {
+			versions,
+			value: { target, keys, rememberWorkerVersion: (worker?: string) => versions.push(worker) } as unknown as NonNullable<Plugin["session"]>,
+		};
+	};
+	const first = session(), replacement = session();
+	plugin["setSession"](first.value);
+	plugin["setStatus"]("synced");
+	await tick();
+	replies[0]!("0.2.14");
+	await tick();
+	assert.deepEqual(first.versions, ["0.2.14"]);
+
+	plugin["setStatus"]("offline");
+	plugin["setStatus"]("synced");
+	await tick();
+	assert.equal(requests.mock.callCount(), 1, "socket reconnect reused the names reply");
+
+	plugin["setSession"](null);
+	plugin["setStatus"]("starting");
+	plugin["setSession"](replacement.value);
+	plugin["setStatus"]("synced");
+	await tick();
+	assert.equal(requests.mock.callCount(), 2, "replacement must discover the Worker even with an identical names report");
+	replies[1]!("0.2.14");
+	await tick();
+	assert.deepEqual(replacement.versions, ["0.2.14"]);
+
+	plugin.settings.deviceName = "Renamed";
+	const pending = plugin.reportNames();
+	await tick();
+	const next = session();
+	plugin["setSession"](next.value);
+	const fresh = plugin.reportNames();
+	await tick();
+	assert.equal(requests.mock.callCount(), 4);
+	replies[2]!("9.0.0");
+	await pending;
+	assert.deepEqual(replacement.versions, ["0.2.14"], "reply from the old session was discarded");
+	replies[3]!();
+	await fresh;
+	assert.deepEqual(next.versions, [undefined]);
+
+	plugin.settings.deviceName = "Renamed again";
+	plugin.settings.host = "https://different.example";
+	await plugin.reportNames();
+	assert.equal(requests.mock.callCount(), 4, "old session keys must stay on their Worker");
+	plugin.settings.host = target.host;
+	plugin.settings.vaultId = "fedcba9876543210fedcba9876543210";
+	await plugin.reportNames();
+	assert.equal(requests.mock.callCount(), 4, "settings for a different vault must not use the old session");
+});
 
 function setup(actions: { hasKey?: boolean; vaultId?: string; attachments?: boolean; members?: boolean; recovery?: boolean } = {}) {
 	const me = new Uint8Array(16).fill(1), other = new Uint8Array(16).fill(2), left = new Uint8Array(16).fill(3);
