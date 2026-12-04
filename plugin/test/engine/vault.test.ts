@@ -1784,3 +1784,66 @@ test('a deferred enrollment releases its mark and leaves no durable work',async 
     assert.equal(v['touchedItems'].size,0);
     assert.deepEqual(problems,[]);
 });
+
+test('a transient open failure in the first pass strands no durable attempt',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    let attachFails=true;
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            // One transient attachment failure for A's incarnation, then normal.
+            if(h.incarnation===incA && attachFails){attachFails=false;throw Error('Transient attachment failure')}
+            const text=disk.get(h.incarnation)??'';
+            return {disk:text,adapter:{sample:()=>({value:text,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const seed=async(inc:string,path:string,content:string)=>{
+        const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+        disk.set(inc,content);
+        await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+            adapter:{sample:()=>({value:disk.get(inc)!,generation:0,diskGeneration:0}),prepare(){},
+                install(q:{target:unknown}){disk.set(inc,String(q.target));return 'installed' as const},
+                alternatePath:()=>base.path!},
+            merge:()=>assert.fail('unexpected merge')},content);
+        return base;
+    };
+    // A's row carries a persisted pending attempt; B's row is clean.
+    const baseA=await seed(incA,'a.md','A text');
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.ok(stored);
+    const op=id();
+    const attempt={put:{op,item,inc:incA,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[],
+        head:{...stored.base,op,rev:stored.base.rev+1,content:'A pending edit'}},
+        mine:'A pending edit',sending:true};
+    await db.update<State<Opened,Value>,void>(rowA,s=>({put:{...s!,disk:'A pending edit',mine:'A pending edit',attempts:[attempt]},result:undefined}));
+    disk.set(incA,'A pending edit');
+    await seed(incB,'b.md','B text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    // No openKnown: the first pass itself opens the stored rows, and A's open fails once.
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,0);
+    assert.deepEqual(problems,['Error: Transient attachment failure']);
+    assert.equal(v['touchedItems'].has(item),true,
+        'the failed open still reconciles the durable attempt from its row');
+    // Normal operation: the next sweep opens A and publishes its attempt.
+    await sweep();
+    assert.equal(puts.length,1,'the retry opens the failed incarnation and sends');
+    assert.equal(puts[0]!.op,op);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,['Error: Transient attachment failure']);
+});
