@@ -1,5 +1,6 @@
 import {type App, Modal, Platform, PluginSettingTab, Setting, requireApiVersion, type SettingDefinitionGroup, type SettingDefinitionRender} from 'obsidian';
 import {say} from '../notice';
+import {destructiveButton} from '../ui/listModal';
 import {hex} from '../../../protocol/ownsync';
 import {shortId,vaultIdOf} from '../keys';
 import {RecoverModal,removeEngineDevice,replaceRecovery} from '../devices';
@@ -41,7 +42,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 		const leave = (when: () => boolean) => this.row(
 			"Leave this vault",
 			"This device stops syncing and forgets the vault's key. Your notes stay here as ordinary files; your other devices keep syncing.",
-			setting => { setting.addButton(b => b.setButtonText("Leave").setWarning().onClick(() => this.confirmLeave())); },
+			setting => { setting.addButton(b => destructiveButton(b.setButtonText("Leave")).onClick(() => this.confirmLeave())); },
 			when,
 		);
 		const recovery = plugin.session?.keys.state.head?.recoveryPub;
@@ -85,7 +86,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 			{ type: "group", heading: "Leave or delete", visible: hasKey, items: [
 				leave(hasKey),
 				this.row("Delete this vault from the Worker", "Sync stops on every device, and the Worker's copy is gone for good. The notes on your devices stay.",
-					setting => { setting.addButton(b => b.setButtonText("Delete from Worker").setWarning().onClick(() => this.confirmDelete())); },
+					setting => { setting.addButton(b => destructiveButton(b.setButtonText("Delete from Worker")).onClick(() => this.confirmDelete())); },
 					() => hasKey() && !!plugin.session),
 			] },
 		];
@@ -139,7 +140,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 			if(plugin.status==="removed")status.addButton(b=>b.setButtonText(Platform.isDesktopApp?"Save unsent notes":"Unsaved typing").onClick(()=>plugin.removedOptions()));
 			if (plugin.startupFailed) status.addButton(b => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
 			if (plugin.problems.length) status.addButton(b => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
-			if (STUCK.includes(plugin.status)) status.addButton(b => b.setButtonText("Leave this vault").setWarning().onClick(() => this.confirmLeave()));
+			if (STUCK.includes(plugin.status)) status.addButton(b => destructiveButton(b.setButtonText("Leave this vault")).onClick(() => this.confirmLeave()));
 		};
 		showStatus();
 		plugin.onStatusChange = showStatus;

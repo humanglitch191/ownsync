@@ -17,7 +17,7 @@ export class IdbStore {
 				db.onversionchange = () => db.close();
 				resolve(db);
 			};
-			open.onerror = () => reject(open.error);
+			open.onerror = () => reject(open.error ?? Error("Cannot open the local database"));
 		});
 	}
 
@@ -62,6 +62,6 @@ export class IdbStore {
 function request<T>(req: IDBRequest): Promise<T> {
 	return new Promise((resolve, reject) => {
 		req.onsuccess = () => resolve(req.result as T);
-		req.onerror = () => reject(req.error);
+		req.onerror = () => reject(req.error ?? Error("The local database request failed"));
 	});
 }

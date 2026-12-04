@@ -8,12 +8,12 @@ import {noteText} from './yState';
 import {verifyAttachment} from './attachment';
 import {recentlyDeleted} from './export';
 import type {LegacyPrivateSource} from './backup';
-import type {Row,NoteRow} from './legacyTypes';
+import {isLegacyRef,isRecord,type Row,type NoteRow} from './legacyTypes';
 
 export type RecordData={kind:'note';row:NoteRow;state:string}|{kind:'attachment';row:Row};
 export type CutRecord=RecordData & {inc:string;op:string;hash?:string};
 const utf8=new TextEncoder();
-const decode=(raw:Uint8Array)=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+const decode=(raw:Uint8Array):unknown=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
 export class MoveCuts {
     constructor(private keys:VaultKeys,private generation:number,private epoch:number) {}
     private aad(item:string,part:string) {
@@ -50,17 +50,28 @@ export class MoveCuts {
             }
             record=decode(P.concat(...parts));
         }
-        const sourceId=record?.kind==='note'?record.row?.id:record?.kind==='attachment'?record.row?.file:undefined;
-        if(!sourceId || !/^[a-f0-9]{32}$/.test(record.inc) || legacyItemId(sourceId)!==item)
+        if(!isCutRecord(record) || legacyItemId(record.kind==='note'?record.row.id:record.row.file)!==item)
             throw Error('Invalid cut identity.');
         if(record.kind==='note')noteText(unbase64(record.state));
         return record;
     }
 }
 
-export function canUseImplicitFileCursor(c:{migrated?:true;noteMeta?:{noteAuthority:boolean}},confirmedFiles:number):boolean {
+function isCutRecord(record:unknown):record is CutRecord {
+    if(!isRecord(record) || typeof record.inc!=='string' || !/^[a-f0-9]{32}$/.test(record.inc) ||
+        typeof record.op!=='string' || record.hash!==undefined && typeof record.hash!=='string' || !isRecord(record.row))return false;
+    const row=record.row;
+    if(typeof row.path!=='string' || typeof row.file!=='string' || !row.file || typeof row.seq!=='number' ||
+        row.deleted!==null && typeof row.deleted!=='number' || row.epoch!==undefined && typeof row.epoch!=='number')return false;
+    if(record.kind==='note')return row.kind==='note' && typeof row.id==='string' && !!row.id &&
+        typeof record.state==='string' && (row.snapshot===undefined || typeof row.snapshot==='string') &&
+        (row.vector===undefined || typeof row.vector==='string');
+    return record.kind==='attachment' && isLegacyRef(row.bytes) && (row.mtime===null || typeof row.mtime==='number');
+}
+
+export function canUseImplicitFileCursor(c:{migrated?:unknown;noteMeta?:unknown},confirmedFiles:number):boolean {
     // 0.2.6 persists table metadata only when its cursor or intent changes.
-    return confirmedFiles===0 && c.migrated===true && c.noteMeta?.noteAuthority===true;
+    return confirmedFiles===0 && c.migrated===true && isRecord(c.noteMeta) && c.noteMeta.noteAuthority===true;
 }
 
 export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sealer:ItemSeal,cuts:MoveCuts,expected:Position,
@@ -88,7 +99,7 @@ export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sea
             const recent=deletedAt!==null && recentlyDeleted(deletedAt,Date.now()).remaining>0;
             if(recent && value===null)throw Error('Missing recently deleted contents of '+data.row.path);
             return {record,pieces,parts:opened.parts,notes:[{...head,item,inc,seq,deleted:deletedAt!==null,
-                ...(deletedAt!==null?{deletedAt}:{}),...(recent?{recent:{at:deletedAt!,...await seal(1,value)}}:{}),
+                ...(deletedAt!==null?{deletedAt}:{}),...(recent?{recent:{at:deletedAt,...await seal(1,value)}}:{}),
                 cut:opened.cut,parts:opened.parts.map(p=>p.id)}]};
         }});
     }

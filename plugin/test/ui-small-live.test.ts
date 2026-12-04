@@ -50,11 +50,24 @@ class Element {
 	colors = new Map<string, string>();
 	style = { backgroundColor: "", color: "", setProperty: (name: string, value: string) => this.colors.set(name, value) };
 	ownerDocument = {
-		createElement(tag: string) {
-			assert.notEqual(tag, "style");
-			return new Element(tag);
-		},
+		createElement: (tag: string) => this.createInOwnerDocument(tag),
+		createDocumentFragment: () => this.createInOwnerDocument("#document-fragment"),
 	};
+	private createInOwnerDocument(tag: string) {
+		assert.notEqual(tag, "style");
+		const element = new Element(tag);
+		element.ownerDocument = this.ownerDocument;
+		return element;
+	}
+	createEl(tag: string, options?: { cls?: string; text?: string }) {
+		const element = this.ownerDocument.createElement(tag);
+		element.className = options?.cls ?? "";
+		element.textContent = options?.text ?? "";
+		this.append(element);
+		return element;
+	}
+	createDiv(options?: { cls?: string }) { return this.createEl("div", options); }
+	createSpan(options?: { cls?: string; text?: string }) { return this.createEl("span", options); }
 	set innerHTML(_value: string) { assert.fail("Peer markup passed to innerHTML"); }
 	setAttribute(name: string, value: string) { this.attrs.set(name, value); }
 	append(element: Element) { element.parentElement = this; this.children.push(element); }
@@ -570,6 +583,8 @@ test("header and floating avatars are omitted at zero, capped at three, and jump
 	for (const session of ["two", "three", "four", "five"])
 		e.api.receivePresence(e.view, { session, name: session, open: true }, 5000);
 	for (const group of [e.actions.children[0]!, e.container.children[1]!]) {
+		assert.equal(group.ownerDocument, e.container.ownerDocument);
+		assert.ok(group.children.every(el => el.ownerDocument === group.ownerDocument && el.children[0]?.ownerDocument === group.ownerDocument));
 		assert.equal(group.children.filter(el => el.tag === "button").length, 3);
 		assert.equal(group.children[3]?.children[0]?.textContent, "+2");
 		assert.equal(group.children[3]?.attrs.get("aria-label"), "+2 more devices");

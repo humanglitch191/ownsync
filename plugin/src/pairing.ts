@@ -35,7 +35,7 @@ const pairPage = (link: string) => {
 	const p = new URL(link).searchParams;
 	return `${p.get("host")}/add-device/#${new URLSearchParams({ vaultId: p.get("vaultId")!, code: p.get("code")! })}`;
 };
-const toArrayBuffer = (b: Uint8Array) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+const toArrayBuffer = (b: Uint8Array) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
 
 async function createPairingLink(host: PairingHost, renewal = false): Promise<string | null> {
 	const server = trimHost(host.settings.host);
@@ -196,7 +196,7 @@ class PairDeviceModal extends Modal {
 
 	private newCodeButton(el: HTMLElement) {
 		const button = el.createEl("button", { text: "New code" });
-		button.addEventListener("click", async () => {
+		const renew = async () => {
 			if (this.host.session?.keys !== this.keys) return this.close();
 			if (Date.now() < this.expires) return void say("This code is still valid. Use it before it expires.");
 			button.disabled = true;
@@ -209,7 +209,8 @@ class PairDeviceModal extends Modal {
 				await this.showCode();
 			} catch (err) { say(String(err), 6000); }
 			finally { button.disabled = false; }
-		});
+		};
+		button.addEventListener("click", () => { void renew(); });
 	}
 
 	private showJoin = () => {

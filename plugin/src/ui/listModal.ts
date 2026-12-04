@@ -1,6 +1,12 @@
-import { Modal, Setting, type App } from "obsidian";
+import { Modal, Setting, type App, type ButtonComponent } from "obsidian";
 import { LOAD_FAILED, OFFLINE, isOfflineError, shown, type Action, type Flow, type List } from "./flow";
 export { shown };
+
+export function destructiveButton(button: ButtonComponent): ButtonComponent {
+	if (typeof button.setDestructive === "function") return button.setDestructive().setCta();
+	button.buttonEl.addClass("mod-warning");
+	return button;
+}
 
 export interface Tab<T = unknown> {
 	label: string;
@@ -31,7 +37,7 @@ export function actionButton<T>(
 			void flow.press(action, items);
 		});
 		if (action.kind === "primary") b.setCta();
-		if (action.kind === "danger") b.setWarning();
+		if (action.kind === "danger") destructiveButton(b);
 	});
 }
 
@@ -109,12 +115,12 @@ export class ListModal<T> extends Modal {
 					d.createEl("summary", { text: "Show the text" });
 					const pre = d.createEl("pre", { cls: "ownsync-shown", attr: { dir: "auto" } });
 					d.addEventListener("toggle", () => {
-						if (!(d as HTMLDetailsElement).open) return;
+						if (!(d).open) return;
 						pre.setText("Loading…");
 						void list.preview!(item).then(
-							txt => { if ((d as HTMLDetailsElement).open) pre.setText(txt ?? "No text preview."); },
+							txt => { if ((d).open) pre.setText(txt ?? "No text preview."); },
 							e => {
-								if ((d as HTMLDetailsElement).open) {
+								if ((d).open) {
 									pre.setText(isOfflineError(e) ? OFFLINE : LOAD_FAILED);
 								}
 							},

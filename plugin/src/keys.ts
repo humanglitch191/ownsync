@@ -65,7 +65,7 @@ interface KeyOptions {
 }
 
 async function newIdentity(): Promise<Identity> {
-	const kp = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"])) as CryptoKeyPair;
+	const kp = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]));
 	return { id: P.randomBytes(16), pub: new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey)), priv: kp.privateKey };
 }
 

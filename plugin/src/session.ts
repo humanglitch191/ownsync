@@ -24,7 +24,7 @@ type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
     deviceName():string;
     notice(n:NonNullable<State<Opened,Value>['notices']>[number]):Promise<void>;
     changed?(item:string,state:State<Opened,Value>):void;
-    durability(error:unknown|null):void;
+    durability(error:unknown):void;
 };
 class EnrollmentDeferred extends Error {}
 type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView};
@@ -298,7 +298,7 @@ export class VaultSession extends Component {
                 this.setDisk(loc,disk);loc.diskGeneration++;return {kind:'changed'};
             }
             if(q.base.deleted){
-                try{await vault.delete(current)}catch(error){return failed(error,true)}
+                try{await this.app.fileManager.trashFile(current)}catch(error){return failed(error,true)}
                 if(await inspectPath(vault.adapter,from)!=='missing')return {kind:'unfinished',reopen:true,reason:'Delete incomplete'};
                 this.move(loc,null);this.setDisk(loc,undefined);loc.generation++;return {kind:'installed'};
             }
@@ -373,7 +373,7 @@ export class VaultSession extends Component {
                 const after=await this.client.codec.attachment(b,owner);this.budget.retain(owner,after.length);
                 const size=(await vault.adapter.stat(to))?.size??0;
                 this.budget.check(Math.max(size,after.length));
-                return this.files.attachment(file!,before,after);
+                return this.files.attachment(file,before,after);
             });
         }else throw Error('Item kind changed');
         const unchangedNote=from===to&&typeof q.target==='string'&&q.target===q.sample.value&&loc.disk===q.target;

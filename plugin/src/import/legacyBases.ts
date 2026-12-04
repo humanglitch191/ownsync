@@ -175,7 +175,7 @@ export async function legacyBases(store: Source, key: Uint8Array) {
 			const file = await migratedId(key, id);
 			let bytes: Local["base"]["bytes"];
 			if (!pending.has(id)) {
-				if (removed) bytes = await deletedBase(store, id, entry!.d!);
+				if (removed) bytes = await deletedBase(store, id, entry.d!);
 				else {
 					const upload = await store.get<{ base?: string }>("up:" + id);
 					const h = upload ? upload.base : m.baseHash;

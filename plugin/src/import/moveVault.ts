@@ -15,7 +15,7 @@ import {noteHash} from './noteHash';
 import {readIndex,noteText} from './yState';
 import {openSnapshot} from './snapshotReader';
 import {verifyAttachment} from './attachment';
-import type {Row} from './legacyTypes';
+import {isRecord,type Row} from './legacyTypes';
 import {recentlyDeleted} from './export';
 
 export interface MoveHost {
@@ -33,15 +33,25 @@ export function moveEndpoint(host:string,keys:VaultKeys,post:MoveHost['post']) {
         const r=await post(url,P.concat(await keys.token(),new TextEncoder().encode(body)));
         if(r.status!==200){
             let message='Move request failed ('+r.status+').';
-            try{message=JSON.parse(new TextDecoder().decode(r.bytes)).error??message}catch{
+            try{
+                const error:unknown=JSON.parse(new TextDecoder().decode(r.bytes));
+                if(isRecord(error) && typeof error.error==='string')message=error.error;
+            }catch{
                 // Keep the status-based message when the response is not JSON.
             }
             throw Error(message);
         }
         return r.bytes;
     }
-    const json=async(body:string)=>JSON.parse(new TextDecoder().decode(await read(body)));
-    return {send:(body:string):Promise<MoveStatus>=>json(body),list:(generation:number,after:string):Promise<string[]>=>json(JSON.stringify({op:'keys',generation,after})),
+    const json=async(body:string):Promise<unknown>=>JSON.parse(new TextDecoder().decode(await read(body)));
+    // Status and command replies are produced by the Worker's move endpoint.
+    // Command replies carry the move fields used by driveMove, while status adds the live positions.
+    return {send:async(body:string)=>await json(body) as MoveStatus,
+        list:async(generation:number,after:string):Promise<string[]>=>{
+            const keys=await json(JSON.stringify({op:'keys',generation,after}));
+            if(!Array.isArray(keys) || !keys.every((key:unknown):key is string=>typeof key==='string'))throw Error('Invalid move record list.');
+            return keys;
+        },
         read:(generation:number,op:'cut'|'part',id:string)=>read(JSON.stringify({op,generation,id})),
         done:async(generation:number,id:string,proof:string)=>{await json(JSON.stringify({op:'done',generation,id,proof}))}};
 }
@@ -58,7 +68,8 @@ async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:
     const known=new Map<string,string>();
     for(const row of original.files){
         if(!/^attachments\/[^/]+\.json$/.test(row.path))continue;
-        const ref=JSON.parse(new TextDecoder().decode(await original.read(row.path)));
+        const ref:unknown=JSON.parse(new TextDecoder().decode(await original.read(row.path)));
+        if(!isRecord(ref))throw Error('Invalid attachment metadata in the verified backup.');
         if(!ref.status)known.set(JSON.stringify([ref.h,ref.n,ref.c,ref.s,ref.s?ref.u:'']),row.path.replace(/\.json$/,'.bin'));
     }
     const cached:LegacyBackupSource={...source,attachment:ref=>{
@@ -95,7 +106,7 @@ async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:
     }
     const index=delta.states.get('index');
     if(index)for(const [id,entry] of readIndex(index,[]).snapshots){
-        const parts=await cached.snapshotParts(id,entry), snapshot=await openSnapshot(id,entry,parts,source.naming.vault,source.keyFor,source.snapshotJsonLimit);
+        const parts=await cached.snapshotParts(id,entry), snapshot=await openSnapshot(id,entry,parts,source.naming.vault,epoch=>source.keyFor(epoch),source.snapshotJsonLimit);
         if(entry.parts.every((hash,i)=>original.inventory.snapshots?.get('snapshots/'+id+'/parts/'+i)===hash))continue;
         for(const [i,bytes] of parts.entries())yield {worker:true,source:'snapshots',path:'frozen/'+id+'/parts/'+i,bytes};
         yield {worker:true,source:'snapshots',path:'frozen/'+id+'/snapshot.json',bytes:utf8.encode(JSON.stringify({...entry,attachments:snapshot.attachments}))};
@@ -111,7 +122,7 @@ async function* deltaFiles(source:LegacyBackupSource,delta:FrozenDelta,original:
     }
 }
 export async function moveVault(host:MoveHost) {
-    const api=moveEndpoint(host.host,host.keys,host.post), journal=await moveJournal(host.factory,host.vaultId);
+    const api=moveEndpoint(host.host,host.keys,(url,body)=>host.post(url,body)), journal=await moveJournal(host.factory,host.vaultId);
     let reader:Awaited<ReturnType<typeof frozenReads>>|undefined;
     let frozen:{delta:FrozenDelta;start:Position}|undefined;
     let opened:Backup|undefined;
@@ -153,7 +164,9 @@ export async function moveVault(host:MoveHost) {
                     if(!entry.record)throw Error('Missing final cut in the move journal.');
                     records.set(item,entry.record);
                 }
-                const epoch=JSON.parse(j.claim).epoch;
+                const claim:unknown=JSON.parse(j.claim);
+                if(!isRecord(claim) || typeof claim.epoch!=='number')throw Error('Invalid epoch in the move journal.');
+                const epoch=claim.epoch;
                 const submit=recoverySaves(host.db,host.codec,epoch,host.keys,j.generation);
                 await replayRecords(host.source({hasBackedHistory:false}),records,submit);
             },
@@ -187,8 +200,8 @@ export async function moveVault(host:MoveHost) {
                         // The delta backup starts at the cursors in the original verified backup.
                         const queuePath=async(key:string)=>'queues/'+await noteHash(key)+'.json';
                         const readQueue=async(key:string,path?:string)=>{
-                            const row=JSON.parse(new TextDecoder().decode(await backup.read(path??await queuePath(key))));
-                            if(row.key!==key)throw Error('Invalid stream position in the verified backup.');
+                            const row:unknown=JSON.parse(new TextDecoder().decode(await backup.read(path??await queuePath(key))));
+                            if(!isRecord(row) || row.key!==key)throw Error('Invalid stream position in the verified backup.');
                             return row.value;
                         };
                         const cursor=async(key:string)=>{
@@ -198,9 +211,9 @@ export async function moveVault(host:MoveHost) {
                                 if(canUseImplicitFileCursor({migrated,noteMeta},expected.files))return 0;
                             }
                             const value=await readQueue(key,path);
-                            if(!Number.isSafeInteger(value?.cursor) || value.cursor<0)
+                            if(!isRecord(value) || typeof value.cursor!=='number' || !Number.isSafeInteger(value.cursor) || value.cursor<0)
                                 throw Error('Invalid stream position in the verified backup.');
-                            return value.cursor as number;
+                            return value.cursor;
                         };
                         const from={docs:await cursor('meta'),files:await cursor('table/meta'),membership:start.membership};
                         frozen={start,delta:await reader.delta(from,expected,db)};

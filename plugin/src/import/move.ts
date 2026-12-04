@@ -1,4 +1,5 @@
 import type {CutRecord} from './moveSource';
+import {isRecord} from './legacyTypes';
 import * as P from '../../../protocol/ownsync';
 import {MAX_ENVELOPE, MAX_MARK} from '../../../server/src/wire';
 import type {VaultKeys} from '../keys';
@@ -107,7 +108,9 @@ async function commands(j:MoveJournal,payloads:string[]) {
     let parent=j.tip,batch=j.batch;
     const bodies=[];
     for(const payload of payloads){
-        const {op:_op,generation:_gen,holder:_holder,batch:_batch,parent:_parent,...stage}=JSON.parse(payload);
+        const parsed: unknown=JSON.parse(payload);
+        if(!isRecord(parsed))throw Error('Invalid move stage.');
+        const {op:_op,generation:_gen,holder:_holder,batch:_batch,parent:_parent,...stage}=parsed;
         const body=JSON.stringify({op:'stage',generation:j.generation,holder:j.holder,batch:batch++,parent,...stage});
         bodies.push(body);parent=await digest(body);
     }
@@ -206,7 +209,7 @@ export async function moveJournal(factory:IDBFactory,vaultId:string):Promise<Jou
     const db=await new Promise<IDBDatabase>((resolve,reject)=>{
         const open=factory.open('ownsync-move:'+vaultId);
         open.onupgradeneeded=()=>open.result.createObjectStore('journal');
-        open.onsuccess=()=>resolve(open.result);open.onerror=()=>reject(open.error);
+        open.onsuccess=()=>resolve(open.result);open.onerror=()=>reject(open.error??Error('Cannot open the move journal.'));
     });
     function transaction<T>(mode:IDBTransactionMode,run:(store:IDBObjectStore)=>IDBRequest<T>):Promise<T>{
         return new Promise((resolve,reject)=>{

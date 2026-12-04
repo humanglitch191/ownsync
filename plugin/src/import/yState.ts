@@ -15,7 +15,9 @@ function load(updates: readonly Uint8Array[]) {
 function readText(d: Y.Doc) {
     if ([...d.share.keys()].some(key => key !== 't')) throw Error('Unexpected shared type in legacy note');
     const text = d.getText('t');
-    if (text.toDelta().some((part: { insert: unknown }) => typeof part.insert !== 'string')) throw Error('Unreadable legacy text embed');
+    const delta: unknown = text.toDelta();
+    if (!Array.isArray(delta) || delta.some((part: unknown) =>
+        !part || typeof part !== 'object' || !('insert' in part) || typeof part.insert !== 'string')) throw Error('Unreadable legacy text embed');
     return text.toString();
 }
 export function noteText(state: Uint8Array) {

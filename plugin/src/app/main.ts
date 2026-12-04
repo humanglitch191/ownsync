@@ -412,10 +412,10 @@ export default class OwnsyncPlugin extends Plugin {
 		(this.setup = new SetupModal(this, code)).open();
 	}
 
-	onunload(): Promise<void> {
+	onunload(): void {
 		this.lifetime.abort();this.panel?.close();this.localHistory?.close();this.setup?.close();
 		const stopped = this.stopSession();
-		return Promise.all([this.transitions, stopped]).then(() => {});
+		void Promise.all([this.transitions, stopped]).catch(error => console.error("Ownsync could not finish shutting down", error));
 	}
 
 	private transition(work: () => Promise<void>) {
@@ -826,7 +826,13 @@ export default class OwnsyncPlugin extends Plugin {
     private pendingLeaves(): PendingLeave[] {
 		try {
 			const raw: unknown = JSON.parse(this.app.secretStorage.getSecret(PENDING_LEAVES) || "[]");
-			return Array.isArray(raw) ? raw : [];
+			if (!Array.isArray(raw)) return [];
+			return raw.filter((report: unknown): report is PendingLeave =>
+				report !== null && typeof report === "object" &&
+				"host" in report && typeof report.host === "string" &&
+				"vaultId" in report && typeof report.vaultId === "string" &&
+				"device" in report && typeof report.device === "string" &&
+				"proof" in report && typeof report.proof === "string");
 		} catch { return []; }
 	}
 
@@ -880,7 +886,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.setupAttempt = undefined;
 		const token = await session.keys.token();
 		session.transport.disconnect(); // this device leaves anyway: it needn't be told "deleted" like the others
-		const res = await requestUrl({ url: `${target.host}/vault/${workerVaultId}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength) as ArrayBuffer, throw: false }).catch(() => null);
+		const res = await requestUrl({ url: `${target.host}/vault/${workerVaultId}/delete`, method: "POST", body: token.buffer.slice(token.byteOffset, token.byteOffset + token.byteLength), throw: false }).catch(() => null);
 		// 410: already deleted, from another device.
 		if (res?.status !== 200 && res?.status !== 410) {
 			await this.restartSession();

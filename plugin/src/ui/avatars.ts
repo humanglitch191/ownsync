@@ -43,34 +43,29 @@ export function createAvatars(jump: (session: string) => void) {
 			const next = JSON.stringify(people);
 			if (header?.parentElement === actions && floating?.parentElement === view && key === next) return;
 			clear();
-			const doc = view.ownerDocument;
+			const fragment = view.ownerDocument.createDocumentFragment();
 			const createGroup = (className: string) => {
-				const group = doc.createElement("div");
-				group.className = className;
+				const group = fragment.createDiv({ cls: className });
 				group.setAttribute("role", "group");
 				group.setAttribute("aria-label", "Devices in this note");
 				const add = (button: HTMLElement, name: string, text: string, p?: Person) => {
 					button.className = "ownsync-avatar";
 					button.setAttribute("aria-label", name);
 					button.setAttribute("data-tooltip-position", "bottom");
-					const face = doc.createElement("span");
-					face.className = "ownsync-avatar-face";
-					face.textContent = text;
+					const face = button.createSpan({ cls: "ownsync-avatar-face", text });
 					if (p) {
 						face.style.backgroundColor = p.colour;
 						face.style.color = textColour(p.colour);
 					} else face.classList.add("ownsync-avatar-more");
-					button.append(face);
-					group.append(button);
 				};
 				for (const p of people.slice(0, 3)) {
-					const button = doc.createElement("button");
+					const button = group.createEl("button");
 					button.type = "button";
 					button.addEventListener("click", () => jump(p.session));
 					add(button, p.name, initials(p.name), p);
 				}
 				const overflow = people.length - 3;
-				if (overflow > 0) add(doc.createElement("div"), `+${overflow} more devices`, `+${overflow}`);
+				if (overflow > 0) add(group.createDiv(), `+${overflow} more devices`, `+${overflow}`);
 				return group;
 			};
 			header = createGroup("ownsync-avatars");

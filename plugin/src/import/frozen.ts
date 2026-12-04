@@ -4,7 +4,7 @@ import {decodeServer,encodeClient,type ClientFrame,type ServerFrame} from '../..
 import {visiblePath} from '../core/table/path';
 import type {VaultKeys} from '../keys';
 import type {Position} from './move';
-import type {Row,NoteRow} from './legacyTypes';
+import {isLegacyRef,isRecord,type Row,type NoteRow} from './legacyTypes';
 import {openDevice} from './store';
 
 export interface FrozenDelta {
@@ -18,7 +18,10 @@ export async function frozenReads(host:string,keys:VaultKeys,frozen=true){
     const token=await keys.token(), ws=new WebSocket(url);ws.binaryType='arraybuffer';
     const queue:ServerFrame[]=[];
     let wake:(()=>void)|undefined,closed=false;
-    ws.onmessage=e=>{try{queue.push(decodeServer(new Uint8Array(e.data)))}catch{closed=true;ws.close()}wake?.()};
+    ws.onmessage=(e:MessageEvent<unknown>)=>{try{
+        if(!(e.data instanceof ArrayBuffer))throw Error('Expected a binary frozen frame.');
+        queue.push(decodeServer(new Uint8Array(e.data)));
+    }catch{closed=true;ws.close()}wake?.()};
     ws.onclose=ws.onerror=()=>{closed=true;wake?.()};
     async function next(){
         while(!queue.length){if(closed)throw Error('Frozen reader disconnected.');await new Promise<void>(r=>{wake=r})}
@@ -51,7 +54,7 @@ export async function frozenReads(host:string,keys:VaultKeys,frozen=true){
         if(format.t!=='format'||!format.table)throw Error('Expected the frozen table.');
         return {
             close:()=>ws.close(),
-            async chunk(name:Uint8Array){
+            chunk:async(name:Uint8Array)=>{
                 send({t:'get',name});const f=await next();
                 if((f.t!=='chunk'&&f.t!=='missing')||P.hex(f.name)!==P.hex(name))throw Error('Wrong frozen attachment.');
                 return f.t==='chunk'?f.envelope:undefined;
@@ -64,16 +67,19 @@ export async function frozenReads(host:string,keys:VaultKeys,frozen=true){
                     if(f.t!=='row')throw Error('Expected frozen placement.');
                     const w=f.row, opened=await P.openEnvelope(w.record,keys.vaultId,w.file,keys.keyFor);
                     if(opened.epoch!==keys.epoch)throw Error('Unverified placement epoch.');
-                    const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(opened.plaintext));
+                    const data:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(opened.plaintext));
+                    if(!isRecord(data))throw Error('Invalid frozen placement.');
                     // Retain legacy-valid placements here. A frozen rename to an unsupported name
                     // must supersede the previously staged path before moveSnapshot filters it.
                     if(!visiblePath(data.path)||P.hex(await P.tablePathKey(await P.nameKey(first,keys.vaultId),data.path))!==P.hex(w.pathkey))throw Error('Invalid frozen path: '+String(data.path));
                     const coords={seq:w.seq,file:P.hex(w.file),epoch:opened.epoch,deleted:w.deleted};
                     if(opened.kind===P.KIND.noteRecord && w.version===null && data.kind==='note' && isLegacyItemId(data.id)
+                        && (data.snapshot===undefined||typeof data.snapshot==='string') && (data.vector===undefined||typeof data.vector==='string')
                         && (w.deleted===null?data.snapshot===undefined&&data.vector===undefined:(data.snapshot===undefined)!==(data.vector===undefined))){
-                        rows.set(data.id,{...data,...coords});return;
+                        rows.set(data.id,{...data,kind:data.kind,id:data.id,path:data.path,...(data.snapshot===undefined?{}:{snapshot:data.snapshot}),
+                            ...(data.vector===undefined?{}:{vector:data.vector}),...coords});return;
                     }
-                    if(opened.kind!==P.KIND.attachmentRecord || !w.version || !data.bytes || data.deleted!==undefined && data.deleted!==(w.deleted!==null) ||
+                    if(opened.kind!==P.KIND.attachmentRecord || !w.version || !isLegacyRef(data.bytes) || (data.mtime!==null && typeof data.mtime!=='number') || data.deleted!==undefined && data.deleted!==(w.deleted!==null) ||
                         P.hex(await P.versionTag(first,keys.vaultId,data.bytes.u))!==P.hex(w.version))throw Error('Invalid frozen attachment row.');
                     rows.set(coords.file,{path:data.path,bytes:data.bytes,mtime:data.mtime,...coords});
                 });

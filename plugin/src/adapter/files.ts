@@ -126,7 +126,7 @@ export class Files {
                 const bytes=incoming.buffer instanceof ArrayBuffer&&incoming.byteOffset===0&&incoming.byteLength===incoming.buffer.byteLength
                     ?incoming.buffer:Uint8Array.from(incoming).buffer;
                 if(!desktop&&bytes.byteLength>=5*1024*1024){
-                    if(!marks)phoneWrites.set(a,marks=new Map());
+                    if(!marks)phoneWrites.set(a,marks=new Map<string,{writing:boolean}>());
                     const mark={writing:true};
                     marks.set(path,mark);
                     writing=true;

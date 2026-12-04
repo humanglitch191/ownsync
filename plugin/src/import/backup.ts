@@ -39,7 +39,7 @@ export interface LegacyBackupSource extends LegacyPrivateSource {
 
 const encoder = new TextEncoder();
 const text = (value: string) => encoder.encode(value);
-const json = (value: unknown) => text(JSON.stringify(value, (_key, v) => v instanceof Uint8Array ? { $bytes: hex(v) } : v));
+const json = (value: unknown) => text(JSON.stringify(value, (_key, v: unknown) => v instanceof Uint8Array ? { $bytes: hex(v) } : v));
 const name = noteHash; // Keep arbitrary legacy keys out of filenames; the originals are in the metadata.
 const natural = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 function check(ok: unknown, detail: string): asserts ok {
@@ -243,7 +243,7 @@ async function* capture(source: LegacyPrivateSource, full?: LegacyBackupSource, 
 
         for (const [id, entry] of index.snapshots) {
             const parts = await full.snapshotParts(id, entry);
-            const opened = await openSnapshot(id, entry, parts, source.naming.vault, full.keyFor, full.snapshotJsonLimit);
+            const opened = await openSnapshot(id, entry, parts, source.naming.vault, epoch => full.keyFor(epoch), full.snapshotJsonLimit);
             const attachments: { id: string; path: string; body: string; storage: string }[] = [];
             for (const { id: attachmentId, path, ref } of opened.attachments) {
                 const version = 'attachments/' + await addRef(ref, path, false);

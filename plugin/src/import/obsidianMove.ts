@@ -17,11 +17,13 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
     folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
     membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal){
     const vault=app.vault, a=vault.adapter, scratch=pluginDir+'/attachments/'+vaultId;
-    const desktop=Platform.isDesktopApp && a instanceof FileSystemAdapter;
-    const fs=desktop?window.require('fs/promises') as typeof import('fs/promises'):undefined;
-    const path=desktop?window.require('path') as typeof import('path'):undefined;
-    const dest=desktop?await desktopBackup(fs!,path!,a.getBasePath(),folder!):mobileBackup(a,p=>show(mobileBackupMessage(p)));
-    const directory=(location:string)=>desktop?desktopBackupDirectory(fs!,path!,location):mobileBackupDirectory(a,location);
+    const desktop=Platform.isDesktopApp && a instanceof FileSystemAdapter?{
+        adapter:a,
+        fs:window.require('fs/promises') as typeof import('fs/promises'),
+        path:window.require('path') as typeof import('path'),
+    }:undefined;
+    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder!):mobileBackup(a,p=>show(mobileBackupMessage(p)));
+    const directory=(location:string)=>desktop?desktopBackupDirectory(desktop.fs,desktop.path,location):mobileBackupDirectory(a,location);
     const included=(p:string)=>visiblePath(p)&&p!==vault.configDir&&!p.startsWith(vault.configDir+'/');
     const stat=async(p:string)=>{
         const entry=await a.stat(p);
@@ -31,8 +33,9 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
     async function* privateFiles(dir=scratch):ReturnType<import('./backup').LegacyPrivateSource['privateFiles']>{
         if(!await a.exists(dir))return;
         if(desktop){
-            const absolute=path!.join(a.getBasePath(),dir);
-            if(await fs!.realpath(absolute)!==path!.join(await fs!.realpath(a.getBasePath()),dir))throw Error('Unexpected linked scratch folder.');
+            const {adapter,fs,path}=desktop;
+            const absolute=path.join(adapter.getBasePath(),dir);
+            if(await fs.realpath(absolute)!==path.join(await fs.realpath(adapter.getBasePath()),dir))throw Error('Unexpected linked scratch folder.');
         }
         const entries=await a.list(dir);
         for(const p of [...entries.files,...entries.folders]){
@@ -56,9 +59,13 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
             if(key)yield [epoch,key];
         }
     }
+    const historyId=()=>{
+        const value:unknown=app.loadLocalStorage('ownsync-history-id');
+        return typeof value==='string'?value:undefined;
+    };
     let reader:ReturnType<typeof frozenReads>|undefined;
     const source:MoveHost['source']=(status,chunk)=>({
-        phone:!desktop,leftInPlace:p=>left.add(p),factory:indexedDB,vaultId,snapshotJsonLimit:codec.allowance.bytes,historyId:app.loadLocalStorage('ownsync-history-id')??undefined,naming:{vault:keys.vaultId,first:keys.keyFor(0)!},
+        phone:!desktop,leftInPlace:p=>left.add(p),factory:indexedDB,vaultId,snapshotJsonLimit:codec.allowance.bytes,historyId:historyId(),naming:{vault:keys.vaultId,first:keys.keyFor(0)!},
         files:{stat,readBinary:async p=>{if(!included(p))throw Error('Expected a visible vault file.');if(((await stat(p))?.size??Infinity)>codec.allowance.bytes)throw Error('File changed before reading '+p);return readFile(p)},
             list:async()=>vault.getFiles().filter(f=>included(f.path)).map(f=>({path:f.path,size:f.stat.size,mtime:f.stat.mtime}))},
         editors:()=>app.workspace.getLeavesOfType('markdown').flatMap(leaf=>{

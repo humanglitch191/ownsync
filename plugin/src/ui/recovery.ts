@@ -124,7 +124,7 @@ export const snapshotNotesList = (
 	name: n => n.path.split("/").pop()!,
 	detail: n => join(n.path, n.size),
 	preview: n => host.previewSnapshotNote(s, n),
-	back: back as () => List<unknown>,
+	back: back,
 	each: [],
 	all: [restoreSnapshotAction(host, s) as never],
 });
@@ -136,12 +136,12 @@ export const snapshotsList = (host: RecoveryHost): List<SnapshotSummary> => ({
 	key: s => JSON.stringify([s.id, s.label, s.limit ?? "", s.restorable]),
 	name: s => s.label,
 	detail: s => join(s.count, s.size, s.expires, s.limit),
-	open: { label: "Browse", list: s => snapshotNotesList(host, s, () => snapshotsList(host)) as List<unknown> },
+	open: { label: "Browse", list: s => snapshotNotesList(host, s, () => snapshotsList(host)) },
 	each: [restoreSnapshotAction(host)],
 });
 
 export const recoveryTabs = (host: RecoveryHost): readonly Tab<unknown>[] => [
-	{ label: "History", list: () => historyList(host) as List<unknown> },
-	{ label: "Recently deleted", list: () => deletedList(host) as List<unknown> },
-	{ label: "Snapshots", list: () => snapshotsList(host) as List<unknown> },
+	{ label: "History", list: () => historyList(host) },
+	{ label: "Recently deleted", list: () => deletedList(host) },
+	{ label: "Snapshots", list: () => snapshotsList(host) },
 ];

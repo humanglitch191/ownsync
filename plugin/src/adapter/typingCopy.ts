@@ -4,6 +4,7 @@ import {markdownStrategy, spans} from '../merge/markdown.ts';
 interface Draft {session:string;item:string;incarnation:string;text:string;change:number}
 const survivingText=(draft:unknown)=>typeof draft==='string'?draft:
     draft&&typeof draft==='object'&&'text' in draft&&typeof draft.text==='string'?draft.text:undefined;
+const draftFields=(draft:unknown)=>draft!==null&&typeof draft==='object'?draft as Partial<Record<keyof Draft,unknown>>:undefined;
 const counter=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)?value:undefined;
 export type Missing = {start:number;removed:string;inserted:string};
 type Offer = {session:IDBValidKey;item?:string;incarnation?:string;change?:number;missing:Missing[];damaged?:{text?:string}};
@@ -27,15 +28,15 @@ export class TypingStore {
                 db.onversionchange=()=>{db.close();this.connection=undefined};
                 resolve(db);
             };
-            open.onerror=()=>reject(open.error);
+            open.onerror=()=>reject(open.error??Error('Cannot open typing copies.'));
         }).catch(e=>{this.connection=undefined;throw e});
     }
     private async update(change:(bases:IDBObjectStore,drafts:IDBObjectStore)=>void){
         const db=await this.database();
         await new Promise<void>((resolve,reject)=>{
             const tx=db.transaction(['bases','drafts'],'readwrite',{durability:'strict'});
-            tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);
-            try{change(tx.objectStore('bases'),tx.objectStore('drafts'))}catch(e){tx.abort();reject(e)}
+            tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Typing copy transaction aborted.'));
+            try{change(tx.objectStore('bases'),tx.objectStore('drafts'))}catch(e){tx.abort();reject(e instanceof Error?e:Error(String(e)))}
         });
     }
     write(draft:Draft,base?:string,recoverBase?:()=>string){
@@ -51,7 +52,7 @@ export class TypingStore {
     }
     private async rows(){
         const db=await this.database();
-        type Row={key:IDBValidKey;base:unknown;draft:Partial<Draft>|null};
+        type Row={key:IDBValidKey;base:unknown;draft:unknown};
         return new Promise<Row[]>((resolve,reject)=>{
             const tx=db.transaction(['drafts','bases']),values:Row[]=[];
             const drafts=tx.objectStore('drafts'),keys=drafts.getAllKeys();
@@ -62,25 +63,27 @@ export class TypingStore {
                 draft.onsuccess=()=>{row.draft=draft.result};base.onsuccess=()=>{row.base=base.result};
                 draft.onerror=base.onerror=event=>event.preventDefault();
             }};
-            tx.oncomplete=()=>resolve(values);tx.onabort=()=>reject(tx.error);
+            tx.oncomplete=()=>resolve(values);tx.onabort=()=>reject(tx.error??Error('Typing copy transaction aborted.'));
         });
     }
     async savedCopies(){
         return (await this.rows()).flatMap(({draft,base})=>{
-            const text=survivingText(draft);
-            return text!==undefined && text!==base?[{item:draft?.item,text}]:[];
+            const text=survivingText(draft),item=draftFields(draft)?.item;
+            return text!==undefined && text!==base?[{item:typeof item==='string'?item:undefined,text}]:[];
         });
     }
     async offers(versions:(item:string,incarnation:string)=>Promise<readonly RecoveryVersion[]>):Promise<Offer[]>{
         const rows=await this.rows(), offers:Offer[]=[];
-        for(const {key,base,draft} of rows){
-            const offer:Offer={session:key,item:draft?.item,incarnation:draft?.incarnation,change:counter(draft?.change),missing:[]};
+        for(const {key,base,draft:raw} of rows){
+            const draft=draftFields(raw), item=draft?.item, incarnation=draft?.incarnation;
+            const offer:Offer={session:key,item:typeof item==='string'?item:undefined,incarnation:typeof incarnation==='string'?incarnation:undefined,change:counter(draft?.change),missing:[]};
             if(!draft||key!==draft.session||typeof base!=='string'||typeof draft.text!=='string'||
                 typeof draft.item!=='string'||typeof draft.incarnation!=='string'||!Number.isSafeInteger(draft.change)){
-                offers.push({...offer,damaged:{text:survivingText(draft)}});continue;
+                offers.push({...offer,damaged:{text:survivingText(raw)}});continue;
             }
             if(draft.text===base){await this.discard(offer);continue}
-            const diff=(value:string)=>spans(value,markdownStrategy(base,draft.text!,value).value)
+            const text=draft.text;
+            const diff=(value:string)=>spans(value,markdownStrategy(base,text,value).value)
                 .map(s=>({start:s.start,removed:value.slice(s.start,s.end),inserted:s.text}));
             let first:Missing[]|undefined,covered=false;
             for(const version of await versions(draft.item,draft.incarnation).catch(()=>[])){
@@ -98,8 +101,8 @@ export class TypingStore {
     discard(offer:Pick<Offer,'session'|'change'|'damaged'>){
         return this.update((bases,drafts)=>{
             const row=drafts.get(offer.session);
-            row.onsuccess=()=>{if(counter(row.result?.change)===offer.change&&
-                (offer.damaged?survivingText(row.result)===offer.damaged.text:Number.isSafeInteger(offer.change))){
+            row.onsuccess=()=>{const draft:unknown=row.result;if(counter(draftFields(draft)?.change)===offer.change&&
+                (offer.damaged?survivingText(draft)===offer.damaged.text:Number.isSafeInteger(offer.change))){
                 drafts.delete(offer.session);bases.delete(offer.session);
             }};
         });

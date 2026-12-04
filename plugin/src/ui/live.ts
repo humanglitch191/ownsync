@@ -336,10 +336,11 @@ function accept(peers: Map<string, Peer>, present: ReadonlySet<string>, frame: F
 export function createLiveLetters(config: LiveLettersConfig) {
 	const clock = config.clock ?? defaultClock;
 	const session = config.session ?? defaultLiveSession;
+	const emptyPresent = (): ReadonlySet<string> => new Set<string>();
 	const field = StateField.define({
 		create: state => ({
 			note: config.notePath?.(state), rev: config.baseRev, base: state.doc, changes: ChangeSet.empty(state.doc.length),
-			present: new Set<string>() as ReadonlySet<string>,
+			present: emptyPresent(),
 			peers: new Map<string, Peer>(), decorations: Decoration.none,
 		}),
 		update(prev, tr) {
@@ -631,5 +632,3 @@ export function createLiveLetters(config: LiveLettersConfig) {
 		clearParagraph: (view: EditorView) => view.plugin(plugin)?.clearParagraph(),
 	};
 }
-
-type LiveLettersHandle = ReturnType<typeof createLiveLetters>;

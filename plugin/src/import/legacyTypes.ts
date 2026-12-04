@@ -65,6 +65,16 @@ export interface Meta {
 }
 interface RecordData { path: string; bytes: Ref; mtime: number | null }
 export interface Row extends RecordData { epoch?: number; file: string; seq: number; deleted: number | null }
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function isLegacyRef(value: unknown): value is Ref {
+	return isRecord(value) && typeof value.h === "string" && typeof value.n === "number" &&
+		Array.isArray(value.c) && value.c.every(chunk => typeof chunk === "string") &&
+		typeof value.u === "string" && (value.s === undefined || value.s === 1);
+}
 export interface Local {
 	path: string;
 	base: { path?: string; bytes?: Pick<Ref, "h"> & Partial<Ref> };

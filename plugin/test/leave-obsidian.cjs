@@ -38,7 +38,7 @@ exports.Setting = class {
 		configure({
 			setButtonText(text) { row.buttons.push(text); return this; },
 			setCta() { return this; },
-			setWarning() { return this; },
+			buttonEl: { addClass() {} },
 			onClick() { return this; },
 		});
 		return this;

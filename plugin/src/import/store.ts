@@ -10,7 +10,7 @@ async function existing(factory: IDBFactory, name: string, stores: string[], ver
     return new Promise<IDBDatabase>((resolve, reject) => {
         const request = factory.open(name);
         request.onupgradeneeded = () => request.transaction!.abort();
-        request.onerror = () => reject(request.error);
+        request.onerror = () => reject(request.error??Error('Could not read the 0.2.6 database.'));
         request.onsuccess = () => {
             const db = request.result;
             if (!versions.includes(db.version) || stores.some(s => !db.objectStoreNames.contains(s))) {
@@ -24,7 +24,7 @@ async function existing(factory: IDBFactory, name: string, stores: string[], ver
 function result<T>(request: IDBRequest<T>): Promise<T> {
     return new Promise((resolve, reject) => {
         request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+        request.onerror = () => reject(request.error??Error('Could not read the 0.2.6 database.'));
     });
 }
 function get<T>(s: IDBObjectStore, key: string): Promise<T | undefined> { return result(s.get(key)) }
@@ -33,15 +33,18 @@ async function queue(s: IDBObjectStore, doc?: string): Promise<Queued[]> {
     const rows: Queued[] = [];
     await new Promise<void>((resolve, reject) => {
         const request = s.openCursor(IDBKeyRange.bound('out:', 'out:\uffff'));
-        request.onerror = () => reject(request.error);
+        request.onerror = () => reject(request.error??Error('Could not read the 0.2.6 database.'));
         request.onsuccess = () => {
             const cursor = request.result;
             if (!cursor) { resolve(); return }
-            const key = String(cursor.key), entry: Entry = cursor.value;
-            if (!/^out:\d+$/.test(key) || typeof entry?.doc !== 'string' || !['snapshot', 'update'].includes(entry.kind) || !(entry.data instanceof Uint8Array)) {
+            const key = String(cursor.key), entry: unknown = cursor.value;
+            if (!/^out:\d+$/.test(key) || !entry || typeof entry !== 'object' ||
+                !('doc' in entry) || typeof entry.doc !== 'string' ||
+                !('kind' in entry) || entry.kind !== 'snapshot' && entry.kind !== 'update' ||
+                !('data' in entry) || !(entry.data instanceof Uint8Array)) {
                 reject(Error('Unreadable 0.2.6 outbox entry ' + key)); return;
             }
-            if (doc === undefined || doc === entry.doc) rows.push({ ...entry, key });
+            if (doc === undefined || doc === entry.doc) rows.push({ ...entry, doc: entry.doc, kind: entry.kind, data: entry.data, key });
             cursor.continue();
         };
     });
@@ -155,9 +158,17 @@ export async function openHistory(factory: IDBFactory, historyId: string) {
     return {
         close: () => db.close(), async records() {
             const tx = db.transaction(['meta', 'text'], 'readonly');
-            const [entries, bodyIds] = await Promise.all([result<({ id: string } & Copy)[]>(tx.objectStore('meta').getAll()), result(tx.objectStore('text').getAllKeys())]);
+            const entriesRequest: IDBRequest<unknown[]> = tx.objectStore('meta').getAll();
+            const [entries, bodyIds] = await Promise.all([result(entriesRequest), result(tx.objectStore('text').getAllKeys())]);
             const ids = new Set(bodyIds);
-            if (entries.length !== ids.size || entries.some(e => !e || typeof e.id !== 'string' || !ids.delete(e.id) || typeof e.path !== 'string' || !Number.isSafeInteger(e.time) || !Number.isSafeInteger(e.size))) throw Error('Incomplete legacy History');
+            const valid = (e: unknown): e is {id: string} & Copy =>
+                !!e && typeof e === 'object' &&
+                'id' in e && typeof e.id === 'string' && ids.delete(e.id) &&
+                'path' in e && typeof e.path === 'string' &&
+                'time' in e && Number.isSafeInteger(e.time) && 'size' in e && Number.isSafeInteger(e.size) &&
+                (!('noteId' in e) || e.noteId === undefined || typeof e.noteId === 'string') &&
+                (!('deleted' in e) || e.deleted === undefined || typeof e.deleted === 'boolean');
+            if (entries.length !== ids.size || !entries.every(valid)) throw Error('Incomplete legacy History');
             return entries;
         }, async text(id: string) {
             const v = await get<string>(db.transaction('text', 'readonly').objectStore('text'), id);

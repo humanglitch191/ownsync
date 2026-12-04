@@ -21,7 +21,7 @@ export type VaultSettings = { snapshots: boolean | null; historyBackup: boolean 
 export function vaultSettings(raw: unknown): VaultSettings | undefined {
 	const { snapshots, historyBackup } = (raw ?? {}) as Record<string, unknown>;
 	const ok = (v: unknown) => v === null || typeof v === "boolean";
-	return ok(snapshots) && ok(historyBackup) ? { snapshots: snapshots as boolean | null, historyBackup: historyBackup as boolean | null } : undefined;
+	return ok(snapshots) && ok(historyBackup) ? { snapshots: snapshots, historyBackup: historyBackup } : undefined;
 }
 
 /** This device's 0.2.x choices, in its own settings. */
