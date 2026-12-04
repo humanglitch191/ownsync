@@ -65,6 +65,12 @@ Your Worker's address is your dashboard. Pick a vault at the top of the sidebar.
 
 **Missed the 10 minutes, or lost every passkey?** In your Cloudflare dashboard, open Workers → your Worker → Settings → Variables and Secrets, and set a new `SETUP_KEY`. It works for 10 minutes, and the passkey you add with it replaces all the old ones.
 
+### Delete an offline vault
+
+In the dashboard, open **All vaults**, choose **Delete vault** beside the vault, and confirm with your passkey. Disconnect syncing devices first. You can delete a vault even if you no longer have a device or its recovery kit.
+
+This permanently removes the vault’s encrypted copy, snapshots, history backups, and device entries from Ownsync on your Worker. Local files stay on your devices.
+
 ## Keeping your Worker updated
 
 Your Worker updates itself, or it doesn't, depending on one file in the repository Cloudflare made in your account when you deployed.

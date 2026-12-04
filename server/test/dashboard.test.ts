@@ -3,8 +3,11 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, webcrypto } from "node:crypto";
-import { boundedBody, decodeServer, encodeClient } from "../src/wire.ts";
+import { createHash, createHmac, webcrypto } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { boundedBody, CLOSE, decodeServer, encodeClient } from "../src/wire.ts";
 import { SETUP_KEY, startDev } from "./devServer.ts";
 
 const dev = await startDev();
@@ -171,6 +174,149 @@ test("the setup key adds the first passkey: right key, in the window, once; stra
 });
 
 let COOKIE = "", OWNER_KEY: Awaited<ReturnType<typeof authenticator>>;
+
+test("dashboard deletion verifies the target and erases only an offline vault", async () => {
+	const opts = { cookie: COOKIE };
+	const mint = async () => (await call("/api/vault-code", {}, opts)).body.code.split("#")[1];
+	const files = (kind: string) => {
+		const directory = join(dev.persistDir, `v3/do/ownsync-${kind}`);
+		return readdirSync(directory).filter((f) => /^[0-9a-f]{64}\.sqlite$/.test(f)).map(f => join(directory, f));
+	};
+	const existing = new Set(files("Vault"));
+	const target = await makeVault(await mint());
+	const [file] = files("Vault").filter(f => !existing.has(f));
+	assert.ok(file);
+	const other = await makeVault(await mint());
+	const db = new DatabaseSync(file), owner = new DatabaseSync(files("Owner")[0]!);
+	const close = (ws: WebSocket) => new Promise<number>((resolve) => ws.addEventListener("close", e => resolve(e.code), { once: true }));
+	const path = (id = target.id) => `/api/vaults/${id}/delete`;
+	const options = async () => {
+		const r = await call(path() + "/options", {}, opts);
+		assert.equal(r.status, 200);
+		assert.equal(r.body.userVerification, "required");
+		return r.body as { challenge: string };
+	};
+	const assertion = async () => ({ response: await OWNER_KEY.get(await options()) });
+	const post = (suffix: string, body: Uint8Array = target.token) =>
+		fetch(`${ORIGIN}/vault/${target.id}/${suffix}`, { method: "POST", body });
+	let anonymous: WebSocket | undefined;
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		owner.exec("PRAGMA busy_timeout = 5000");
+		for (const endpoint of [path(), path() + "/options"]) {
+			assert.equal((await call(endpoint, {})).status, 401);
+			assert.equal((await call(endpoint, {}, { ...opts, origin: "https://evil.example" })).status, 403);
+		}
+		assert.equal((await call(path("0".repeat(32)) + "/options", {}, opts)).status, 404);
+		const wrongPurpose = await OWNER_KEY.get((await call("/api/passkeys/remove/options", {}, opts)).body as { challenge: string });
+		assert.equal((await call(path(), { response: wrongPurpose }, opts)).status, 401);
+		// Issue an already-expired challenge with the real MAC to exercise the expiry check without waiting.
+		const head = Buffer.from((await options()).challenge, "base64url").subarray(0, 25);
+		head.writeBigUInt64BE(BigInt(Date.now() - 10_000), 16);
+		const { mac_key } = owner.prepare("SELECT mac_key FROM site").get()! as { mac_key: Uint8Array };
+		const mac = createHmac("sha256", mac_key).update(head).update(target.id).digest();
+		const expired = await OWNER_KEY.get({ challenge: Buffer.concat([head, mac]).toString("base64url") });
+		assert.equal((await call(path(), { response: expired }, opts)).status, 401);
+		const liveOptions = await options();
+		const signed = { response: await OWNER_KEY.get(liveOptions) };
+		assert.equal((await call(path(other.id), signed, opts)).status, 401);
+		assert.equal((await call(path(), signed, { ...opts, origin: "https://evil.example" })).status, 403);
+		const refused = await call(path(), signed, opts); // authenticated, even though no device reported status
+		assert.deepEqual([refused.status, refused.body], [409, { error: "A device is connected. Disconnect it and try again." }]);
+		assert.equal((await call(path(), signed, opts)).status, 401);
+		assert.equal((await call(path(), { response: await OWNER_KEY.get(liveOptions) }, opts)).status, 401);
+
+		const login = (await call("/api/login/options", {})).body as { challenge: string };
+		const { cookie } = await call("/api/login/verify", { response: await OWNER_KEY.get(login) });
+		assert.ok(cookie);
+		const pending = await OWNER_KEY.get((await call(path() + "/options", {}, { cookie })).body as { challenge: string });
+		assert.equal((await call("/api/logout", {}, { cookie })).status, 200);
+		assert.equal((await call(path(), { response: pending }, { cookie })).status, 401);
+
+		const offline = close(target.ws);
+		target.ws.close();
+		await offline;
+		anonymous = new WebSocket(`ws://localhost:${dev.port}/vault/${target.id}`);
+		await new Promise((resolve, reject) => { anonymous!.onopen = resolve; anonymous!.onerror = reject; });
+		const disconnected = close(anonymous);
+		// Seed representative 0.2.6 content, sealed membership and recovery, plus backups.
+		db.exec(`INSERT INTO entries VALUES (1, zeroblob(16), 1, x'aa');
+			INSERT INTO records VALUES (0, x'bb');
+			INSERT INTO recovery VALUES (0, x'cc');`);
+		const backup = (v: typeof target, suffix: string, bytes: Uint8Array) => fetch(`${ORIGIN}/vault/${v.id}/${suffix}`, {
+			method: "POST", body: Buffer.concat([v.token, bytes]),
+		});
+		for (const v of [target, other]) {
+			assert.equal((await backup(v, "history", Buffer.concat([Buffer.alloc(16), Buffer.from([7])]))).status, 200);
+			assert.equal((await backup(v, "snapshot", Buffer.concat([Buffer.alloc(16), Buffer.from([0, 0, 0, 1, 9])]))).status, 200);
+			assert.equal((await call(`/api/vaults/${v.id}/devices/ABCDEF12/label`, { label: "My phone" }, opts)).status, 200);
+		}
+
+		// Simulate a storage refusal after the deletes. Both the content and registry must survive it.
+		db.exec("CREATE TRIGGER fail_tombstone BEFORE INSERT ON tombstone BEGIN SELECT RAISE(ABORT, 'daily row write limit exceeded'); END");
+		assert.equal((await call(path(), await assertion(), opts)).status, 503);
+		assert.equal(db.prepare("SELECT count(*) n FROM entries").get()!.n, 1);
+		assert.equal(db.prepare("SELECT count(*) n FROM auth").get()!.n, 1);
+		assert.ok(owner.prepare("SELECT 1 FROM vaults WHERE id=?").get(target.id));
+		db.exec("DROP TRIGGER fail_tombstone");
+
+		// A lost completion can leave the registry intact. A new assertion finishes the cleanup.
+		owner.exec(`CREATE TRIGGER fail_unlist BEFORE DELETE ON vaults WHEN OLD.id='${target.id}' BEGIN SELECT RAISE(ABORT, 'test registry failure'); END`);
+		assert.equal((await call(path(), await assertion(), opts)).status, 503);
+		assert.equal(await disconnected, CLOSE.deleted);
+		assert.ok(owner.prepare("SELECT 1 FROM vaults WHERE id=?").get(target.id));
+		assert.ok(owner.prepare("SELECT 1 FROM device_labels WHERE vault=?").get(target.id));
+		owner.exec("DROP TRIGGER fail_unlist");
+		await fetch(`${ORIGIN}/test-evict/${target.id}`, { method: "POST" });
+		assert.deepEqual((await call(path(), await assertion(), opts)).body, { deleted: true });
+		assert.equal((await call(path() + "/options", {}, opts)).status, 404);
+		assert.equal(owner.prepare("SELECT 1 FROM vaults WHERE id=?").get(target.id), undefined);
+		assert.equal(owner.prepare("SELECT 1 FROM device_labels WHERE vault=?").get(target.id), undefined);
+		assert.ok(owner.prepare("SELECT 1 FROM device_labels WHERE vault=?").get(other.id));
+		assert.equal(db.prepare("SELECT count(*) n FROM tombstone").get()!.n, 1);
+		for (const table of ["entries", "records", "recovery", "auth", "history", "snapshots", "snapshot_parts"]) {
+			assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n, 0, table);
+		}
+		assert.equal((await post("delete")).status, 410);
+		assert.deepEqual([...new Uint8Array(await (await backup(other, "history/list", Buffer.alloc(16))).arrayBuffer())], [0, 0, 0, 1, 7]);
+		const code = await mint();
+		const reconnect = new WebSocket(`ws://localhost:${dev.port}/vault/${target.id}`);
+		const closed = close(reconnect);
+		await new Promise((resolve, reject) => { reconnect.onopen = resolve; reconnect.onerror = reject; });
+		reconnect.send(encodeClient({ t: "hello", token: target.token, owner: Uint8Array.from(Buffer.from(code, "hex")) }));
+		assert.equal(await closed, CLOSE.deleted);
+
+		// A frozen migration is also deletable offline and answers terminally immediately after the erase.
+		const beforeMove = new Set(files("Vault"));
+		const moving = await makeVault(await mint());
+		const stopped = close(moving.ws);
+		moving.ws.close();
+		await stopped;
+		const [moveFile] = files("Vault").filter(f => !beforeMove.has(f));
+		assert.ok(moveFile);
+		const moveDb = new DatabaseSync(moveFile);
+		try {
+			moveDb.exec("PRAGMA busy_timeout = 5000");
+			moveDb.prepare("INSERT INTO settings VALUES('engineMove', ?)").run(JSON.stringify({
+				phase: "frozen", generation: 1, holder: "offline", membership: 0, epoch: 1, next: 0, tip: "", members: [],
+			}));
+		} finally { moveDb.close(); }
+		await fetch(`${ORIGIN}/test-evict/${moving.id}`, { method: "POST" });
+		const begin = (await call(path(moving.id) + "/options", {}, opts)).body as { challenge: string };
+		assert.deepEqual((await call(path(moving.id), { response: await OWNER_KEY.get(begin) }, opts)).body, { deleted: true });
+		const frozenWake = new WebSocket(`ws://localhost:${dev.port}/vault/${moving.id}`);
+		const wakeClosed = close(frozenWake);
+		await new Promise((resolve, reject) => { frozenWake.onopen = resolve; frozenWake.onerror = reject; });
+		frozenWake.send(encodeClient({ t: "hello", token: moving.token }));
+		assert.equal(await wakeClosed, CLOSE.deleted);
+	} finally {
+		anonymous?.close();
+		target.ws.close();
+		other.ws.close();
+		db.close();
+		owner.close();
+	}
+});
 
 test("passkeys: another can be added; removing needs a fresh passkey check; the last can't be removed", async () => {
 	const cookie = COOKIE, key = OWNER_KEY;

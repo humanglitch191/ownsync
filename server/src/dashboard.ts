@@ -51,6 +51,7 @@ export interface VaultSettings {
 
 /** What the dashboard asks a Vault over RPC. */
 export interface VaultRpc {
+	deleteOffline(): Promise<{ deleted: true } | { error: string }>;
 	moveOwner(op: string, generation: number, id: string, vault: string): Promise<object>;
 	stats(): Promise<VaultStats>;
 	cleanupSizes(): Promise<{ at: number; old: number; deleted: number }[]>;
@@ -88,7 +89,7 @@ const COOKIE = "__Host-vs";
 const UNKNOWN_PASSKEY = "That passkey isn't one this dashboard knows.";
 const LOST_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 // What a challenge was issued for: a signature made for one can't be used for another.
-const PURPOSE = { enrol: 1, login: 2, confirm: 3, add: 4 } as const;
+const PURPOSE = { enrol: 1, login: 2, confirm: 3, add: 4, deleteVault: 5 } as const;
 type Purpose = keyof typeof PURPOSE;
 
 const unb64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
@@ -109,6 +110,7 @@ export class Dashboard {
 		private readonly vault: (id: string) => VaultRpc,
 		private readonly mint: () => Promise<string>,
 		private readonly vaults: () => { id: string; created: number; label: string }[],
+		private readonly vaultDeleted: (id: string) => void,
 	) {
 		sql.exec(DASHBOARD_TABLES);
 	}
@@ -210,8 +212,29 @@ export class Dashboard {
 			return json({ ok: true }, 200, { "set-cookie": `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0` });
 		}
 
-		const session = await this.session(req);
-		if (!session) return fail(401, "signed out");
+		const hash = await this.cookieHash(req);
+		if (!this.currentSession(hash)) return fail(401, "signed out");
+		const deletion = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/delete(\/options)?$/);
+		if (deletion) {
+			const id = deletion[1]!;
+			const registered = () => this.vaults().some((v) => v.id === id);
+			if (!registered()) return fail(404, "no such vault");
+			if (deletion[2]) return json(await this.authenticationOptions(site, "deleteVault", id));
+			if (!(await this.authenticate(site, "deleteVault", body?.response as AuthenticationResponseJSON, id))) {
+				return fail(401, "The passkey check failed.");
+			}
+			// Verification yields to other Owner requests, including logout and setup-key reset.
+			if (!this.currentSession(hash)) return fail(401, "signed out");
+			if (!registered()) return json({ deleted: true }); // another authorized deletion finished
+			try {
+				const result = await this.vault(id).deleteOffline();
+				if ("error" in result) return fail(409, result.error);
+				this.vaultDeleted(id);
+				return json(result);
+			} catch {
+				return fail(503, "Couldn't confirm deletion. Try again.");
+			}
+		}
 		const label = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/label$/);
 		if (label) return this.vaultRoute(label, async () => {
 			this.sql.exec("UPDATE vaults SET label = ? WHERE id = ?", String(body.label ?? "").trim().slice(0, 40), label[1]!);
@@ -298,25 +321,26 @@ export class Dashboard {
 	}
 
 	// Challenges are signed by the Worker, not stored, so asking for one costs nothing; each is used once.
-	private async challenge(site: Site, purpose: Purpose): Promise<Uint8Array> {
+	private async challenge(site: Site, purpose: Purpose, target = ""): Promise<Uint8Array> {
 		const head = new Uint8Array(25);
 		head.set(crypto.getRandomValues(new Uint8Array(16)));
 		new DataView(head.buffer).setBigUint64(16, BigInt(Date.now() + CHALLENGE_MS));
 		head[24] = PURPOSE[purpose];
-		return new Uint8Array([...head, ...(await this.mac(site, head))]);
+		return new Uint8Array([...head, ...(await this.mac(site, head, target))]);
 	}
 
-	private async mac(site: Site, data: Uint8Array): Promise<Uint8Array> {
+	private async mac(site: Site, head: Uint8Array, target: string): Promise<Uint8Array> {
 		const key = await crypto.subtle.importKey("raw", site.mac_key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+		const data = target ? new Uint8Array([...head, ...new TextEncoder().encode(target)]) : head;
 		return new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
 	}
 
-	private async useChallenge(site: Site, purpose: Purpose, challenge: string): Promise<boolean> {
+	private async useChallenge(site: Site, purpose: Purpose, challenge: string, target = ""): Promise<boolean> {
 		let raw: Uint8Array;
 		try { raw = unb64url(challenge); } catch { return false; }
 		if (raw.length !== 57 || raw[24] !== PURPOSE[purpose]) return false;
 		const head = raw.slice(0, 25), now = Date.now();
-		if (!same(raw.slice(25), await this.mac(site, head))) return false;
+		if (!same(raw.slice(25), await this.mac(site, head, target))) return false;
 		const expires = Number(new DataView(head.buffer).getBigUint64(16));
 		if (expires < now) return false;
 		this.sql.exec("DELETE FROM used_challenges WHERE expires < ?", now);
@@ -370,23 +394,24 @@ export class Dashboard {
 		return response.id;
 	}
 
-	private async authenticationOptions(site: Site, purpose: Purpose) {
-		return generateAuthenticationOptions({ rpID: new URL(site.origin).hostname, challenge: await this.challenge(site, purpose), userVerification: "required" });
+	private async authenticationOptions(site: Site, purpose: Purpose, target = "") {
+		return generateAuthenticationOptions({ rpID: new URL(site.origin).hostname, challenge: await this.challenge(site, purpose, target), userVerification: "required" });
 	}
 
-	private async authenticate(site: Site, purpose: Purpose, response: AuthenticationResponseJSON): Promise<string | null> {
+	private async authenticate(site: Site, purpose: Purpose, response: AuthenticationResponseJSON, target = ""): Promise<string | null> {
 		try {
 			const row = this.sql.exec<Passkey>("SELECT * FROM passkeys WHERE id = ?", String(response?.id ?? "")).toArray()[0];
 			if (!row) return null;
 			const { verified, authenticationInfo } = await verifyAuthenticationResponse({
 				response,
-				expectedChallenge: (c) => this.useChallenge(site, purpose, c),
+				expectedChallenge: (c) => this.useChallenge(site, purpose, c, target),
 				expectedOrigin: site.origin,
 				expectedRPID: new URL(site.origin).hostname,
 				credential: { id: row.id, publicKey: new Uint8Array(row.public_key), counter: row.counter },
 				requireUserVerification: true,
 			});
 			if (!verified) return null;
+			if (target && !this.sql.exec("SELECT 1 FROM passkeys WHERE id = ? AND public_key = ?", row.id, row.public_key).toArray().length) return null;
 			this.sql.exec("UPDATE passkeys SET counter = ? WHERE id = ?", authenticationInfo.newCounter, row.id);
 			return row.id;
 		} catch {
@@ -413,7 +438,10 @@ export class Dashboard {
 	}
 
 	private async session(req: Request): Promise<{ passkey: string } | null> {
-		const hash = await this.cookieHash(req);
+		return this.currentSession(await this.cookieHash(req));
+	}
+
+	private currentSession(hash: Uint8Array | null): { passkey: string } | null {
 		if (!hash) return null;
 		return this.sql.exec<{ passkey: string }>(
 			"SELECT s.passkey AS passkey FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.hash = ? AND s.expires >= ?",

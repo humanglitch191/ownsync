@@ -783,6 +783,43 @@ async function snapshotVaultWithDb() {
 	return { v, tok, a, db: new DatabaseSync(join(directory, file)) };
 }
 
+test("device-token deletion still erases migrated and engine storage and closes connected devices", async () => {
+	const directory = join(dev.persistDir, "v3/do/ownsync-Vault");
+	const home = `http://localhost:${PORT}`;
+	for (const engine of [false, true]) {
+		const existing = new Set(readdirSync(directory));
+		const v = vault(), tok = token();
+		const peer = await connect(v + (engine ? "?engine=2" : ""), tok);
+		peer.send({ t: "fetch", from: 0 });
+		await peer.records();
+		const [file] = readdirSync(directory).filter(f => /^[0-9a-f]{64}\.sqlite$/.test(f) && !existing.has(f));
+		assert.ok(file);
+		const db = new DatabaseSync(join(directory, file));
+		try {
+			db.exec("PRAGMA busy_timeout = 5000");
+			db.exec(`INSERT INTO settings VALUES ('attachmentTable',1), ('cut:n:fixture',1);
+				INSERT INTO attachments(file,version,pathkey,record,deleted,seq) VALUES(zeroblob(16),zeroblob(32),zeroblob(32),x'aa',NULL,1);
+				INSERT INTO genesis_parts VALUES('staging',1,x'bb');`);
+			if (engine) db.exec(`INSERT INTO engine_chunks VALUES('chunk',x'cc',0);
+				INSERT INTO engine_snapshots VALUES('staged',0,1,1,NULL,NULL,0,0,x'dd',x'ee','[]',0);`);
+			// A device-token delete can still erase while its own authenticated connection is open.
+			const post = (body: Uint8Array) => fetch(`${home}/vault/${v}/delete`, { method: "POST", body });
+			assert.equal((await post(token())).status, 401);
+			assert.deepEqual(await (await post(tok)).json(), { deleted: true });
+			assert.equal(await peer.closed, CLOSE.deleted);
+			await fetch(`${home}/test-evict/${v}`, { method: "POST" });
+			assert.equal(await (await connect(v + (engine ? "?engine=2" : ""), tok)).closed, CLOSE.deleted);
+			const tables = ["attachments", "genesis_parts", "settings", ...(engine ? ["engine_chunks", "engine_snapshots"] : [])];
+			for (const table of tables) assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n, 0, table);
+			assert.equal((await post(tok)).status, 410);
+			assert.ok(!(await ownerOverview(home)).vaults.some(row => row.id === v));
+		} finally {
+			peer.ws.close();
+			db.close();
+		}
+	}
+});
+
 test("snapshot leases renew on accepted parts, and expired uploads must restart", async () => {
 	const { v, tok, a, db } = await snapshotVaultWithDb();
 	try {

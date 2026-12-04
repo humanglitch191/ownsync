@@ -462,12 +462,47 @@ const FAILED = "Couldn't save. Try again.";
 
 // A small yes/no before deleting; `go` throws when it didn't work.
 function confirmDialog(title, text, keep, yes, go) {
-	const dialog = h("dialog", { class: "card dlg" }, h("h3", {}, title), h("p", {}, text),
-		h("div", { class: "row end" }, h("button", { class: "btn", onclick: () => dialog.remove() }, keep),
-			h("button", { class: "btn danger", onclick: async (e) => { e.currentTarget.disabled = true; await go().finally(() => dialog.remove()); } }, yes)));
-	dialog.addEventListener("close", () => dialog.remove()); // Esc
+	const trigger = document.activeElement;
+	const cancel = h("button", { class: "btn", autofocus: true, onclick: () => dialog.close() }, keep);
+	const error = h("div", { role: "alert" });
+	const confirm = h("button", { class: "btn danger", onclick: async () => {
+		error.textContent = "";
+		confirm.disabled = cancel.disabled = true;
+		try {
+			await go();
+			dialog.close();
+		} catch (err) {
+			confirm.disabled = cancel.disabled = false;
+			confirm.focus();
+			error.replaceChildren(h("p", { class: "error" }, failure(err)));
+		}
+	} }, yes);
+	const dialog = h("dialog", { class: "card dlg", "aria-labelledby": "confirm-title", "aria-describedby": "confirm-detail" },
+		h("h3", { id: "confirm-title" }, title), h("p", { id: "confirm-detail" }, text),
+		error, h("div", { class: "row end" }, cancel, confirm));
+	dialog.addEventListener("cancel", (e) => { if (confirm.disabled) e.preventDefault(); });
+	dialog.addEventListener("close", () => {
+		dialog.remove();
+		if (trigger?.isConnected) trigger.focus();
+		else {
+			const heading = app.querySelector("h1");
+			heading?.setAttribute("tabindex", "-1");
+			heading?.focus();
+		}
+	});
 	document.body.append(dialog);
 	dialog.showModal();
+}
+
+function deleteVault(v) {
+	const path = `/api/vaults/${v.id}/delete`;
+	confirmDialog(`Delete ${vaultName(v)}?`,
+		"This permanently deletes this vault’s copy and backups from your Worker. Local files stay on your devices. Disconnect any syncing devices before deleting.",
+		"Cancel", "Delete vault", async () => {
+			const options = await api(`${path}/options`, {});
+			await api(path, { response: await usePasskey(options) });
+			await dashboard("vaults");
+		});
 }
 
 // Snapshots or history backup: an Off/On switch for every device of the vault (null: not chosen yet), what's kept,
@@ -666,7 +701,8 @@ const PAGES = {
 					title.addEventListener("click", () => rename(title, v.label, v.name || "e.g. Personal", `/api/vaults/${v.id}/label`));
 					return h("div", { class: "devrow" }, h("span", { class: "ic" }, svg(DISK, 16, 1.75)),
 						h("div", {}, title, h("div", { class: "meta" }, [plural(activeDevices(v).length, "device"), size(v.bytes), v.lastActivity ? `changed ${ago(v.lastActivity)}` : null].filter(Boolean).join(" · "))),
-						h("button", { class: "btn small", onclick: () => void dashboard("overview", v.id) }, "Open"));
+						h("div", { class: "state" }, h("button", { class: "btn small", onclick: () => void dashboard("overview", v.id) }, "Open"), " ",
+							h("button", { class: "btn small danger", "aria-label": `Delete vault ${vaultName(v)}`, onclick: () => deleteVault(v) }, "Delete vault")));
 				}) : h("div", { class: "empty" }, h("p", { class: "quiet" }, "No vaults yet. Press Connect another vault to connect your first."))),
 				connectPanel())];
 	},

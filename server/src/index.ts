@@ -259,8 +259,8 @@ export class Vault extends DurableObject<Env> {
 		if (this.frozen && !action && !moveReader) return Response.json({ error: "Move in progress" }, { status: 503 });
 		if (this.items && !action && req.headers.get("Upgrade") === "websocket" && !itemEngineOffered(req))
 			return new Response("Update needed", {status: 426});
-		// A move poll or a refused batch must not flush the meter into the reserved rows.
-		if (action === "move") this.count(1, 0, false);
+		// A move poll, refused batch, or deletion must not flush the meter into the reserved rows.
+		if (action === "move" || action === "delete") this.count(1, 0, false);
 		else this.count(1);
 		if (action) {
 			if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
@@ -320,6 +320,7 @@ export class Vault extends DurableObject<Env> {
 			}
 			if (action !== "delete") return new Response("not found", { status: 404 });
 			await this.erase();
+			if (this.name) await owner(this.env).vaultDeleted(this.name);
 			return Response.json({ deleted: true });
 		}
 		if (req.headers.get("Upgrade") !== "websocket") return Response.json({ error: "expected websocket" }, { status: 426, headers: { "X-Ownsync-Table": "1" } });
@@ -1487,19 +1488,41 @@ export class Vault extends DurableObject<Env> {
 		};
 	}
 
-	// Everything goes but a tombstone, so the vault can't be created again with an owner code and its devices
-	// are told it was deleted instead of being asked for one.
+	/** Owner RPC. Socket attachments carry authentication across hibernation. */
+	async deleteOffline(): Promise<{ deleted: true } | { error: string }> {
+		if (!this.deleted && this.token === null) return { error: "Vault storage could not be found." };
+		if (!this.deleted && this.ctx.getWebSockets().some((ws) =>
+			ws.readyState === WebSocket.OPEN && this.sessionOf(ws)?.token === this.token
+		)) return { error: "A device is connected. Disconnect it and try again." };
+		// Erase runs its SQL transaction before yielding, so a new hello cannot race the check.
+		await this.erase();
+		return { deleted: true };
+	}
+
+	// Keep the tombstone with the erase, so even a fresh owner code cannot recreate this vault.
 	private async erase(): Promise<void> {
-		if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='engine_heads'").toArray().length) for (const table of ["engine_versions", "engine_heads", "engine_snapshots", "engine_chunks"]) this.sql.exec(`DELETE FROM ${table}`);
-		for (const table of ["update_parts", "entries", "auth", "records", "recovery", "chunks", "history", "snapshot_parts", "snapshots", "removed_snapshots", "devices", "usage", "usage_days", "vault_name", "versions", "version_chunks", "lists", "settings", "attachments", "attachment_answers", "genesis_parts"]) this.sql.exec(`DELETE FROM ${table}`);
-		this.sql.exec("INSERT OR REPLACE INTO tombstone (id, at) VALUES (0, ?)", Date.now());
-		this.deleted = true;
-		this.token = null;
-		this.historyBytes = undefined;
-		this.head = 0;
-		this.usage = { day: today(), requests: 0, rows: 0, lastActivity: null };
-		for (const ws of this.ctx.getWebSockets()) ws.close(CLOSE.deleted, "this vault was deleted");
-		if (this.name) await owner(this.env).vaultDeleted(this.name);
+		if (!this.deleted) {
+			this.ctx.storage.transactionSync(() => {
+				// Includes move staging and rotation refs in the engine tables and settings.
+				if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='engine_heads'").toArray().length) {
+					for (const table of ["engine_versions", "engine_heads", "engine_snapshots", "engine_chunks"]) this.sql.exec(`DELETE FROM ${table}`);
+				}
+				for (const table of ["update_parts", "entries", "auth", "records", "recovery", "chunks", "history", "snapshot_parts", "snapshots", "removed_snapshots", "devices", "usage", "usage_days", "vault_name", "versions", "version_chunks", "lists", "settings", "attachments", "attachment_answers", "genesis_parts"]) this.sql.exec(`DELETE FROM ${table}`);
+				this.sql.exec("INSERT INTO tombstone (id, at) VALUES (0, ?)", Date.now());
+			});
+			this.deleted = true;
+			this.token = null;
+			this.frozen = false;
+			this.items = undefined;
+			this.historyBytes = undefined;
+			this.head = 0;
+			this.usage = { day: today(), requests: 0, rows: 0, lastActivity: null };
+			for (const ws of this.ctx.getWebSockets()) {
+				if (ws.readyState === WebSocket.OPEN) ws.close(CLOSE.deleted, "this vault was deleted");
+			}
+		}
+		// Older Workers could have scheduled a multipart alarm. Retry its cleanup after a lost reply.
+		await this.ctx.storage.deleteAlarm();
 	}
 
 	private write(query: string, ...args: unknown[]): void {
@@ -1622,6 +1645,7 @@ export class Owner extends DurableObject<Env> {
 			(id) => this.env.VAULT.get(this.env.VAULT.idFromName(id)),
 			() => this.mint(DASHBOARD_CODE_MS),
 			() => this.listVaults(),
+			(id) => this.vaultDeleted(id),
 		);
 		this.dashboard.deployed = Date.parse(env.CF_VERSION_METADATA?.timestamp ?? "") || null; // when this version went live
 	}
@@ -1690,10 +1714,12 @@ export class Owner extends DurableObject<Env> {
 		return used.reduce((total, n) => total + n, 0);
 	}
 
-	/** A vault was deleted from Obsidian: it leaves the dashboard. */
+	/** Remove dashboard entries after Vault has persisted deletion. */
 	vaultDeleted(vault: string): void {
-		this.sql.exec("DELETE FROM vaults WHERE id = ?", vault);
-		this.sql.exec("DELETE FROM device_labels WHERE vault = ?", vault);
+		this.ctx.storage.transactionSync(() => {
+			this.sql.exec("DELETE FROM vaults WHERE id = ?", vault);
+			this.sql.exec("DELETE FROM device_labels WHERE vault = ?", vault);
+		});
 	}
 
 	/** Whether `code` is a current owner code; if so a vault is being created with it. Each makes one vault. */
