@@ -38,9 +38,9 @@ test("a replacement session discovers the Worker inside the names throttle", asy
 	plugin["setSession"](first.value);
 	plugin["setStatus"]("synced");
 	await tick();
-	replies[0]!("0.2.14");
+	replies[0]!("0.2.13");
 	await tick();
-	assert.deepEqual(first.versions, ["0.2.14"]);
+	assert.deepEqual(first.versions, ["0.2.13"]);
 
 	plugin["setStatus"]("offline");
 	plugin["setStatus"]("synced");
@@ -53,9 +53,9 @@ test("a replacement session discovers the Worker inside the names throttle", asy
 	plugin["setStatus"]("synced");
 	await tick();
 	assert.equal(requests.mock.callCount(), 2, "replacement must discover the Worker even with an identical names report");
-	replies[1]!("0.2.14");
+	replies[1]!("0.2.13");
 	await tick();
-	assert.deepEqual(replacement.versions, ["0.2.14"]);
+	assert.deepEqual(replacement.versions, ["0.2.13"]);
 
 	plugin.settings.deviceName = "Renamed";
 	const pending = plugin.reportNames();
@@ -67,7 +67,7 @@ test("a replacement session discovers the Worker inside the names throttle", asy
 	assert.equal(requests.mock.callCount(), 4);
 	replies[2]!("9.0.0");
 	await pending;
-	assert.deepEqual(replacement.versions, ["0.2.14"], "reply from the old session was discarded");
+	assert.deepEqual(replacement.versions, ["0.2.13"], "reply from the old session was discarded");
 	replies[3]!();
 	await fresh;
 	assert.deepEqual(next.versions, [undefined]);

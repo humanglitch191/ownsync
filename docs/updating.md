@@ -18,21 +18,19 @@ Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, d
 
 **Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
 
-Update the Worker to 0.2.14 first. Then check which kind of vault you have before updating the plugin. If your vault still needs the attachment table migration, keep 0.2.6 on the device you'll use to finish it.
+Update the Worker to 0.2.13 first. Then check which kind of vault you have before updating the plugin. If your vault still needs the attachment table migration, keep 0.2.6 on the device you'll use to finish it.
 
-## Choose your vault's path in 0.2.14
-
-0.2.14 is the next public release. 0.2.13 was a local release candidate only.
+## Choose your vault's path in 0.2.13
 
 - **An engine vault**, already moved or created with 0.2.7 or newer, continues syncing. You can update the plugin normally through Obsidian's **Settings → Community plugins → Check for updates**.
 - **A legacy vault with its attachment table finished** can still read from the Worker. The Worker refuses ordinary legacy writes. Follow the move steps below.
-- **A legacy vault that still needs its attachment table** must finish that migration before it can move. The 0.2.14 Worker accepts the three frames needed for the migration. After updating the Worker, open the vault on a device still running 0.2.6 and let it finish the table migration. Ordinary legacy writes are refused during this process. Once the table is ready, follow the move steps below on that device.
+- **A legacy vault that still needs its attachment table** must finish that migration before it can move. The 0.2.13 Worker accepts the three frames needed for the migration. After updating the Worker, open the vault on a device still running 0.2.6 and let it finish the table migration. Ordinary legacy writes are refused during this process. Once the table is ready, follow the move steps below on that device.
 
 A legacy handshake can succeed before the Worker refuses a later frame, so a 0.2.6 device can **show offline while its edits are still on that device**. Keep the vault files and old plugin data on every device until that device finishes its own move and backup.
 
 ## Start the legacy vault move
 
-1. If you just finished the table migration, start on that device. Otherwise, choose the most up-to-date device with room for a backup. If the move needs an attachment the phone cannot open, use a computer. The Worker refuses ordinary 0.2.6 writes, so edits still on an old device stay there until it moves. On the chosen device, use Obsidian's **Settings → Community plugins → Check for updates** to install 0.2.14, then reopen the vault if needed.
+1. If you just finished the table migration, start on that device. Otherwise, choose the most up-to-date device with room for a backup. If the move needs an attachment the phone cannot open, use a computer. The Worker refuses ordinary 0.2.6 writes, so edits still on an old device stay there until it moves. On the chosen device, use Obsidian's **Settings → Community plugins → Check for updates** to install 0.2.13, then reopen the vault if needed.
 2. In **Move this vault**, press **Move this vault**. On desktop, choose a folder outside the vault. Ownsync makes a backup folder inside the location you choose. On a phone or tablet, look for the hidden `.ownsync-backup-<date>` folder at the root of the vault. Ownsync excludes it from sync. Keep the backup.
 3. Wait until Ownsync says **Vault moved.** Keep the vault open while the backup and final checks run. Avoid adding or removing devices while the move is being prepared. If the connection drops or you need to close Obsidian, reopen the vault and continue on the same device.
 

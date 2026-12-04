@@ -10,7 +10,7 @@ const backoff = (failures: number) => Math.min(100 * 2 ** failures, MAX_BACKOFF_
 
 // The first Worker release whose engine dispatch accepts the legacy `status` frame (the dashboard's device
 // list). An older one closes the whole socket on it, so it goes only to a Worker the names reply has shown.
-const STATUS_WORKER = "0.2.14";
+const STATUS_WORKER = "0.2.13";
 const takesStatus = (worker: string | undefined) =>
 	!!worker && /^\d+\.\d+\.\d+$/.test(worker) && worker.localeCompare(STATUS_WORKER, undefined, { numeric: true }) >= 0;
 

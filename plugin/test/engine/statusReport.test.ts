@@ -55,7 +55,7 @@ function rig(worker: () => string | undefined, version = "0.2.13-test mobile") {
 	return { link, sent, settle, done: () => { link.disconnect(); globalThis.WebSocket = Real; } };
 }
 
-for (const worker of ["0.2.14", "0.2.20"]) test(`reports its device after hello to a Worker that takes the frame (${worker})`, async t => {
+for (const worker of ["0.2.13", "0.2.20"]) test(`reports its device after hello to a Worker that takes the frame (${worker})`, async t => {
 	const { sent, settle, done } = rig(() => worker);
 	t.after(done);
 	assert.deepEqual(await settle(4), ["fetch", "hello", "status", "since"]);
@@ -66,7 +66,7 @@ for (const worker of ["0.2.14", "0.2.20"]) test(`reports its device after hello 
 	assert.equal(report.version, "0.2.13-test mobile");
 });
 
-for (const worker of [() => "0.2.13", () => undefined]) test("an older or unknown Worker never sees the frame", async t => {
+for (const worker of [() => "0.2.12", () => undefined]) test("an older or unknown Worker never sees the frame", async t => {
 	const { link, settle, done } = rig(worker);
 	t.after(done);
 	assert.deepEqual(await settle(3), ["fetch", "hello", "since"]);
@@ -103,7 +103,7 @@ test("VaultClient reports when the names reply arrives after hello, once per con
 		status() {}, problem(_i, e) { assert.fail(String(e)); },
 		workerVersion: () => worker,
 	};
-	const client = new VaultClient("http://fixture.invalid", keys, db, adapter, "display", new OpenBudget(100000), undefined, "0.2.14-test mobile");
+	const client = new VaultClient("http://fixture.invalid", keys, db, adapter, "display", new OpenBudget(100000), undefined, "0.2.13-test mobile");
 	t.after(async () => { client.disconnect(); globalThis.WebSocket = Real; await db.close(); });
 	const settle = async (frames: number) => {
 		for (let i = 0; i < 100 && sent.length < frames; i++) await new Promise(r => setTimeout(r, 1));
@@ -111,17 +111,17 @@ test("VaultClient reports when the names reply arrives after hello, once per con
 	};
 	client.connect();
 	assert.deepEqual(await settle(3), ["fetch", "hello", "since"]);
-	worker = "0.2.13";
+	worker = "0.2.12";
 	client.connection.reportStatus();
 	assert.equal(sent.length, 3);
-	worker = "0.2.14";
+	worker = "0.2.13";
 	client.connection.reportStatus();
 	client.connection.reportStatus();
 	assert.deepEqual(await settle(4), ["fetch", "hello", "since", "status"]);
 	const report = sent[3]!;
 	assert.equal(report.t, "status");
 	assert.deepEqual([...report.id], [...me.id.subarray(0, 4)]);
-	assert.deepEqual([report.conflicts, report.version], [0, "0.2.14-test mobile"]);
+	assert.deepEqual([report.conflicts, report.version], [0, "0.2.13-test mobile"]);
 	client.disconnect();
 	client.connection.reportStatus();
 	assert.equal(sent.length, 4);

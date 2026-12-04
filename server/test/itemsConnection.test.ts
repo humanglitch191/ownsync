@@ -134,7 +134,7 @@ test("admission, two devices, sealed operations, removal and the legacy gate", {
 test("an engine connection books its device for the dashboard right after hello", {timeout:30000}, async t => {
 	const setting = crypto.randomUUID(), keys = await fresh(setting), owner = Buffer.from(await claim(host), "hex");
 	const vault = Buffer.from(keys.vaultId).toString("hex");
-	const a = device(t, keys, owner, {version: "9.9.9-test mobile notes-only", worker: () => "0.2.14"});
+	const a = device(t, keys, owner, {version: "9.9.9-test mobile notes-only", worker: () => "0.2.13"});
 	await a.synced();
 	const short = Array.from(keys.me.id.subarray(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
 	let row: Awaited<ReturnType<typeof stats>>["devices"][number] | undefined;
