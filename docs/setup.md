@@ -101,6 +101,8 @@ Settings → Ownsync lists your vault's devices by name and short ID.
 - **Replace** the recovery key if someone may have seen the code.
 - **Recover from a recovery kit** in Ownsync setup on a new device with your recovery kit. Recovery removes the other devices from the vault; pair them again afterwards if you still have them.
 
+Recovery setup in the current plugin requires a vault already on the sync engine, including a legacy vault after its move. If you see “this recovery code doesn't open the vault,” the kit's code did not unlock the sealed recovery key for that vault ID. This check happens before any move.
+
 Use **History** for earlier versions, **Recently deleted** for deleted files and **Vault snapshots** for snapshots that were enabled for this vault. Restoring a version sends a new change through sync.
 
 ## Good to know
