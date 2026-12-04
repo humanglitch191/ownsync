@@ -274,10 +274,26 @@ export class VaultClient {
         checkPath(path);
         // The creation placement becomes durable the moment retry() lands; the
         // mark must already be there, inside the chain, before that mutation.
+        // Enrollment can also defer or fail before any durable work exists (the
+        // host catches the deferral), so the chain's end runs the same
+        // mark-or-retire predicate as the settle point and the answer tail: a
+        // creation that left no durable work releases its mark instead of
+        // leaving the generated id orphaned for the gated sweeps.
         await this.serialize(item,async()=>{
             this.touchedItems.add(item);
-            const local=await this.open({...this.initial(item,inc,kind),path});
-            await local.retry({path,deleted:false});
+            try{
+                const local=await this.open({...this.initial(item,inc,kind),path});
+                await local.retry({path,deleted:false});
+            }finally{
+                const session=this.localFor(item);
+                const local=session===undefined?undefined:await session.catch(()=>undefined);
+                if(!local)this.touchedItems.delete(item);
+                else{
+                    const after=await local.state().catch(()=>undefined);
+                    if(after && !this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
+                        this.touchedItems.delete(item);
+                }
+            }
         });
         await this.flush(item);
         return item;

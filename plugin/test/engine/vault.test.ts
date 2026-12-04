@@ -1678,3 +1678,40 @@ test("a replayed mismatched refusal head never re-notifies",async t=>{
     assert.equal(problems.length,noticed);
     assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
 });
+
+test('a deferred enrollment releases its mark and leaves no durable work',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const problems:string[]=[];
+    let attached=0;
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        // session.ts's enrollment bind: the editor and the disk file disagree,
+        // so the enrollment defers and the host catches it.
+        async attach(h){
+            attached++;
+            return {disk:undefined,adapter:{sample:()=>({value:'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(){return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge'),
+                bind:()=>{throw Error('Enrollment deferred')},
+                unbind:()=>{}};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const puts:{op:string}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op});return true};
+    await assert.rejects(v.create('deferred.md','note'),/Enrollment deferred/);
+    assert.equal(attached,1);
+    assert.equal((await db.keys('item/')).length,0,'the deferral left no durable row');
+    assert.equal(v['touchedItems'].size,0,'the creation chain releases the orphan mark');
+    // The settle pass confirms it: no phantom item is swept or published.
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled();
+    assert.equal(puts.length,0);
+    assert.equal(v['touchedItems'].size,0);
+    assert.deepEqual(problems,[]);
+});
