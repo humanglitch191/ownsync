@@ -485,8 +485,16 @@ export class VaultClient {
         const pendingKeys=await this.db.keys(inbox);
         const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
         const ids=new Set(inboxItems);
-        const rows=new Map(localKeys.map(key=>[JSON.parse(key.slice(5))[1] as string,key]));
-        for(const item of rows.keys())ids.add(item);
+        // One item id can hold several stored incarnations. Keep every row so the
+        // first pass can open and reconcile each — pending work can hide in any
+        // of them, not just the incarnation opened last.
+        const rows=new Map<string,string[]>();
+        for(const key of localKeys){
+            const item=JSON.parse(key.slice(5))[1] as string;
+            const list=rows.get(item);
+            if(list)list.push(key);
+            else{rows.set(item,[key]);ids.add(item)}
+        }
         if(this.status==="synced"){
             for(const key of await this.db.keys(this.prefix+"snapshot/")){
                 const id=key.slice(key.lastIndexOf("/")+1);
@@ -499,23 +507,35 @@ export class VaultClient {
         // the pre-publish state is already durable, so pending items get their
         // mark before anything inside the publish can fail — a failed publish
         // leaves the mark behind, and later gated sweeps resume the item.
-        // Mirror the retire predicate, one state read per item, so after any
-        // first pass the marks are exactly the items with durable pending work
-        // — in-session or loaded from disk, inbox rows included. The settle's
+        // Every stored incarnation runs the predicate — the sessions map keys
+        // by item/incarnation, so an item-id route that resolved to a clean
+        // second row must not hide the first row's pending attempt — and the
+        // id then resolves to whichever incarnation has pending work, so the
+        // gated sweeps publish it. One state read per incarnation; the settle's
         // retirement visit below re-checks the items that were already marked
         // before this pass.
         const reconcile=async(item:string)=>{
-            const local=await this.localFor(item);
-            if(!local)return;
-            const after=await local.state();
-            if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
+            let pending:string|undefined;
+            const visit=async(inc:string)=>{
+                const local=await this.sessions.get(item+"/"+inc);
+                if(!local)return;
+                const after=await local.state();
+                if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
+                    pending=inc;
+            };
+            for(const key of rows.get(item)??[])await visit(String(JSON.parse(key.slice(5))[2]));
+            const open=this.current.get(item);
+            if(open!==undefined && !(rows.get(item)??[]).some(key=>String(JSON.parse(key.slice(5))[2])===open.slice(item.length+1)))
+                await visit(open.slice(item.length+1));
+            if(pending!==undefined){
                 this.touchedItems.add(item);
-            else this.touchedItems.delete(item);
+                this.current.set(item,item+"/"+pending);
+            }else this.touchedItems.delete(item);
         };
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
             if(await this.sizePaused(item))return;
             if(inboxItems.has(item)){
-                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                for(const key of rows.get(item)??[])await this.storedItem(item,key);
                 await this.drain(item);
                 if(full)await reconcile(item);
                 await this.publish(item);
@@ -525,7 +545,7 @@ export class VaultClient {
             // offline edits flush there; later passes trust that any mutation goes
             // through a marking path, flush() included.
             if(full){
-                if(rows.has(item))await this.storedItem(item,rows.get(item));
+                for(const key of rows.get(item)??[])await this.storedItem(item,key);
                 await reconcile(item);
                 await this.publish(item);
                 return;
@@ -534,22 +554,17 @@ export class VaultClient {
         }));
         if(full){
             this.settledOnce=true;
-            // The settle point retires per item, inside each item's own chain —
-            // the same conditional predicate as the answer tail. Items whose
-            // full-pass work is fully consumed drop their marks; items with
-            // durable pending work (an offline or daily-limit attempt that could
-            // not dispatch, a held replacement, an unreported disk save) keep
-            // them so gated sweeps resume them. Mutations queued after these
-            // actions land later in the same chain and re-mark, so the order
-            // is safe. Marks made after this snapshot are left for later sweeps.
+            // The settle point reconciles per item, inside each item's own chain —
+            // the same conditional predicate as the answer tail and the first pass.
+            // Items whose full-pass work is fully consumed drop their marks; items
+            // with durable pending work (an offline or daily-limit attempt that could
+            // not dispatch, a held replacement, an unreported disk save, or a second
+            // incarnation's attempt) keep them so gated sweeps resume them.
+            // Mutations queued after these actions land later in the same chain and
+            // re-mark, so the order is safe. Marks made after this snapshot are left
+            // for later sweeps.
             for(const item of [...this.touchedItems])
-                this.observe(item,this.serialize(item,async()=>{
-                    const local=await this.storedItem(item);
-                    if(!local)return;
-                    const after=await local.state();
-                    if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
-                        this.touchedItems.delete(item);
-                }));
+                this.observe(item,this.serialize(item,()=>reconcile(item)));
         }
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}

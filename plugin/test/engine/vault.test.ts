@@ -1523,3 +1523,73 @@ test('a transient publish failure on the first pass strands no durable attempt',
     assert.equal(await local.enqueue(),undefined);
     assert.deepEqual(problems,['Error: Transient startup failure']);
 });
+
+test('a second incarnation of one item id does not hide the first pending edit',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    // The host view is per incarnation: one item id, two rows, two files.
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            const text=disk.get(h.incarnation)??'';
+            return {disk:text,adapter:{sample:()=>({value:text,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    const seed=async(inc:string,path:string,content:string)=>{
+        const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+        disk.set(inc,content);
+        await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+            adapter:{sample:()=>({value:disk.get(inc)!,generation:0,diskGeneration:0}),prepare(){},
+                install(q:{target:unknown}){disk.set(inc,String(q.target));return 'installed' as const},
+                alternatePath:()=>base.path!},
+            merge:()=>assert.fail('unexpected merge')},content);
+        return base;
+    };
+    // Incarnation A: a settled row carrying a persisted pending attempt (an
+    // unacknowledged offline edit, the way a dropped acknowledgement leaves it).
+    const baseA=await seed(incA,'a.md','A text');
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.ok(stored);
+    const op=id();
+    const attempt={put:{op,item,inc:incA,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[],
+        head:{...stored.base,op,rev:stored.base.rev+1,content:'A pending edit'}},
+        mine:'A pending edit',sending:true};
+    await db.update<State<Opened,Value>,void>(rowA,s=>({put:{...s!,disk:'A pending edit',mine:'A pending edit',attempts:[attempt]},result:undefined}));
+    disk.set(incA,'A pending edit');
+    // Incarnation B: a clean second row for the SAME item id, sorted after A so
+    // startup's last-opened session (the item-id route) resolves to B.
+    await seed(incB,'b.md','B text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,1,'the hidden incarnation sends its pending edit within the normal sweep');
+    assert.equal(puts[0]!.op,op,'the put is the stored attempt, not a new one');
+    // Without an acknowledgement the gated sweeps re-send the SAME attempt.
+    await sweep();await sweep();
+    assert.ok(puts.every(p=>p.op===op),'no sweep invents a new operation');
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incA,
+        'the item id resolves to the incarnation with pending work');
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    const sent=puts.length;
+    await sweep();
+    assert.equal(puts.length,sent,'an acknowledged attempt is never re-sent');
+    const rowB='item/'+JSON.stringify([v.codec.vault,item,incB]);
+    const afterB=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowB,s=>({result:s}));
+    assert.equal(afterB!.base.incarnation,incB);
+    assert.equal(afterB!.attempts,undefined,'B keeps its settled state untouched');
+    assert.deepEqual(problems,[]);
+});
