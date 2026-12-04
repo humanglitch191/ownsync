@@ -104,6 +104,8 @@ export class VaultClient {
     // engine entry point is flush(), so without marking there a reconnect would
     // skip their persisted pending attempts.
     private touchedItems=new Set<string>();
+    // A failed startup open leaves its durable rows eligible beyond the full pass.
+    private unopenedItems=new Set<string>();
     private settledOnce=false;
     private generation=0;
     private status:Status="offline";
@@ -150,6 +152,8 @@ export class VaultClient {
                 // Re-fetch queued heads as well: the previous delivery may have been damaged.
                 for(const key of await db.keys(this.prefix+"in/")){
                     const [item,position]=key.slice((this.prefix+"in/").length).split("/");
+                    const frame=await db.update<Head,Head|undefined>(key,v=>({result:v}));
+                    if(!frame || await this.releaseNoticed(frame,key))continue;
                     if(!await this.sizePaused(item!))seq=Math.min(seq,Number(position)-1);
                 }
                 return seq;
@@ -276,16 +280,35 @@ export class VaultClient {
         checkPath(path);
         // The creation placement becomes durable the moment retry() lands; the
         // mark must already be there, inside the chain, before that mutation.
+        // Enrollment can also defer or fail before any durable work exists (the
+        // host catches the deferral), so the chain's end runs the same
+        // mark-or-retire predicate as the settle point and the answer tail: a
+        // creation that left no durable work releases its mark instead of
+        // leaving the generated id orphaned for the gated sweeps.
         await this.serialize(item,async()=>{
             this.touchedItems.add(item);
-            const local=await this.open({...this.initial(item,inc,kind),path});
-            await local.retry({path,deleted:false});
+            try{
+                const local=await this.open({...this.initial(item,inc,kind),path});
+                await local.retry({path,deleted:false});
+            }finally{
+                const session=this.localFor(item);
+                const local=session===undefined?undefined:await session.catch(()=>undefined);
+                if(!local)this.touchedItems.delete(item);
+                else{
+                    const after=await local.state().catch(()=>undefined);
+                    if(after && !this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
+                        this.touchedItems.delete(item);
+                }
+            }
         });
         await this.flush(item);
         return item;
     }
+    private storedKeys(item:string){
+        return this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+',');
+    }
     private async storedState(item:string,key?:string){
-        key??=(await this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+','))[0];
+        key??=(await this.storedKeys(item))[0];
         if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
     }
     async itemKind(item:string){return (await this.storedState(item))?.base.kind}
@@ -487,71 +510,101 @@ export class VaultClient {
         const pendingKeys=await this.db.keys(inbox);
         const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
         const ids=new Set(inboxItems);
-        const rows=new Map(localKeys.map(key=>[JSON.parse(key.slice(5))[1] as string,key]));
-        for(const item of rows.keys())ids.add(item);
+        // One item id can hold several stored incarnations. Keep every row so the
+        // first pass can open and reconcile each — pending work can hide in any
+        // of them, not just the incarnation opened last.
+        const rows=new Map<string,string[]>();
+        for(const key of localKeys){
+            const item=JSON.parse(key.slice(5))[1] as string;
+            const list=rows.get(item);
+            if(list)list.push(key);
+            else{rows.set(item,[key]);ids.add(item)}
+        }
         if(this.status==="synced"){
             for(const key of await this.db.keys(this.prefix+"snapshot/")){
                 const id=key.slice(key.lastIndexOf("/")+1);
                 this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
             }
         }
-        // First-pass reconciliation: durable work loaded from disk starts
-        // unmarked, and a daily-limit publish exits at the status guard before
-        // the preparation site. Mirror the retire predicate, one state read per
-        // item, so after any first pass the marks are exactly the items with
-        // durable pending work — in-session or loaded from disk, inbox rows
-        // included. The settle's retirement visit below re-checks the items
-        // that were already marked before this pass.
-        const reconcile=async(item:string)=>{
-            const local=await this.localFor(item);
-            if(!local)return;
-            const after=await local.state();
-            if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
-                this.touchedItems.add(item);
-            else this.touchedItems.delete(item);
-        };
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
+            const inbox=inboxItems.has(item);
+            const reopen=full || this.unopenedItems.has(item);
+            if(!inbox && !reopen && !this.touchedItems.has(item))return;
             if(await this.sizePaused(item))return;
-            if(inboxItems.has(item)){
-                if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.drain(item);await this.publish(item);
-                if(full)await reconcile(item);
-                return;
+            const keys=rows.get(item)??[];
+            if(reopen || inbox){
+                this.unopenedItems.delete(item);
+                for(const key of keys){
+                    const previous=this.current.get(item);
+                    try{await this.storedItem(item,key)}
+                    catch(error){
+                        this.unopenedItems.add(item);
+                        const current=this.current.get(item);
+                        if(current!==undefined && !this.sessions.has(current) &&
+                            previous!==undefined && this.sessions.has(previous))this.current.set(item,previous);
+                        if(error instanceof TooLarge)await this.pauseSize(item);
+                        else this.adapter.problem(item,error);
+                    }
+                }
             }
-            // The first pass after startup is full by design — persisted pending
-            // offline edits flush there; later passes trust that any mutation goes
-            // through a marking path, flush() included.
-            if(full){
-                if(rows.has(item))await this.storedItem(item,rows.get(item));
-                await this.publish(item);
-                await reconcile(item);
-                return;
+            if(inbox)await this.drain(item);
+            // Mark durable work before publish can fail. Later sweeps only check
+            // sibling rows for IDs that already have a reason to run.
+            if(reopen || keys.length>1){
+                const key=await this.reconcilePending(item,keys);
+                if(key!==undefined)this.current.set(item,key);
             }
-            if(this.touchedItems.has(item))await this.publish(item);
+            await this.publish(item);
         }));
         if(full){
             this.settledOnce=true;
-            // The settle point retires per item, inside each item's own chain —
-            // the same conditional predicate as the answer tail. Items whose
-            // full-pass work is fully consumed drop their marks; items with
-            // durable pending work (an offline or daily-limit attempt that could
-            // not dispatch, a held replacement, an unreported disk save) keep
-            // them so gated sweeps resume them. Mutations queued after these
-            // actions land later in the same chain and re-mark, so the order
-            // is safe. Marks made after this snapshot are left for later sweeps.
+            // The settle point reconciles per item, inside each item's own chain —
+            // the same conditional predicate as the answer tail and the first pass.
+            // Items whose full-pass work is fully consumed drop their marks; items
+            // with durable pending work (an offline or daily-limit attempt that could
+            // not dispatch, a held replacement, an unreported disk save, or a second
+            // incarnation's attempt) keep them so gated sweeps resume them.
+            // Mutations queued after these actions land later in the same chain and
+            // re-mark, so the order is safe. Marks made after this snapshot are left
+            // for later sweeps.
             for(const item of [...this.touchedItems])
                 this.observe(item,this.serialize(item,async()=>{
-                    const local=await this.storedItem(item);
-                    if(!local)return;
-                    const after=await local.state();
-                    if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
-                        this.touchedItems.delete(item);
+                    const key=await this.reconcilePending(item,rows.get(item)??[]);
+                    if(key!==undefined)this.current.set(item,key);
                 }));
         }
+    }
+    // Run inside the item's chain. The shared mark belongs to every incarnation,
+    // including one that has yet to open successfully.
+    private async reconcilePending(item:string,rows:string[]){
+        const flight=this.inflight.get(item);
+        if(flight){
+            this.touchedItems.add(item);
+            return flight.key;
+        }
+        const keys=new Set(rows.map(row=>item+"/"+String(JSON.parse(row.slice(5))[2])));
+        const current=this.current.get(item);
+        if(current!==undefined)keys.add(current);
+        let pending:string|undefined,attempt:string|undefined;
+        for(const key of keys){
+            const local=await this.sessions.get(key);
+            if(!local)continue;
+            const state=await local.state();
+            if(state.attempts?.length)attempt=key;
+            else if(state.placement || state.intent || state.dirty)pending=key;
+        }
+        const next=attempt??pending;
+        if(next!==undefined || this.unopenedItems.has(item))this.touchedItems.add(item);
+        else this.touchedItems.delete(item);
+        return next;
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
         if(f.t==="item"){
+            if(await this.wasNoticed(f)){
+                await this.releaseDelivery(f,this.inbox(f));
+                return;
+            }
             await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
             this.failed.delete(f.item);
             if(this.status==="synced" || this.status==="daily limit")
@@ -570,6 +623,16 @@ export class VaultClient {
                 const local=await this.sessions.get(flight[1]!.key);
                 // A session deleted mid-flight took its attempt with it: nothing to apply.
                 if(!local)return;
+                const head=f.t==="refused"?f.head:null;
+                if(head && head.item!==item)throw Error("Wrong refusal item");
+                const other=!!head && head.inc!==(await local.state()).base.incarnation;
+                // A same-incarnation head we cannot apply leaves the put in
+                // flight, as an opening failure does. Keep its durable attempt.
+                if(head && !other && await this.wasNoticed(head)){
+                    await this.releaseDelivery(head,this.inbox(head));
+                    return;
+                }
+                let revisionUnavailable=false;
                 await this.codec.allowance.delivery(async owner=>{
                     if(f.t==="ok"){
                         const attempt=(await local.state()).attempts?.find(a=>a.put.op===f.op);
@@ -580,22 +643,24 @@ export class VaultClient {
                         }else await local.receive({kind:"ok",op:f.op,rev:f.rev},()=>{if(attempt)this.codec.checkLive(attempt.put.epoch)});
                     }
                     else {
-                        if(f.head && f.head.item!==item)throw Error("Wrong refusal item");
                         // A head from another incarnation of this item id can never apply to
                         // this session: keep it for review like an undeliverable delivery —
                         // never a silent drop, and never an inbox row that retries forever.
                         // Any future frame type that stores heads must repeat this guard.
-                        const other=!!f.head && f.head.inc!==(await local.state()).base.incarnation;
                         if(other && f.head){
-                            const quarantined=await this.countQuarantine(item,f.head);
-                            this.adapter.problem(item,quarantined?
-                                Error("A delivery for this item could not be applied; it is kept for review in Ownsync"):
-                                new MismatchedHeader());
+                            // Three states, one record: a still-counting mismatch reports the
+                            // honest failure; a newly-quarantined one gives its single notice; an
+                            // already-noticed replay never re-notifies.
+                            const kept=await this.countQuarantine(f.head);
+                            if(kept==="quarantined")
+                                this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
+                            else if(kept==="counting")this.adapter.problem(item,new MismatchedHeader());
                         }else if(f.head){
                             // The cursor alone cannot recover the head nested in this reply.
                             await this.db.update(this.inbox(f.head),()=>({put:f.head,result:undefined}));
                         }
                         const h=f.head && !other ? await this.openCurrent(f.head,0,n=>this.chunk(n),owner):null;
+                        revisionUnavailable=f.reason==="rev" && !h;
                         if(h){
                             this.codec.retainOpened(owner,h);
                             await this.verifyCopies(local,h,owner);this.codec.checkOpened(h)
@@ -610,23 +675,18 @@ export class VaultClient {
                     }
                 });
                 if(this.inflight.get(item)?.op===f.op)this.inflight.delete(item);
+                const published=this.current.get(item);
                 await this.publish(item);
-                // Retire only when nothing is pending after the answer and its
-                // follow-up publish — the same fields waitingReason reads. An
-                // answer that leaves work (a refusal keeping the attempt, a
-                // blocked item, a put still in flight, or one merely prepared
-                // and undispatched) keeps its mark so gated sweeps resume it.
-                // The check runs after the publish because the ok-advance
-                // projects a fresh intent that only that publish consumes.
-                // Ordering rule: every touchedItems mutation — add and delete —
-                // happens inside a per-item serialize action, so marks and
-                // retires are totally ordered by the chain: a queued mutation's
-                // mark lands after a running answer's retire, never before it.
-                // Marks are reconciled with state at the answer tail, at the
-                // settle point, and at the first pass's completion alike.
-                const after=await local.state();
-                if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
-                    this.touchedItems.delete(item);
+                const rows=await this.storedKeys(item);
+                const next=await this.reconcilePending(item,rows);
+                // Route durable follow-up work without changing the host's
+                // current incarnation. A headless revision refusal leaves the
+                // answered attempt waiting for catch-up, with no new work to send.
+                if(!this.inflight.has(item) && next!==undefined && next!==published &&
+                    !(next===flight[1].key && revisionUnavailable)){
+                    await this.publish(item,true,next);
+                    await this.reconcilePending(item,rows);
+                }
             }));
             return;
         }
@@ -729,7 +789,7 @@ export class VaultClient {
             let frame:Head|undefined;
             try{
                 frame=await this.db.update<Head,Head|undefined>(key,v=>({result:v}));
-                if(!frame)continue;
+                if(!frame || await this.releaseNoticed(frame,key))continue;
                 const packet=frame;
                 const local=await this.codec.allowance.delivery(async owner=>{
                     const h=await this.openCurrent(packet,0,n=>this.chunk(n),owner);
@@ -752,26 +812,29 @@ export class VaultClient {
                 if(flying?.key===item+"/"+packet.inc && flying.op!==(await local.enqueue())?.op)this.inflight.delete(item);
             }catch(e){
                 if(e instanceof TooLarge){await this.pauseSize(item);break}
-                let quarantined=false;
+                let state:"counting"|"quarantined"|"noticed"="counting";
                 if(e instanceof MissingOpening)this.waitForList(true);
                 else{
                     // "A delivery that cannot be applied after three honest connection cycles quarantines
                     // once: sealed head kept locally, Worker retention keeps it re-fetchable, cursor
                     // advances, one notice — never a silent skip." Quarantine-class failures are only
                     // InvalidPath and the incarnation-mismatch error of item.ts check(); everything
-                    // else keeps today's retention behavior.
+                    // else keeps today's retention behavior. A replay of an already-quarantined
+                    // delivery releases its inbox row immediately — the record is already kept and
+                    // noticed, and a replayed delivery must not re-pin the cursor.
                     if(frame && (e instanceof InvalidPath || e instanceof MismatchedHeader))
-                        quarantined=await this.countQuarantine(item,frame);
-                    if(quarantined){
-                        await this.db.update(key,()=>({remove:true,result:undefined}));
-                        this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
+                        state=await this.countQuarantine(frame);
+                    if(frame && state!=="counting"){
+                        await this.releaseDelivery(frame,key);
+                        if(state==="quarantined")
+                            this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
                     }
                     else{
                         this.failed.add(item);
                         this.adapter.problem(item,e);
                     }
                 }
-                if(frame && !quarantined)unprocessed.push({key,inc:frame.inc,rev:frame.rev});
+                if(frame && state==="counting")unprocessed.push({key,inc:frame.inc,rev:frame.rev});
             }
         }
         if(this.waitingForList && pending.length && (unprocessed.length<pending.length || this.failed.has(item))){
@@ -784,22 +847,52 @@ export class VaultClient {
         }
         return pending.length===0;
     }
+    private quarantineKey(frame:Head){return this.prefix+"unreadable/"+frame.item+"/"+frame.seq}
+    private sameDelivery(a:Head,b:Head){
+        return a.item===b.item && a.seq===b.seq && a.inc===b.inc && a.rev===b.rev && a.op===b.op &&
+            a.epoch===b.epoch && a.path===b.path && a.deleted===b.deleted && a.at===b.at &&
+            a.chunks.length===b.chunks.length && a.chunks.every((chunk,i)=>chunk===b.chunks[i]) &&
+            a.head.length===b.head.length && a.head.every((byte,i)=>byte===b.head[i]);
+    }
+    private async wasNoticed(frame:Head){
+        const record=await VaultClient.readQuarantined(this.db,this.quarantineKey(frame));
+        return !!record && record.failures<0 && this.sameDelivery(record.head,frame);
+    }
+    private async releaseNoticed(frame:Head,key:string){
+        return await this.wasNoticed(frame) && await this.releaseDelivery(frame,key);
+    }
+    private releaseDelivery(frame:Head,key:string){
+        return this.db.update<Head,boolean>(key,current=>{
+            if(!current)return {result:true};
+            return this.sameDelivery(current,frame)?{remove:true,result:true}:{result:false};
+        });
+    }
     private static readonly QUARANTINE_AFTER=3;
     // Read-or-create the quarantine record, then count one honest connection cycle
     // (this.generation increments on every reconnect; same-cycle retries do not
-    // double-count). At the threshold the record is kept as the noticed marker and
-    // the caller releases the inbox row.
-    private async countQuarantine(item:string,frame:Head):Promise<boolean>{
-        const key=this.prefix+"unreadable/"+item+"/"+frame.seq;
+    // double-count). The answer names the state this failure leaves the delivery
+    // in, and the caller treats each state differently:
+    //   "counting"    — retained for the next honest cycle;
+    //   "quarantined" — this failure crossed the threshold: the record is kept
+    //                   as the noticed marker and the caller releases the inbox
+    //                   row together with its one notice;
+    //   "noticed"     — the record already shows a quarantined, noticed
+    //                   delivery: the caller releases the inbox row immediately
+    //                   on receipt; a replayed delivery must not re-pin the
+    //                   cursor or re-notify.
+    private async countQuarantine(frame:Head):Promise<"counting"|"quarantined"|"noticed">{
+        const key=this.quarantineKey(frame);
         const record=await VaultClient.readQuarantined(this.db,key,frame);
-        if(record.failures<0)return false; // already quarantined and noticed: no recount, no second notice
-        if(record.lastGeneration===this.generation)return false;
+        // Preserve the kept copy if conflicting data reuses the same slot.
+        if(!this.sameDelivery(record.head,frame))return "counting";
+        if(record.failures<0)return "noticed";
+        if(record.lastGeneration===this.generation)return "counting";
         record.lastGeneration=this.generation;
         record.failures++;
         const quarantined=record.failures>=VaultClient.QUARANTINE_AFTER;
         if(quarantined)record.failures=-1;
         await this.db.update<Quarantined,void>(key,()=>({put:record,result:undefined}));
-        return quarantined;
+        return quarantined?"quarantined":"counting";
     }
     // A legacy record predating the count is a bare wire Head: one honest cycle
     // already burned, so it parses as failures=1 and needs two more cycles.
@@ -829,8 +922,13 @@ export class VaultClient {
     }
     async dropQuarantined(item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
-        // The inbox row is already gone at quarantine time; this releases only the kept copy.
-        await this.db.update(this.prefix+"unreadable/"+itemPart(item)+"/"+seq,()=>({remove:true,result:undefined}));
+        item=itemPart(item);
+        // The kept copy goes, and a still-live inbox row for the same delivery
+        // goes with it — the same key derivation the quarantine release uses —
+        // so a dropped delivery can neither re-pin the cursor nor, on its next
+        // honest cycle, recreate the entry.
+        await this.db.update(this.prefix+"unreadable/"+item+"/"+seq,()=>({remove:true,result:undefined}));
+        await this.db.update(this.prefix+"in/"+item+"/"+seq.toString().padStart(16,"0"),()=>({remove:true,result:undefined}));
     }
     private static async keptHead(db:ClientDatabase,prefix:string,item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
@@ -879,9 +977,9 @@ export class VaultClient {
             }
         });
     }
-    private async publish(item:string,recheckUnchanged=true):Promise<void> {
+    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item)):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
-        const local=await this.localFor(item); if(!local)return;
+        const local=key===undefined?undefined:await this.sessions.get(key); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
         if(rev!==undefined && this.connection.canWrite(this.keys.epoch) && (this.status==="synced" || this.status==="daily limit")){
             const generation=this.generation;
@@ -905,7 +1003,7 @@ export class VaultClient {
         if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
             this.sessions.delete(item+"/"+state.base.incarnation);
             if(checked.kind==="no-room")this.noRoom.add(item);
-            await this.storedItem(item);
+            await this.storedItem(item,'item/'+JSON.stringify([this.codec.vault,item,state.base.incarnation]));
             this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
             return;
         }
@@ -916,7 +1014,7 @@ export class VaultClient {
             // Dispatch has consumed the failed verification. Recheck the recovered no-op once.
             const before=intent.sample, live=local.sample();
             if(live.generation===before.generation && live.diskGeneration===before.diskGeneration && live.value===before.value)
-                return this.publish(item,false);
+                return this.publish(item,false,key);
         }
         await local.finish();
         await this.adapter.presented?.(item,local);
@@ -925,7 +1023,7 @@ export class VaultClient {
             ref.stage && (await this.db.keys(this.prefix+"chunk/"+ref.stage+"/")).length))await this.attachmentWritten(item,ref);
         await local.freeze();
         if(rev===undefined && (await local.state()).placement?.fetchRevision!==undefined &&
-            (this.status==="synced" || this.status==="daily limit"))return this.publish(item);
+            (this.status==="synced" || this.status==="daily limit"))return this.publish(item,true,key);
         if(this.status!=="synced" || this.inflight.has(item) || this.blocked.has(item))return;
         let p=await local.enqueue();
         if(p && p.epoch!==this.keys.epoch){

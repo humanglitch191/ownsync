@@ -1489,3 +1489,393 @@ test('a fresh client marks a drained inbox item whose attempt survives the first
     assert.equal(b['touchedItems'].has(item),false);
     assert.deepEqual(problems,[]);
 });
+
+test('a transient publish failure on the first pass strands no durable attempt',async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const item=id(),inc=id();
+    // One durable offline edit, loaded from disk by a fresh client.
+    await seedNote(client(),db,texts,item,inc,'strand.md','saved text','saved text typed offline before the failure');
+    const v=client();
+    t.after(async()=>{v.disconnect();await db.close()});
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    // One transient startup failure: the first publish's prepare() fails ONCE.
+    const real=LocalItem.prototype.prepare;
+    let failing=true;
+    t.mock.method(LocalItem.prototype,'prepare',function(this:LocalItem<Opened,Value>){
+        if(failing){failing=false;throw Error('Transient startup failure')}
+        return real.call(this);
+    });
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,0);
+    assert.deepEqual(problems,['Error: Transient startup failure']);
+    const local=await v.item(item);
+    assert.ok(await local.enqueue(),'the durable attempt survives the failed publish');
+    // Normal operation restored: the next sync pass must send the put.
+    await sweep();
+    assert.equal(puts.length,1,'the next pass publishes the durable attempt');
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await local.enqueue(),undefined);
+    assert.deepEqual(problems,['Error: Transient startup failure']);
+});
+
+async function pendingSiblings(t:import('node:test').TestContext){
+    const {db,texts,problems,adapter,client}=gateRig();
+    const v=client(),item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    t.after(async()=>{v.disconnect();await db.close()});
+    const disk=new Map([[incA,'A pending edit'],[incB,'B pending edit']]);
+    const attach=adapter.attach.bind(adapter);
+    adapter.attach=async(h,...args)=>{
+        const parts=await attach(h,...args);
+        return {...parts,disk:disk.get(h.incarnation),adapter:{...parts.adapter,
+            sample:()=>({value:disk.get(h.incarnation)!,generation:0,diskGeneration:0}),
+            install(q){disk.set(h.incarnation,String(q.target));return 'installed'}}};
+    };
+    const seed=async(inc:string,path:string,content:string)=>{
+        await seedNote(v,db,texts,item,inc,path,content,disk.get(inc)!);
+        const row=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(
+            'item/'+JSON.stringify([v.codec.vault,item,inc]),s=>({result:s}));
+        return row!.attempts![0]!.put.op;
+    };
+    const opA=await seed(incA,'a.md','A text'),opB=await seed(incB,'b.md','B text');
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    const answer=async(op:string)=>{await v['receive']({t:'ok',op,rev:2});await v.settled()};
+    return {v,item,incA,incB,opA,opB,adapter,disk,problems,sweep,answer};
+}
+
+test('a first-pass attach failure leaves that incarnation eligible without stopping its sibling',async t=>{
+    const {v,item,incA,opA,opB,adapter,problems,sweep,answer}=await pendingSiblings(t);
+    const attach=adapter.attach.bind(adapter);
+    let failed=false;
+    adapter.attach=async(h,...args)=>{
+        if(h.incarnation===incA && !failed){failed=true;throw Error('Transient attach failure')}
+        return attach(h,...args);
+    };
+    const puts:string[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push(f.op);return true};
+    await sweep();
+    assert.equal(v['settledOnce'],true);
+    assert.deepEqual(puts,[opB],'the sibling sends even though the first row failed to attach');
+    await answer(opB);
+    await sweep();
+    assert.deepEqual(puts,[opB,opA],'the gated sweep retries the failed incarnation');
+    await answer(opA);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,['Error: Transient attach failure']);
+});
+
+test('an answer routes to a pending sibling and keeps its mark when dispatch fails',async t=>{
+    const {v,item,opA,opB,problems,sweep,answer}=await pendingSiblings(t);
+    const puts:string[]=[];
+    let refuseSibling=true;
+    v.connection.send=f=>{
+        if(f.t!=='put')return true;
+        puts.push(f.op);
+        return f.op!==opA || !refuseSibling;
+    };
+    await sweep();
+    assert.deepEqual(puts,[opB]);
+    await answer(opB);
+    assert.deepEqual(puts,[opB,opA],'the answer tail tries to dispatch the sibling');
+    assert.equal(v['touchedItems'].has(item),true,'the sibling still needs to send');
+    refuseSibling=false;
+    await sweep();
+    assert.deepEqual(puts,[opB,opA,opA],'the gated sweep retries the same sibling operation');
+    await answer(opA);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a sibling path refusal publishes its follow-up without changing the host route',async t=>{
+    const {v,item,incA,incB,opA,opB,disk,problems,sweep,answer}=await pendingSiblings(t);
+    const puts:{op:string;inc:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,inc:f.inc,expect:f.expect});return true};
+    await sweep();
+    await answer(opB);
+    assert.deepEqual(puts,[{op:opB,inc:incB,expect:1},{op:opA,inc:incA,expect:1}]);
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB);
+    await v['receive']({t:'refused',op:opA,reason:'path',head:null});
+    await v.settled();
+    assert.equal(puts.length,3,'the answered sibling sends its follow-up without a reconnect');
+    const follow=puts[2]!;
+    assert.equal(follow.inc,incA);
+    assert.equal(follow.expect,1);
+    assert.notEqual(follow.op,opA);
+    const a=await v['localFor'](item,incA);
+    assert.equal((await a!.state()).attempts?.find(attempt=>attempt.put.op===follow.op)?.put.head.content,'A pending edit');
+    await answer(follow.op);
+    assert.equal((await a!.state()).base.content,'A pending edit');
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB);
+    assert.deepEqual(disk,new Map([[incA,'A pending edit'],[incB,'B pending edit']]));
+    assert.deepEqual(problems,[]);
+});
+
+test('a second incarnation of one item id does not hide the first pending edit',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    // The host view is per incarnation: one item id, two rows, two files.
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            const text=disk.get(h.incarnation)??'';
+            return {disk:text,adapter:{sample:()=>({value:text,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    const seed=async(inc:string,path:string,content:string)=>{
+        const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+        disk.set(inc,content);
+        await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+            adapter:{sample:()=>({value:disk.get(inc)!,generation:0,diskGeneration:0}),prepare(){},
+                install(q:{target:unknown}){disk.set(inc,String(q.target));return 'installed' as const},
+                alternatePath:()=>base.path!},
+            merge:()=>assert.fail('unexpected merge')},content);
+        return base;
+    };
+    // Incarnation A: a settled row carrying a persisted pending attempt (an
+    // unacknowledged offline edit, the way a dropped acknowledgement leaves it).
+    const baseA=await seed(incA,'a.md','A text');
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.ok(stored);
+    const op=id();
+    const attempt={put:{op,item,inc:incA,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[],
+        head:{...stored.base,op,rev:stored.base.rev+1,content:'A pending edit'}},
+        mine:'A pending edit',sending:true};
+    await db.update<State<Opened,Value>,void>(rowA,s=>({put:{...s!,disk:'A pending edit',mine:'A pending edit',attempts:[attempt]},result:undefined}));
+    disk.set(incA,'A pending edit');
+    // Incarnation B: a clean second row for the SAME item id, sorted after A so
+    // startup's last-opened session (the item-id route) resolves to B.
+    await seed(incB,'b.md','B text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    await v.openKnown();
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,1,'the hidden incarnation sends its pending edit within the normal sweep');
+    assert.equal(puts[0]!.op,op,'the put is the stored attempt, not a new one');
+    // Without an acknowledgement the gated sweeps re-send the SAME attempt.
+    await sweep();await sweep();
+    assert.ok(puts.every(p=>p.op===op),'no sweep invents a new operation');
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incA,
+        'the item id resolves to the incarnation with pending work');
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    const sent=puts.length;
+    await sweep();
+    assert.equal(puts.length,sent,'an acknowledged attempt is never re-sent');
+    const rowB='item/'+JSON.stringify([v.codec.vault,item,incB]);
+    const afterB=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowB,s=>({result:s}));
+    assert.equal(afterB!.base.incarnation,incB);
+    assert.equal(afterB!.attempts,undefined,'B keeps its settled state untouched');
+    assert.deepEqual(problems,[]);
+});
+
+for(const route of ["receipt","restart"] as const)
+test("a noticed replay with MissingOpening keeps the cursor released on "+route,async t=>{
+    const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
+    t.after(()=>db.close());
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    for(let cycle=0;cycle<3;cycle++){
+        v["changeStatus"]("connecting");await v["drain"](item);
+    }
+    const inbox=()=>db.keys(v["prefix"]+"in/");
+    const [record]=await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/");
+    assert.equal(record!.failures,-1);
+    assert.deepEqual(await inbox(),[]);
+    const reader=route==="restart"?client(10000):v;
+    const open=t.mock.method(reader.codec,"openLive",async()=>{throw new MissingOpening()});
+    if(route==="receipt")await reader["receive"](frame);
+    else await db.update(reader["inbox"](frame),()=>({put:frame,result:undefined}));
+    if(route==="receipt")assert.deepEqual(await inbox(),[]);
+    const sink=reader.connection["sink"];
+    await sink.checkpoint(frame.seq);
+    assert.equal(await sink.cursor(),frame.seq,"the noticed replay cannot clamp the cursor");
+    assert.deepEqual(await inbox(),[]);
+    if(route==="restart")await db.update(reader["inbox"](frame),()=>({put:frame,result:undefined}));
+    await reader["drain"](item);
+    assert.deepEqual(await inbox(),[]);
+    assert.equal(open.mock.callCount(),0);
+    assert.equal(reader["waitingForList"],false);
+    assert.equal(problems.filter(p=>p.includes("kept for review")).length,1);
+    assert.equal(problems.length,3);
+    assert.deepEqual(await db.entries(reader["prefix"]+"unreadable/"+item+"/"),[record]);
+    if(route==="receipt"){
+        // The same slot alone cannot prove that the sealed delivery is identical.
+        const different={...frame,head:Uint8Array.of(4,5,6)};
+        await reader["receive"](different);
+        await reader["receive"](frame);
+        await reader["drain"](item);
+        assert.equal(open.mock.callCount(),1);
+        assert.equal(await sink.cursor(),frame.seq-1);
+        assert.equal(reader["waitingForList"],true);
+        assert.deepEqual(await db.entries(reader["prefix"]+"unreadable/"+item+"/"),[record]);
+    }
+});
+
+test("dropping a quarantine record releases its live inbox row too",async()=>{
+    const {client,db}=rig(),v=client(10000),item=id(),frame=poison(item);
+    let attempts=0;
+    v.codec.openLive=async()=>{attempts++;throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    await v["drain"](item); // the first failure: counting, the inbox row retained
+    assert.equal((await db.keys(v["prefix"]+"in/")).length,1);
+    assert.equal((await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/")).length,1);
+    await v.dropQuarantined(item,frame.seq);
+    // Drop clears both stores: the kept copy AND the live inbox row that would
+    // otherwise re-pin the cursor and recreate the entry on the next cycle.
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    await v["changeStatus"]("connecting");
+    await v["drain"](item);
+    assert.equal(attempts,1);
+    assert.deepEqual(await db.keys(v["prefix"]+"unreadable/"),[]);
+    await db.close();
+});
+
+for(const matching of [false,true])
+test("a noticed refusal head never re-opens or re-notifies (matching incarnation: "+matching+")",async t=>{
+    const {db,texts,problems,client}=gateRig();
+    const v=client();
+    t.after(async()=>{void db.close()});
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    await seedNote(v,db,texts,item,incA,"a.md","A text","A pending edit");
+    await v.item(item); // open A's session; the item id resolves to A.
+    // Quarantine the (item, seq) slot through the drain path: three honest cycles.
+    const frame={...poison(item,7),inc:matching?incA:incB};
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
+    await v["receive"](frame);
+    await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    await v["changeStatus"]("connecting");await v["drain"](item);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+    const noticed=problems.length; // two honest failures plus the one quarantine notice
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    const op=stored!.attempts![0]!.put.op;
+    v["inflight"].set(item,{op,key:item+"/"+incA});
+    const open=t.mock.method(v.codec,"openLive",async()=>{throw new MissingOpening()});
+    await v["receive"]({t:"refused",op,reason:"rev",head:frame});
+    await v.settled();
+    assert.equal(problems.length,noticed);
+    assert.equal(open.mock.callCount(),0);
+    assert.equal((await (await v.item(item)).enqueue())?.op,op);
+    assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
+});
+
+test('a deferred enrollment releases its mark and leaves no durable work',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const problems:string[]=[];
+    let attached=0;
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        // session.ts's enrollment bind: the editor and the disk file disagree,
+        // so the enrollment defers and the host catches it.
+        async attach(h){
+            attached++;
+            return {disk:undefined,adapter:{sample:()=>({value:'',generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(){return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge'),
+                bind:()=>{throw Error('Enrollment deferred')},
+                unbind:()=>{}};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const puts:{op:string}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op});return true};
+    await assert.rejects(v.create('deferred.md','note'),/Enrollment deferred/);
+    assert.equal(attached,1);
+    assert.equal((await db.keys('item/')).length,0,'the deferral left no durable row');
+    assert.equal(v['touchedItems'].size,0,'the creation chain releases the orphan mark');
+    // The settle pass confirms it: no phantom item is swept or published.
+    const passes=t.mock.method(v,'syncPass');
+    v['changeStatus']('connecting');
+    v['changeStatus']('synced');
+    await passes.mock.calls[0]!.result;
+    await v.settled();
+    assert.equal(puts.length,0);
+    assert.equal(v['touchedItems'].size,0);
+    assert.deepEqual(problems,[]);
+});
+
+test('a transient open failure in the first pass strands no durable attempt',async t=>{
+    const key=randomBytes(32);
+    const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;
+    const db=new GateDatabase(id());
+    const disk=new Map<string,string>(),problems:string[]=[];
+    const item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    let attachFails=true;
+    const adapter:VaultAdapter={status(){},problem(_,e){problems.push(String(e))},
+        async attach(h){
+            // One transient attachment failure for A's incarnation, then normal.
+            if(h.incarnation===incA && attachFails){attachFails=false;throw Error('Transient attachment failure')}
+            const text=disk.get(h.incarnation)??'';
+            return {disk:text,adapter:{sample:()=>({value:text,generation:0,diskGeneration:0}),
+                prepare(){},alternatePath:()=>h.path!,
+                install(q){disk.set(h.incarnation,String(q.target));return 'installed' as const}},
+                merge:()=>assert.fail('unexpected merge')};
+        }};
+    const v=new VaultClient('',keys,db,adapter,'gate',new OpenBudget(100000));
+    t.after(async()=>{v.disconnect();await db.close()});
+    const seed=async(inc:string,path:string,content:string)=>{
+        const base:Opened={...v['initial'](item,inc,'note'),deleted:false,path,rev:1,op:id(),content};
+        disk.set(inc,content);
+        await LocalItem.open(db,{device:'gate',initialBase:base,link:v['link'],
+            adapter:{sample:()=>({value:disk.get(inc)!,generation:0,diskGeneration:0}),prepare(){},
+                install(q:{target:unknown}){disk.set(inc,String(q.target));return 'installed' as const},
+                alternatePath:()=>base.path!},
+            merge:()=>assert.fail('unexpected merge')},content);
+        return base;
+    };
+    // A's row carries a persisted pending attempt; B's row is clean.
+    const baseA=await seed(incA,'a.md','A text');
+    const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
+    const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
+    assert.ok(stored);
+    const op=id();
+    const attempt={put:{op,item,inc:incA,epoch:0,expect:stored.base.rev,path:stored.base.path,deleted:false,
+        hold:false,keep:[],release:[],chunks:[],
+        head:{...stored.base,op,rev:stored.base.rev+1,content:'A pending edit'}},
+        mine:'A pending edit',sending:true};
+    await db.update<State<Opened,Value>,void>(rowA,s=>({put:{...s!,disk:'A pending edit',mine:'A pending edit',attempts:[attempt]},result:undefined}));
+    disk.set(incA,'A pending edit');
+    await seed(incB,'b.md','B text');
+    const puts:{op:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,expect:f.expect});return true};
+    // No openKnown: the first pass itself opens the stored rows, and A's open fails once.
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    await sweep();
+    assert.equal(puts.length,0);
+    assert.deepEqual(problems,['Error: Transient attachment failure']);
+    assert.equal(v['touchedItems'].has(item),true,
+        'the failed open still reconciles the durable attempt from its row');
+    // Normal operation: the next sweep opens A and publishes its attempt.
+    await sweep();
+    assert.equal(puts.length,1,'the retry opens the failed incarnation and sends');
+    assert.equal(puts[0]!.op,op);
+    await v['receive']({t:'ok',op:puts[0]!.op,rev:puts[0]!.expect+1});
+    await v.settled();
+    assert.equal(await (await v.item(item)).enqueue(),undefined);
+    assert.deepEqual(problems,['Error: Transient attachment failure']);
+});
