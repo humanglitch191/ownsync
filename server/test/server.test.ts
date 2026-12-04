@@ -236,14 +236,19 @@ test("a seeded snapshot entry reaches the devices behind it, and not those past 
 	const a = await connect(v, tok);
 	await a.catchUp(0);
 	a.ws.close();
+	await a.closed;
 	const [file] = readdirSync(directory).filter((file) => /^[0-9a-f]{64}\.sqlite$/.test(file) && !existing.has(file));
 	assert.ok(file);
 	const db = new DatabaseSync(join(directory, file));
-	const insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, ?, ?)");
-	insert.run(2, doc(2), 0, bytes("b1"));
-	insert.run(4, doc(1), 1, bytes("A-upto-3")); // the snapshot: it replaced doc 1's older entries
-	insert.run(5, doc(1), 0, bytes("a3"));
-	db.close();
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		const insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, ?, ?)");
+		insert.run(2, doc(2), 0, bytes("b1"));
+		insert.run(4, doc(1), 1, bytes("A-upto-3")); // the snapshot: it replaced doc 1's older entries
+		insert.run(5, doc(1), 0, bytes("a3"));
+	} finally {
+		db.close();
+	}
 	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
 	const fresh = await connect(v, tok);
 	assert.deepEqual(await fresh.catchUp(0), { got: ["2:2:u:b1", "4:1:S:A-upto-3", "5:1:u:a3"], head: 5, pages: 1 });
@@ -266,12 +271,18 @@ test("catch-up comes in pages and still delivers everything in order", async () 
 	const a = await connect(v, tok);
 	await a.catchUp(0);
 	a.ws.close();
+	await a.closed;
 	const [file] = readdirSync(directory).filter((file) => /^[0-9a-f]{64}\.sqlite$/.test(file) && !existing.has(file));
 	assert.ok(file, "the local Worker created a new SQLite database for this vault");
+	const N = 950;
 	const db = new DatabaseSync(join(directory, file));
-	const N = 950, insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, 0, ?)");
-	for (let i = 1; i <= N; i++) insert.run(i, doc(i % 7), bytes(`e${i}`));
-	db.close();
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		const insert = db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (?, ?, 0, ?)");
+		for (let i = 1; i <= N; i++) insert.run(i, doc(i % 7), bytes(`e${i}`));
+	} finally {
+		db.close();
+	}
 	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
 	const b = await connect(v, tok);
 	const { got, head, pages } = await b.catchUp(0);
