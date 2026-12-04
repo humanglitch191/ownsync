@@ -14,7 +14,8 @@ export class InventorySocket {
     private closed=false;
     private constructor(private socket:WebSocket,private budget:OpenBudget){
         socket.binaryType="arraybuffer";
-        socket.onmessage=e=>{
+        socket.onmessage=(e:MessageEvent<unknown>)=>{
+            if(!(e.data instanceof ArrayBuffer)){this.close();return}
             const bytes=new Uint8Array(e.data);
             this.queued+=bytes.length;
             if(this.queued>budget.bytes){this.close();return}

@@ -395,7 +395,7 @@ export class Item<B extends Header, C> {
             else if (reply.reason === 'epoch' && p.epoch !== this.link.epoch()) attempt.sending = false;
             // A capacity refusal, and a revision refusal without the current head, stay pending:
             // the connection retries them after its reset, a reconnect re-reads or resends them.
-            else if (reply.reason === 'full' || reply.reason === 'rev' && !reply.head) { }
+            else if (reply.reason === 'full' || reply.reason === 'rev' && !reply.head) return;
             else attempt.sending = false; // A contradictory answer with no matching branch: never resend blindly; the next prepare() re-decides.
         });
     }

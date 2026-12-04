@@ -33,7 +33,7 @@ type Keys = Pick<VaultKeys, "vaultId" | "epoch" | "keyFor" | "state">;
 type Coordinates = Pick<Head,"item"|"inc"|"op"|"rev"|"path"|"deleted"|"epoch">;
 const text = new TextEncoder(), utf8 = new TextDecoder("utf-8", {fatal:true,ignoreBOM:true});
 const json = (v: unknown) => text.encode(JSON.stringify(v));
-function parse(v: Uint8Array) {
+function parse(v: Uint8Array): unknown {
     try { return JSON.parse(utf8.decode(v)); }
     catch { throw Error("Invalid sealed document format"); }
 }
@@ -54,7 +54,7 @@ export function checkPath(path: unknown): asserts path is string {
     const detail = typeof path === "string" ? ": " + path.slice(0, 300) + (path.length > 300 ? "…" : "") : "";
     throw new InvalidPath("Invalid vault path" + detail);
 }
-function checkNames(names: unknown, count:number): asserts names is string[] {
+export function checkNames(names: unknown, count:number): asserts names is string[] {
     if(!Array.isArray(names) || names.length!==count)throw Error("Incomplete snapshot names");
     for(const name of names)checkPath(name);
 }
@@ -115,7 +115,7 @@ class AuthenticationFailure extends Error {constructor(){super("Ciphertext authe
 
 const id = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
 const tag = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
-const nat = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const nat = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const empty = (kind: string): Value => kind === "note" ? "" : {hash:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",size:0,chunks:[]};
 function assemblyBytes(ref:Attachment){
     const piece=Math.min(ref.size,pieceSize(ref));
@@ -129,13 +129,14 @@ function validRef(v: unknown): v is Attachment {
     return tag(a.hash) && nat(a.size) && a.size <= FILE_BYTES && Array.isArray(a.chunks) &&
         (a.legacy === undefined || validLegacy(a.legacy)) && a.chunks.length === Math.ceil(a.size / pieceSize(a)) && a.chunks.every(tag);
 }
-function validHead(h: Opened, recoverContent=false) {
-    if(h && h.path!==null && !recoverContent)checkPath(h.path);
-    if(h && h.version!==1)throw Error("Unknown item format");
+function validHead(value: unknown, recoverContent=false): asserts value is Opened {
+    const h = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+    if(value && h?.path!==null && !recoverContent)checkPath(h?.path);
+    if(value && h?.version!==1)throw Error("Unknown item format");
     if (!h || !id(h.vault) || !id(h.item) || !id(h.incarnation) || !id(h.op) ||
-        (h.deletedFrom !== undefined && (!h.deleted || !nat(h.deletedFrom) || h.deletedFrom >= h.rev)) ||
+        (h.deletedFrom !== undefined && (!h.deleted || !nat(h.deletedFrom) || !nat(h.rev) || h.deletedFrom >= h.rev)) ||
         !nat(h.epoch) || !nat(h.rev) || h.version !== 1 || typeof h.deleted !== "boolean" ||
-        (h.path !== null && typeof h.path !== "string") || !["attachment","note"].includes(h.kind) ||
+        (h.path !== null && typeof h.path !== "string") || (h.kind !== "attachment" && h.kind !== "note") ||
         !h.last || typeof h.last !== "object" || Array.isArray(h.last) ||
         !Object.entries(h.last).every(([k,v]) => id(k) && id(v)) ||
         !(h.deleted ? h.content === null : h.kind === "note" ? typeof h.content === "string" : validRef(h.content)))
@@ -175,7 +176,7 @@ export class ItemSeal {
         const aad = json(["ownsync/engine",1,purpose,this.vault,epoch,...fields]);
         return P.concat(nonce,await P.sealAead(key,nonce,bytes,aad));
     }
-    private async decrypt(purpose: string, epoch: number, fields: unknown[], bytes: Uint8Array, limit: number) {
+    private async decrypt(purpose: string, epoch: number, fields: unknown[], bytes: Uint8Array, limit: number): Promise<Uint8Array> {
         if (bytes.length < 28 || bytes.length > MAX_ENVELOPE) throw Error("Invalid sealed length");
         const aad = json(["ownsync/engine",1,purpose,this.vault,epoch,...fields]);
         if(bytes.length-28>limit)throw new TooLarge();
@@ -243,7 +244,7 @@ export class ItemSeal {
             if(!bytes && scratch?.fetch){
                 const epoch=confirmed?.epoch ?? await scratch.epoch?.(ref);
                 if(ref.legacy)bytes=await openLegacyChunk(this.keys,ref.legacy,i,name,length,await scratch.fetch(name));
-                else if(epoch!==undefined)bytes=await this.download(confirmed?.names[i] ?? name,epoch,scratch.fetch,length);
+                else if(epoch!==undefined)bytes=await this.download(confirmed?.names[i] ?? name,epoch,scratch.fetch.bind(scratch),length);
             }
             if(!bytes || bytes.length!==length)throw Error("Missing attachment data");
             all.set(bytes,offset);offset+=bytes.length;
@@ -371,9 +372,10 @@ export class ItemSeal {
         if (body[0] === 1) {
             const manifest = parse(body.subarray(1));
             if (!Array.isArray(manifest) || manifest.length!==2) throw Error("Invalid chunk manifest");
-            const [pieces,length] = manifest;
+            const pieces: unknown = manifest[0], length: unknown = manifest[1];
+            if (typeof length!=="number") throw new TooLarge();
             this.allowance.check(length);
-            if (!nat(length) || !length || pieces!==Math.ceil(length/P.PART_SIZE) || pieces>c.chunks.length)
+            if (!length || typeof pieces!=="number" || pieces!==Math.ceil(length/P.PART_SIZE) || pieces>c.chunks.length)
                 throw Error("Invalid manifest length");
             this.allowance.check(Math.max(length*3,length+Math.min(length,P.PART_SIZE)+body.length));
             const raw = new Uint8Array(length);
@@ -387,7 +389,7 @@ export class ItemSeal {
         } else if (body[0] === 0) body=body.subarray(1);
         else throw Error("Unknown item representation");
         this.allowance.check(body.length*3); // plain bytes and their decoded UTF-16 representation
-        const h: Opened = parse(body);
+        const h = parse(body);
         validHead(h,recoverContent);
         if(!recoverContent && !slot && !h.deleted && h.path===null)throw new InvalidPath("Missing live path");
         if (h.vault!==this.vault || h.kind!==kind || h.item!==c.item || h.incarnation!==c.inc ||
@@ -454,8 +456,9 @@ export class ItemSeal {
         if (raw[0]===0 && !s.chunks.length){this.allowance.check(retained+raw.length*3+96*s.refs.length);const names=parse(raw.subarray(1));checkNames(names,s.refs.length);return names}
         if(raw[0]!==1)throw Error("Unknown snapshot format");
         const n=parse(raw.subarray(1));
+        if (!nat(n)) throw Error("Invalid snapshot manifest");
         this.allowance.check(retained+n*3+Math.min(n,P.PART_SIZE)+96*s.refs.length);
-        if (raw[0]!==1 || !nat(n) || !n || s.chunks.length!==Math.ceil(n/P.PART_SIZE)) throw Error("Invalid snapshot manifest");
+        if (!n || s.chunks.length!==Math.ceil(n/P.PART_SIZE)) throw Error("Invalid snapshot manifest");
         const out=new Uint8Array(n);
         for (const [i,name] of s.chunks.entries()) {
             const expected=Math.min(P.PART_SIZE,n-i*P.PART_SIZE), part=await this.download(name,s.epoch,fetch,expected);

@@ -160,8 +160,10 @@ export async function boundedBody(req: Request, limit: number): Promise<Uint8Arr
 	const parts: Uint8Array[] = [];
 	let length = 0;
 	while (length <= limit) {
-		const { done, value } = await reader.read();
-		if (done) break;
+		const result: ReadableStreamReadResult<unknown> = await reader.read();
+		if (result.done) break;
+		const { value } = result;
+		if (!(value instanceof Uint8Array)) throw TypeError("Invalid request body bytes");
 		const part = value.subarray(0, limit + 1 - length);
 		parts.push(part);
 		length += part.length;

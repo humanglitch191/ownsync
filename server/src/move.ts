@@ -12,17 +12,46 @@ type Note = Value & {
 	item: string; inc: string; op: string; path: string; seq: number; deleted: boolean; deletedAt?: number; cut: string;
 	parts?: string[]; recent?: Value & { at: number; op: string; path: string }
 };
-export interface MoveRequest {
-	op: string; generation: number; holder: string; membership: number; epoch: number; batch: number;
-	docs: number; files: number; clean: boolean; members: Member[]; notes?: Note[]; count: number;
-	pieces?: { id: string; sealed: string }[]; parts?: { id: string; sealed: string }[]; parent?: string; digest?: string; remove?: string[]; id: string; after: string; proof: string;
-}
+export interface MoveRequest extends Record<string, unknown> { op: string }
 export class MoveError extends Error { }
 function check(ok: unknown, message: string): asserts ok { if (!ok) throw new MoveError(message); }
-const id = (s: unknown) => typeof s === "string" && /^[a-f0-9]{32}$/.test(s);
-const tag = (s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
-const uint = (n: number) => Number.isSafeInteger(n) && n >= 0;
-function blob(s: string) {
+const id = (s: unknown): s is string => typeof s === "string" && /^[a-f0-9]{32}$/.test(s);
+const tag = (s: unknown): s is string => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+const uint = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+function position(value: unknown): value is Position {
+	return !!value && typeof value === "object" &&
+		"docs" in value && uint(value.docs) && "files" in value && uint(value.files) &&
+		"membership" in value && uint(value.membership);
+}
+function member(value: unknown): value is Member {
+	return !!value && typeof value === "object" &&
+		"id" in value && typeof value.id === "string" && "proof" in value && typeof value.proof === "string" &&
+		"grant" in value && typeof value.grant === "string";
+}
+function phase(value: unknown): value is Phase {
+	return value === "idle" || value === "stage" || value === "frozen" ||
+		value === "waiting" || value === "cancelled" || value === "finished";
+}
+function object(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object";
+}
+function strings(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((entry: unknown) => typeof entry === "string");
+}
+function sealedPiece(value: unknown): value is {id: string; sealed: string} {
+	return object(value) && typeof value.id === "string" && typeof value.sealed === "string";
+}
+function moveNote(value: unknown): value is Note {
+	if (!object(value)) return false;
+	const {item, inc, op, path, seq, deleted, cut, sealed, chunks, deletedAt, parts, recent} = value;
+	return typeof item === "string" && typeof inc === "string" && typeof op === "string" &&
+		typeof path === "string" && typeof seq === "number" && typeof deleted === "boolean" &&
+		typeof cut === "string" && typeof sealed === "string" && strings(chunks) &&
+		(deletedAt === undefined || typeof deletedAt === "number") && (parts === undefined || strings(parts)) &&
+		(recent === undefined || object(recent) && typeof recent.at === "number" && typeof recent.op === "string" &&
+			typeof recent.path === "string" && typeof recent.sealed === "string" && strings(recent.chunks));
+}
+function blob(s: unknown) {
 	check(typeof s === "string" && s.length, "sealed bytes");
 	let raw: string;
 	try { raw = atob(s); } catch { throw new MoveError("sealed bytes"); }
@@ -42,7 +71,17 @@ export class VaultMove {
 	private get sql() { return this.storage.sql; }
 	state(): State {
 		const row = this.sql.exec<{ value: string }>("SELECT value FROM settings WHERE key='engineMove'").toArray()[0];
-		return row ? JSON.parse(row.value) : initial();
+		if (!row) return initial();
+		const value: unknown = JSON.parse(row.value);
+		check(value && typeof value === "object" && "phase" in value && phase(value.phase) &&
+			"generation" in value && uint(value.generation) && "holder" in value && typeof value.holder === "string" &&
+			"membership" in value && uint(value.membership) && "epoch" in value && uint(value.epoch) &&
+			"next" in value && uint(value.next) && "tip" in value && typeof value.tip === "string" &&
+			"members" in value && Array.isArray(value.members) && value.members.every(member), "stored move state");
+		const {phase: stage, generation, holder, membership, epoch, next, tip, members} = value;
+		const cut = "cut" in value ? value.cut : undefined;
+		check(cut === undefined || position(cut), "stored move cut");
+		return {phase:stage, generation, holder, membership, epoch, next, tip, members, ...(cut ? {cut} : {})};
 	}
 	private save(s: State) {
 		return this.sql.exec("INSERT INTO settings VALUES('engineMove',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(s)).rowsWritten;
@@ -55,7 +94,7 @@ export class VaultMove {
 			return this.save(s);
 		});
 	}
-	status(holder?: string) {
+	status(holder?: unknown) {
 		const s = this.state();
 		return { generation: s.generation, phase: s.phase, batch: s.next, tip: s.tip, mine: !!s.holder && s.holder === holder, cut: s.cut, waiting: s.members.map(m => ({ id: m.id, grant: m.grant })) };
 	}
@@ -68,7 +107,7 @@ export class VaultMove {
 			check(s.generation === r.generation, "generation");
 			if (r.op === "claim") {
 				check(s.phase === "idle" && matches && r.clean === true && tag(r.holder) && uint(r.epoch), "claim");
-				check(Array.isArray(r.members) && r.members.every(m => tag(m.proof) && id(m.id) && blob(m.grant)) &&
+				check(Array.isArray(r.members) && r.members.every(member) && r.members.every(m => tag(m.proof) && id(m.id) && blob(m.grant)) &&
 					new Set(r.members.map(m => m.id)).size === r.members.length && new Set(r.members.map(m => m.proof)).size === r.members.length, "members");
 				// First claim installs four tables and their indexes. Workerd charges twelve
 				// schema rows, two for settings(key,value), and two for the usage meter.
@@ -110,14 +149,14 @@ export class VaultMove {
 				if (r.op === "stage") {
 					this.stage(r, s.epoch, available - (s.phase === "frozen" ? 5 : 0), exec);
 					check(tag(r.digest), "batch digest");
-					s.next++; s.tip = r.digest!;
+					s.next++; s.tip = r.digest;
 				} else if (r.op === "freeze") {
 					check(s.phase === "stage" && uint(r.docs) && r.docs <= pos.docs && uint(r.files) && r.files <= pos.files && r.membership === pos.membership, "position");
 					// One state update now and five rows to publish the generation afterwards.
 					check(available >= 6, "daily reserve");
 					s.phase = "frozen"; s.cut = pos;
 				} else if (r.op === "publish") {
-					check(s.phase === "frozen" && matches && r.docs === s.cut?.docs && r.files === s.cut.files &&
+					check(s.phase === "frozen" && matches && s.cut && r.docs === s.cut.docs && r.files === s.cut.files &&
 						r.membership === s.cut.membership && r.clean === true, "position");
 					check(available >= 5, "daily reserve");
 					check(this.sql.exec<{ n: number }>("SELECT count(*) n FROM engine_heads").one().n === r.count, "inventory");
@@ -135,6 +174,7 @@ export class VaultMove {
 	private stage(r: MoveRequest, epoch: number, available: number, exec: Write) {
 		const notes = r.notes ?? [], parts = r.parts ?? [], pieces = r.pieces ?? [], remove = r.remove ?? [];
 		check(Array.isArray(notes) && Array.isArray(parts) && Array.isArray(remove) && Array.isArray(pieces) && notes.length + parts.length + pieces.length + remove.length <= MAX_MARK, "batch");
+		check(notes.every(moveNote) && parts.every(sealedPiece) && pieces.every(sealedPiece) && remove.every(id), "batch entries");
 		check(new Set(notes.map(n => n.item)).size === notes.length, "duplicate item");
 		// Upper bounds include physical index rows, replacements, progress and the two meter rows.
 		check(available >= 3 + pieces.length + parts.length * 2 + remove.length * 6 + notes.reduce((n, x) => n + (

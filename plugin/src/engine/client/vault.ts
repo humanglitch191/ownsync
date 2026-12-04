@@ -11,7 +11,7 @@ import type {openHeadList} from "./headList";
 import {ClientDatabase} from "./database.ts";
 import {LocalItem} from "./localItem.ts";
 import {conflictName} from "../../core/places";
-import {ItemSeal,openedLink,OpenBudget,TooLarge,InvalidPath,checkPath,type OpenSnapshot,type Attachment,type Opened,type Value} from "./seal.ts";
+import {ItemSeal,openedLink,OpenBudget,TooLarge,InvalidPath,checkPath,checkNames,type OpenSnapshot,type Attachment,type Opened,type Value} from "./seal.ts";
 
 class UnavailableVersion extends Error {}
 class ChunkStoreFailure extends Error {}
@@ -70,6 +70,13 @@ const itemPart = (id:string) => {
     if(!/^[a-f0-9]{32}$/.test(id))throw Error("Invalid item ID");
     return id;
 };
+
+function storedIdentity(key:string):{item:string;inc:string} {
+    const parts: unknown = JSON.parse(key.slice(5));
+    if (!Array.isArray(parts) || typeof parts[1]!=="string" || typeof parts[2]!=="string")
+        throw Error("Invalid stored item key");
+    return {item:parts[1],inc:parts[2]};
+}
 
 export class VaultClient {
     readonly connection:EngineConnection;
@@ -320,7 +327,7 @@ export class VaultClient {
         return key!==undefined?this.sessions.get(key):undefined;
     }
     private async storedItem(item:string,key?:string){
-        const known=await this.localFor(item,key!==undefined?String(JSON.parse(key.slice(5))[2]):undefined);
+        const known=await this.localFor(item,key!==undefined?storedIdentity(key).inc:undefined);
         if(known)return known;
         const stored=await this.storedState(item,key);
         if(!stored)return;
@@ -329,7 +336,7 @@ export class VaultClient {
         return this.open(base,undefined,stored);
     }
     async itemIds(includePaused=false){
-        const ids=new Set((await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')).map(k=>JSON.parse(k.slice(5))[1] as string));
+        const ids=new Set((await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')).map(k=>storedIdentity(k).item));
         if(includePaused)for(const key of await this.db.keys(this.prefix+'oversize/')){
             const id=key.slice(key.lastIndexOf('/')+1);
             if(await this.sizePaused(id))ids.add(id);
@@ -348,7 +355,7 @@ export class VaultClient {
             }
         };
         for(const key of await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')){
-            const item=JSON.parse(key.slice(5))[1] as string;
+            const item=storedIdentity(key).item;
             await open(item,async()=>{
                 const stored=await this.storedState(item,key);
                 if(!stored)return;
@@ -368,7 +375,7 @@ export class VaultClient {
             });
         }
         for(const [path,key] of pending){
-            const item=JSON.parse(key.slice(5))[1] as string;
+            const item=storedIdentity(key).item;
             await open(item,async()=>{
                 const owner=live.get(path);
                 if(owner){
@@ -389,8 +396,8 @@ export class VaultClient {
         for(const [path,copyKey] of displaced){
             const key=live.get(path);
             if(!key)continue;
-            const item=JSON.parse(key.slice(5))[1] as string;
-            const copyItem=JSON.parse(copyKey.slice(5))[1] as string;
+            const item=storedIdentity(key).item;
+            const copyItem=storedIdentity(copyKey).item;
             await open(item,async()=>{
                 const local=await this.storedItem(item,key);
                 if(!local?.missing)return;
@@ -515,7 +522,7 @@ export class VaultClient {
         // of them, not just the incarnation opened last.
         const rows=new Map<string,string[]>();
         for(const key of localKeys){
-            const item=JSON.parse(key.slice(5))[1] as string;
+            const item=storedIdentity(key).item;
             const list=rows.get(item);
             if(list)list.push(key);
             else{rows.set(item,[key]);ids.add(item)}
@@ -582,7 +589,7 @@ export class VaultClient {
             this.touchedItems.add(item);
             return flight.key;
         }
-        const keys=new Set(rows.map(row=>item+"/"+String(JSON.parse(row.slice(5))[2])));
+        const keys=new Set(rows.map(row=>item+"/"+storedIdentity(row).inc));
         const current=this.current.get(item);
         if(current!==undefined)keys.add(current);
         let pending:string|undefined,attempt:string|undefined;
@@ -620,7 +627,7 @@ export class VaultClient {
             if(!item || !flight)return;
             // An unanswered put survives locally. Reconnect re-reads the head or resends it.
             this.observe(item,this.serialize(item,async()=>{
-                const local=await this.sessions.get(flight[1]!.key);
+                const local=await this.sessions.get(flight[1].key);
                 // A session deleted mid-flight took its attempt with it: nothing to apply.
                 if(!local)return;
                 const head=f.t==="refused"?f.head:null;
@@ -1068,7 +1075,14 @@ export class VaultClient {
         const active=this.requests.get(key);
         if(active)return active as Promise<T>;
         const pending=new Promise<T>((resolve,reject)=>{
-            this.waiting.set(key,{reject,accept:f=>{try{const end=consume(f);if(end)resolve(end.result)}catch(e){reject(e)}}});
+            this.waiting.set(key,{reject,accept:f=>{
+                try{
+                    const end=consume(f);
+                    if(end)resolve(end.result);
+                }catch(e){
+                    reject(e instanceof Error ? e : Object.assign(Error("Invalid Worker response"), {cause:e}));
+                }
+            }});
             if(!this.connection.send(req))reject(Error("Connection unavailable"));
         }).finally(()=>{this.waiting.delete(key);this.requests.delete(key)});
         this.requests.set(key,pending);
@@ -1169,14 +1183,14 @@ export class VaultClient {
         }
         return verified;
     }
-    async snapshotPut(refs:{item:string;rev:number}[],names:unknown,id=fresh()) {
-        if(!Array.isArray(names) || names.length!==refs.length)throw Error("Incomplete snapshot names");
-        for(const name of names)checkPath(name);
+    async snapshotPut(refs:{item:string;rev:number}[],input:unknown,id=fresh()) {
+        checkNames(input,refs.length);
+        let names=input;
         this.codec.allowance.check(refs.length*128+names.reduce((n,name)=>n+name.length*2,0));
         if(this.codec.needsPointerOrder(refs.length,names)){
             const order=refs.map((p,i)=>({p,i})).sort((a,b)=>a.p.item<b.p.item?-1:a.p.item>b.p.item?1:0);
             const source=names;
-            names=order.map(e=>source[e.i]);
+            names=order.map(e=>source[e.i]!);
             refs=order.map(e=>e.p);
         }
         const key=this.prefix+"snapshot/"+itemPart(id), request=structuredClone({refs,names});
@@ -1322,18 +1336,22 @@ export class VaultClient {
         const generation=this.generation,epoch=this.keys.epoch;
         const frame=await this.codec.openRelay(item,bytes);
         const now=Date.now();
-        if(generation!==this.generation || epoch!==this.keys.epoch || !frame ||
+        if(generation!==this.generation || epoch!==this.keys.epoch || !frame || typeof frame!=="object" ||
+            !("session" in frame) || !("order" in frame) || !("expires" in frame) ||
             typeof frame.session!=="string" || !/^[a-f0-9]{32}$/.test(frame.session) ||
-            !Number.isSafeInteger(frame.order) || frame.order<=0 || !Number.isSafeInteger(frame.expires) ||
+            !offset(frame.order) || frame.order<=0 || !offset(frame.expires) ||
             frame.expires<=now || frame.expires>now+LIVE_MS)return;
-        const value=frame.value,isPresence=value?.type==="presence";
+        const value="value" in frame ? frame.value : undefined;
+        const isPresence=!!value && typeof value==="object" && "type" in value && value.type==="presence";
         const isEditorFrame=value && typeof value==="object" && ("insert" in value || "block" in value);
-        if(frame.session===this.screen || isPresence && value.screen!==frame.session)return;
+        if(frame.session===this.screen || isPresence && (!("screen" in value) || value.screen!==frame.session))return;
         // Every frame accepted by a previous receiver expires by this boundary.
         if(frame.expires<=this.receiverStart+LIVE_MS || (this.live.get(frame.session)?.order??0)>=frame.order)return;
         const peers=this.peers.get(item), known=peers?.get(frame.session);
+        let presence: {open:boolean;ask:boolean}|undefined;
         if(isPresence){
-            if(typeof value.open!=="boolean" || typeof value.ask!=="boolean")throw Error("Invalid presence");
+            if(!("open" in value) || typeof value.open!=="boolean" || !("ask" in value) || typeof value.ask!=="boolean")throw Error("Invalid presence");
+            presence={open:value.open,ask:value.ask};
         }else if(isEditorFrame){
             if(!this.focused.has(item) || !liveActivity(value,frame.session))return;
             if(!known || known.expires<=now){
@@ -1348,8 +1366,8 @@ export class VaultClient {
         for(const [session,last] of this.live)if(last.expires<=now)this.live.delete(session);
         this.live.set(frame.session,{order:frame.order,expires:now+LIVE_MS});
         const presenceExpires=frame.expires-LIVE_MS+PRESENCE_MS;
-        if(isPresence){
-            if(value.open && this.focused.has(item)){
+        if(presence){
+            if(presence.open && this.focused.has(item)){
                 const active=peers??new Map<string,PresentPeer>();
                 if(![...active.values()].some(peer=>peer.expires>now))this.announced.set(item,now);
                 active.set(frame.session,{expires:presenceExpires,liveUntil:frame.expires});
@@ -1363,7 +1381,7 @@ export class VaultClient {
         try{
             this.adapter.relay?.(item,value,{session:frame.session,order:frame.order,expires:frame.expires,presenceExpires});
         }finally{
-            if(isPresence && value.open && value.ask && this.focused.has(item))await this.presence(item,false);
+            if(presence?.open && presence.ask && this.focused.has(item))await this.presence(item,false);
         }
     }
     dirty(item:string){

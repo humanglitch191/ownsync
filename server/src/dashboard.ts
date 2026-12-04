@@ -265,7 +265,11 @@ export class Dashboard {
 		const row = this.sql.exec<{ version: string; checked: number }>("SELECT version, checked FROM latest").toArray()[0];
 		if (row && Date.now() - row.checked < LATEST_MS) return row.version || null;
 		const version = await self.fetch("https://api.github.com/repos/humanglitch191/ownsync/releases/latest", { headers: { "user-agent": "ownsync-server", accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(3000) })
-			.then(async (r) => (r.ok ? String(((await r.json()) as { tag_name?: string }).tag_name ?? "") : ""), () => "");
+			.then(async (r) => {
+				if (!r.ok) return "";
+				const release: unknown = await r.json();
+				return release && typeof release === "object" && "tag_name" in release ? String(release.tag_name ?? "") : "";
+			}, () => "");
 		this.sql.exec("INSERT OR REPLACE INTO latest (id, version, checked) VALUES (0, ?, ?)", /^\d+\.\d+\.\d+$/.test(version) ? version : (row?.version ?? ""), Date.now());
 		return (/^\d+\.\d+\.\d+$/.test(version) ? version : row?.version) || null;
 	}

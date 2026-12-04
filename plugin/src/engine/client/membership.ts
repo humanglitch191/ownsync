@@ -11,10 +11,13 @@ export function fetchRecords(host: string, vaultId: Uint8Array): Promise<{ recor
 		ws.binaryType = "arraybuffer";
 		const records: Stored[] = [];
 		ws.onopen = () => ws.send(encodeClient({ t: "fetch", from: 0 }));
-		ws.onmessage = (e: MessageEvent) => {
+		ws.onmessage = (e: MessageEvent<unknown>) => {
 			let f;
-			try { f = decodeServer(new Uint8Array(e.data as ArrayBuffer)); }
-			catch (error) { reject(error); ws.close(); return; }
+			try {
+				if (!(e.data instanceof ArrayBuffer)) throw Error("Invalid membership response");
+				f = decodeServer(new Uint8Array(e.data));
+			}
+			catch (error) { reject(error instanceof Error ? error : Error(String(error))); ws.close(); return; }
 			if (f.t === "record") records.push(f);
 			else if (f.t === "records") {
 				resolve({ records, recovery: f.recovery });

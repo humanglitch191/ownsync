@@ -34,6 +34,9 @@ export function unpackRefs(data: Uint8Array): Pointer[] {
 
 type Field = "putFlags" | "id" | "tag" | "uint" | "bool" | "blob" | "text" | "refs" | "tags" | "currentHead";
 type Shape = { readonly [field: string]: Field | Shape | readonly [Shape] };
+function isList(field: Shape | readonly [Shape]): field is readonly [Shape] {
+	return Array.isArray(field);
+}
 type Value<F> = F extends "id" | "tag" | "text" ? string : F extends "uint" ? number : F extends "bool" | "putFlags" ? boolean :
 	F extends "currentHead" ? Head | null : F extends "blob" ? Uint8Array : F extends "refs" ? Pointer[] : F extends "tags" ? string[] :
 	F extends readonly [infer S] ? ItemList<Value<S>> : F extends Shape ? { -readonly [K in keyof F]: Value<F[K]> } : never;
@@ -131,11 +134,11 @@ class Writer {
 					break;
 				}
 				default:
-					if (Array.isArray(f)) {
+					if (isList(f)) {
 						const list = v as ItemList<Record<string, unknown>>;
 						this.uint(list.length, 4);
 						for (const entry of list) this.object(f[0], entry);
-					} else this.object(f as Shape, v as Record<string, unknown>);
+					} else this.object(f, v as Record<string, unknown>);
 			}
 		}
 	}
@@ -231,7 +234,7 @@ class Reader {
 					break;
 				}
 				default:
-					result[k] = Array.isArray(f) ? this.list(f[0]) : this.object(f as Shape);
+					result[k] = isList(f) ? this.list(f[0]) : this.object(f);
 			}
 		}
 		return result;
@@ -243,7 +246,7 @@ function encode(shapes: Record<string, Shape>, base: number, f: { t: string }) {
 	if (!shape) throw new RangeError("unknown frame");
 	const w = new Writer();
 	w.uint(base + Object.keys(shapes).indexOf(f.t), 1);
-	w.object(shape, f as Record<string, unknown>);
+	w.object(shape, f);
 	return w.finish();
 }
 function decode<S extends Record<string, Shape>>(shapes: S, base: number, b: Uint8Array): Frames<S> {

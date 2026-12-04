@@ -7,7 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { VaultMove, MoveError, type MoveRequest } from "./move";
 import { MAX_ENVELOPE } from "./wire";
 import { leaveProof } from "./leaveProof";
-import { Dashboard, LIMITS, VERSION, type VaultRpc, type VaultSettings, type VaultStats } from "./dashboard";
+import { Dashboard, LIMITS, VERSION, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
@@ -284,9 +284,11 @@ export class Vault extends DurableObject<Env> {
 			if (action === "snapshot") return this.snapshot(operation, body.subarray(32));
 			if (action === "names") {
 				if (body.length > 32 + 1024) return Response.json({ error: "too large" }, { status: 413 });
-				let n: { device?: unknown; name?: unknown; vault?: unknown; settings?: unknown; removedDevice?: unknown };
-				try { n = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
-				if (this.frozen && (!n || typeof n !== "object" || Object.keys(n).length)) return Response.json({ error: "Move in progress" }, { status: 409 });
+				let bodyValue: unknown;
+				try { bodyValue = JSON.parse(new TextDecoder().decode(body.slice(32))); } catch { return Response.json({ error: "bad names" }, { status: 400 }); }
+				if (this.frozen && (!bodyValue || typeof bodyValue !== "object" || Object.keys(bodyValue).length)) return Response.json({ error: "Move in progress" }, { status: 409 });
+				if (!bodyValue || typeof bodyValue !== "object") return Response.json({ error: "bad names" }, { status: 400 });
+				const n = bodyValue as Record<string, unknown>;
 			// No control or format characters (bidi overrides, zero-width marks, surrogates,
 			// line/paragraph separators): kept to printable text, as the plugin's own display path does.
 			const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, "").trim().slice(0, 40) : "");
@@ -336,7 +338,12 @@ export class Vault extends DurableObject<Env> {
 	private async moveRequest(body: Uint8Array, auth: string): Promise<Response> {
 		if (body.length > MAX_ENVELOPE) return Response.json({ error: "size" }, { status: 413 });
 		let r: MoveRequest;
-		try { r = JSON.parse(new TextDecoder().decode(body)); if (!r || typeof r.op !== "string") throw Error(); }
+		try {
+			const value: unknown = JSON.parse(new TextDecoder().decode(body));
+			if (!value || typeof value !== "object" || !("op" in value) || typeof value.op !== "string") throw Error();
+			// The move handler checks each operation's fields against the active generation.
+			r = { ...value, op: value.op };
+		}
 		catch { return Response.json({ error: "request" }, { status: 400 }); }
 		try {
 			if (r.op === "status") return Response.json({ ...this.move.status(r.holder), hasBackedHistory: !!this.sql.exec("SELECT 1 FROM history LIMIT 1").toArray().length, ...this.position(), engine: !!this.items });
@@ -347,7 +354,10 @@ export class Vault extends DurableObject<Env> {
 			}
 			if (r.op === "cancel" || r.op === "gone") throw new MoveError("owner required");
 			if (this.items && !this.moved) throw new MoveError("engine vault");
-			if (r.op === "done") r.proof = toHex(await digest(r.proof));
+			if (r.op === "done") {
+				if (typeof r.proof !== "string") throw new MoveError("member");
+				r.proof = toHex(await digest(r.proof));
+			}
 			if (r.op === "stage") r.digest = toHex(await digest(body));
 			if (r.op === "stage" || r.op === "claim" || r.op === "freeze" || r.op === "publish" || r.op === "reclaim") {
 				const result = await owner(this.env).stageMove(this.name!, auth, r);
@@ -408,11 +418,11 @@ export class Vault extends DurableObject<Env> {
 		return { error: e instanceof MoveError ? e.message : storageRefusal(e) };
 	}
 	async moveOwner(op: string, generation: number, id: string, vault: string) {
-		this.name ??= vault;
+		const name = this.name ??= vault;
 		if (!this.token || !["gone", "cancel", "reclaim"].includes(op)) return { error: "operation" };
 		try {
-			const request = { op, generation, id } as MoveRequest;
-			if (op === "reclaim") return await owner(this.env).stageMove(this.name!, this.token, request);
+			const request: MoveRequest = { op, generation, id };
+			if (op === "reclaim") return await owner(this.env).stageMove(name, this.token, request);
 			const result = this.applyMove(request, this.token, Infinity);
 			if (op === "cancel") this.frozen = false;
 			return result;
@@ -1388,7 +1398,7 @@ export class Vault extends DurableObject<Env> {
 		const { query, args } = this.cleanupCandidates();
 		let removed = 0;
 		this.ctx.storage.transactionSync(() => {
-			for (const [from, to] of ranges as [number, number][]) {
+			for (const [from, to] of ranges) {
 				const names = this.sql.exec<{ name: ArrayBuffer }>(
 					`SELECT name FROM (${query}) WHERE at >= ? AND at < ? LIMIT ?`,
 					...args, from, to, limit - removed,
@@ -1571,7 +1581,7 @@ function periodStart(now: number, zone: string, months: 1 | 3 | 6 | 12): number 
 	// An instant's wall-clock time in the zone, written as if it were UTC.
 	const wall = (t: number) => {
 		const p = Object.fromEntries(format.formatToParts(t).map((x) => [x.type, Number(x.value)]));
-		return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!);
+		return Date.UTC(Number(p.year), Number(p.month) - 1, p.day, p.hour, p.minute, p.second);
 	};
 	const local = new Date(wall(now)), month = local.getUTCMonth();
 	const start = Date.UTC(local.getUTCFullYear(), month - (month % months), 1);
@@ -1589,7 +1599,7 @@ function network(ip: string | null): string {
 	if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1); // IPv4-mapped
 	const [head = "", tail = ""] = ip.toLowerCase().split("::");
 	const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
-	const groups = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+	const groups = [...h, ...Array<string>(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
 	return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
 }
 const digest = async (data: string | Uint8Array) => sha256(typeof data === "string" ? new TextEncoder().encode(data) : data);
@@ -1609,7 +1619,7 @@ export class Owner extends DurableObject<Env> {
 		`);
 		this.dashboard = new Dashboard(
 			this.sql,
-			(id) => this.env.VAULT.get(this.env.VAULT.idFromName(id)) as unknown as VaultRpc,
+			(id) => this.env.VAULT.get(this.env.VAULT.idFromName(id)),
 			() => this.mint(DASHBOARD_CODE_MS),
 			() => this.listVaults(),
 		);

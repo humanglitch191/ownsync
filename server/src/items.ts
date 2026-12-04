@@ -10,9 +10,17 @@ export type Metrics = (read: number, written: number, sql?: string) => void;
 type HeadRow = { item: string; rev: number; seq: number; at: number; inc: string; op: string; path: string; deleted: number; epoch: number; head: ArrayBuffer; chunks: string; size: number };
 type SnapshotRow = { part: number; count: number; id: string; epoch: number; at: number; refs: ArrayBuffer; names: ArrayBuffer; chunks: string };
 const fields = "item,rev,seq,at,inc,op,path,deleted,epoch,head,chunks,size";
+function isStringList(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((entry: unknown) => typeof entry === "string");
+}
+function readChunks(json: string): string[] {
+	const chunks: unknown = JSON.parse(json);
+	if (!isStringList(chunks)) throw Error("Invalid stored chunk list");
+	return chunks;
+}
 const headFrom = (r: HeadRow): Head => ({
 	item: r.item, rev: r.rev, seq: r.seq, at: r.at, inc: r.inc, op: r.op, path: r.path,
-	deleted: !!r.deleted, epoch: r.epoch, head: new Uint8Array(r.head), chunks: JSON.parse(r.chunks),
+	deleted: !!r.deleted, epoch: r.epoch, head: new Uint8Array(r.head), chunks: readChunks(r.chunks),
 });
 function expiredVersion(reason: string, saved: number, now: number, recovery: boolean) {
 	const days = reason === "deleted" ? DELETED_DAYS : recovery ? 30 : 7;
@@ -90,7 +98,14 @@ export class ItemStore {
 	}
 	rotationList(): RotationRef | undefined {
 		const row = this.query<{ value: string }>("SELECT value FROM settings WHERE key='engineHeadList'")[0];
-		return row ? JSON.parse(row.value) : undefined;
+		if (!row) return;
+		const value: unknown = JSON.parse(row.value);
+		if (!value || typeof value !== "object" ||
+			!("epoch" in value) || typeof value.epoch !== "number" ||
+			!("opening" in value) || typeof value.opening !== "string" ||
+			!("seq" in value) || typeof value.seq !== "number" ||
+			!("chunks" in value) || !isStringList(value.chunks)) throw Error("Invalid stored rotation list");
+		return {epoch:value.epoch, opening:value.opening, seq:value.seq, chunks:value.chunks};
 	}
 	// Called inside the publication transaction, after checking the socket's current authority.
 	installRotationList(ref: RotationRef) {
@@ -330,7 +345,7 @@ export class ItemStore {
 			this.storage.sql.exec<SnapshotRow>(`SELECT p.* FROM engine_snapshots p JOIN engine_snapshots root USING(id)
 				WHERE p.id=? AND p.part=? AND root.part=0 AND root.pending=0`, id,part);
 		try { for (const r of cursor) yield { id:r.id,epoch:r.epoch,at:r.at,refs:unpackRefs(new Uint8Array(r.refs)),
-			names:new Uint8Array(r.names),chunks:JSON.parse(r.chunks), ...(r.count>1 ? {part:r.part,count:r.count} : {}) }; }
+			names:new Uint8Array(r.names),chunks:readChunks(r.chunks), ...(r.count>1 ? {part:r.part,count:r.count} : {}) }; }
 		finally { this.metrics?.(cursor.rowsRead, cursor.rowsWritten); }
 	}
 	snapshotDelete(id: string) {
@@ -341,7 +356,10 @@ export class ItemStore {
 	}
 	private sweepVersions(now: number, recovery: boolean) {
 		const start = this.query<{value:string}>("SELECT value FROM settings WHERE key='enginePruneFrom'")[0]?.value;
-		const [item, rev, n] = start ? JSON.parse(start) : ["", 0, 0];
+		const cursor: unknown = start ? JSON.parse(start) : ["", 0, 0];
+		if (!Array.isArray(cursor) || typeof cursor[0] !== "string" || typeof cursor[1] !== "number" ||
+			typeof cursor[2] !== "number") throw Error("Invalid stored prune cursor");
+		const [item, rev, n]: [string, number, number] = [cursor[0], cursor[1], cursor[2]];
 		type Entry = {item:string; rev:number; n:number; seq:number; saved:number; reason:string};
 		const batch = this.query<Entry>(`SELECT item,rev,n,seq,saved,reason FROM engine_versions
 			WHERE (item,rev,n)>(?,?,?) ORDER BY item,rev,n LIMIT ?`, item, rev, n, MAX_MARK);

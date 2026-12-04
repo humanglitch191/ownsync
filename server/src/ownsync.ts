@@ -199,10 +199,11 @@ export function unpackHistory(plaintext: Uint8Array, note: string, now = Date.no
 	let end = size;
 	while (end > 0 && plaintext[end - 1] === 0) end--;
 	try {
-		const copy = JSON.parse(historyDecoder.decode(plaintext.subarray(0, end)));
-		if (copy?.v !== 1 || typeof copy.note !== "string" || copy.note !== note || typeof copy.text !== "string") return;
+		const copy: unknown = JSON.parse(historyDecoder.decode(plaintext.subarray(0, end)));
+		if (!copy || typeof copy !== "object" || !("v" in copy) || copy.v !== 1 ||
+			!("note" in copy) || copy.note !== note || !("text" in copy) || typeof copy.text !== "string" || !("t" in copy)) return;
 		const { t, text } = copy;
-		if (!Number.isSafeInteger(t) || t < 0 || t > now + 5 * 60_000) return;
+		if (typeof t !== "number" || !Number.isSafeInteger(t) || t < 0 || t > now + 5 * 60_000) return;
 		return { takenAt: t, text };
 	} catch {
 		return undefined;
