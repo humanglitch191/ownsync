@@ -20,6 +20,16 @@ Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, d
 
 Once the Worker is updated, use Obsidian's **Settings → Community plugins → Check for updates**. Updating the Worker alone leaves a 0.2.6 vault in its old format.
 
+## The three kinds of vault, and each one's path under 0.2.13
+
+Where a vault stands decides what its devices can still do after the Worker updates. There are three kinds.
+
+- **An engine vault**, made by 0.2.7 or newer, needs nothing. The Worker serves it exactly as before.
+- **A legacy vault with its attachment table finished** still reads on every device, but its ordinary legacy writes are closed now. A device still on 0.2.6 shows **offline** until you update the plugin on that device to 0.2.7 or newer and follow the move below.
+- **A legacy vault still before its attachment table** is the one to handle with care. The first 0.2.13 releases stranded it: the old plugin could no longer finish the table migration, and the new plugin refuses to move a vault that never finished it. The Worker again accepts those three migration frames — they are the one legacy write it keeps, not ordinary sync. On a device still running the old plugin, open the vault and let it finish the table migration first. Only then update the plugin on that device and follow the move below.
+
+One warning, whichever kind you have. A legacy handshake can succeed before a later frame is refused, so a 0.2.6 device can **show offline while its edits are still on that device**. Never discard local data because a device looks offline: the edits are safe where they are, and the move backs them up.
+
 ## Start on a device that is caught up
 
 1. With the old plugin still running, let a device finish syncing. Choose one with room for a backup. If the move needs an attachment the phone cannot open, start on a computer. Update the chosen device’s plugin to 0.2.7 and reopen the vault if needed.

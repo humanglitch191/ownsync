@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { encodeClient, decodeServer, type ClientFrame } from "../../../server/src/wire.ts";
 
 const serverRequire = createRequire(new URL("../../../server/package.json", import.meta.url));
 const serverDir = fileURLToPath(new URL("../../../server/", import.meta.url));
@@ -19,7 +20,7 @@ const { Miniflare, convertV4MiniflareOptions } = serverRequire("miniflare") as {
 	convertV4MiniflareOptions: (options: unknown) => unknown;
 };
 
-export async function moveWireHarness(vaultIds: readonly string[]) {
+export async function moveWireHarness(vaultIds: readonly string[], options: { preTable?: readonly string[] } = {}) {
 	const tmp = mkdtempSync(join(tmpdir(), "ownsync-move-wire-"));
 	const workerSource = fileURLToPath(new URL("src/index.ts", new URL("../../../server/", import.meta.url)));
 	const script = (await build({
@@ -62,13 +63,38 @@ export default {fetch(req,env){const path=new URL(req.url).pathname; if(!path.en
 	const restore = readFileSync(fileURLToPath(new URL("test/fixtures/move-0.2.6/schema.sql", new URL("../../../server/", import.meta.url))), "utf8") +
 		readFileSync(fileURLToPath(new URL("test/fixtures/move-0.2.6/empty.sql", new URL("../../../server/", import.meta.url))), "utf8") +
 		"INSERT INTO settings VALUES('attachmentTable',1);\n";
+	// A vault listed as pre-table is seeded from the RAW fixture instead: no attachmentTable marker,
+	// exactly the stored state of a 0.2.6 device's vault before its table migration.
+	const raw = restore.replace("INSERT INTO settings VALUES('attachmentTable',1);\n", "");
 	for (const id of vaultIds) {
-		const reply = await (await mf.dispatchFetch("http://workerd.invalid/vault/" + id + "/test", { method: "POST", body: JSON.stringify({ restore }) })).json();
+		const body = options.preTable?.includes(id) ? raw : restore;
+		const reply = await (await mf.dispatchFetch("http://workerd.invalid/vault/" + id + "/test", { method: "POST", body: JSON.stringify({ restore: body }) })).json();
 		if (reply !== true) throw Error("Fixture restore failed for vault " + id + ".");
 	}
 	await mf.setOptions(opts());
+	const origin = await (await mf.ready).origin;
 	return {
-		origin: async () => (await mf.ready).origin,
+		origin: async () => origin,
+		// A legacy wire session, speaking the frames the tagged 0.2.6 client speaks (hello, fetch,
+		// table, and the exempted migration frames), as server/test/moveHarness.ts opens one.
+		open: async (vaultId: string, token = new Uint8Array(32)) => {
+			const ws = new WebSocket("ws://" + new URL(origin).host + "/vault/" + vaultId);
+			ws.binaryType = "arraybuffer";
+			await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+			const send = async (f: ClientFrame, t: string) => {
+				const answer = new Promise<unknown>((resolve, reject) => {
+					const close = (e: CloseEvent) => { cleanup(); reject(Error(t + ": closed " + e.code + " " + e.reason)); };
+					const msg = (e: MessageEvent) => { const frame = decodeServer(new Uint8Array(e.data as ArrayBuffer)); if (frame.t === t) { cleanup(); resolve(frame); } };
+					const cleanup = () => { ws.removeEventListener("close", close); ws.removeEventListener("message", msg); };
+					ws.addEventListener("close", close); ws.addEventListener("message", msg);
+				});
+				ws.send(encodeClient(f));
+				return answer;
+			};
+			ws.send(encodeClient({ t: "hello", token, owner: token }));
+			await send({ t: "fetch", from: 0 }, "records");
+			return { ws, send };
+		},
 		close: async () => { await mf.dispose(); rmSync(tmp, { recursive: true, force: true }); },
 	};
 }

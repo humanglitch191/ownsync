@@ -37,8 +37,14 @@ type Session = { moveReader?: boolean; engine?: boolean; engineLive?: boolean; e
 // Plan 023 Phase 1: the frames a non-engine vault still serves after hello. Everything else in the legacy
 // dispatch is a pre-engine write and closes with refuseUpdate. `status` is kept beyond what the current
 // plugin sends: it books a device like the /names and /leave HTTP reports (the dashboard's device list
-// depends on it), and writes no vault content.
-const LEGACY_SESSION_FRAMES: readonly ClientFrame["t"][] = ["hello", "fetch", "append", "rotate", "table", "since", "subscribe", "get", "status"];
+// depends on it), and writes no vault content. `migrationEstimate`, `stagePart` and `genesis` are exempt
+// from that refusal: the owner's Option A ruling retired ORDINARY legacy sync writes, and these three
+// frames are not ordinary sync writes — they are the sanctioned one-time path by which a pre-table vault
+// (a 0.2.6 device's vault) becomes attachment-table migrated, which the new plugin's move path requires.
+// Un-exempting them stranded such a vault: the tagged 0.2.6 client can no longer complete the migration,
+// and the 0.2.7+ plugin refuses to move an un-migrated vault. Their handlers keep the pre-0.2.13 checks
+// (the shared daily-write budget, staged parts, the transactional install) exactly as before.
+const LEGACY_SESSION_FRAMES: readonly ClientFrame["t"][] = ["hello", "fetch", "append", "rotate", "table", "since", "subscribe", "get", "status", "migrationEstimate", "stagePart", "genesis"];
 const toHex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
 const unhex = (value: string) => Uint8Array.from(value.match(/../g) ?? [], byte => parseInt(byte, 16));
 type StoredAttachment = { file: ArrayBuffer; version: ArrayBuffer; pathkey: ArrayBuffer; record: ArrayBuffer; deleted: number | null; seq: number };
@@ -714,8 +720,9 @@ export class Vault extends DurableObject<Env> {
 			// has not moved to the item engine, a legacy session is read+membership only — exactly what a
 			// moveReader already is. LEGACY_SESSION_FRAMES is every legacy frame the current plugin still
 			// sends (hello, fetch, append, rotate, and the import reader's table/since/subscribe/get) plus
-			// the device report, which books a device like the /names and /leave reports do. Every other
-			// frame is a pre-engine write, and is refused exactly as this legacy path already refused
+			// the device report, which books a device like the /names and /leave reports do, plus the three
+			// sanctioned pre-table migration frames (see LEGACY_SESSION_FRAMES above). Every other frame is
+			// a pre-engine write, and is refused exactly as this legacy path already refused
 			// migrated and multipart stragglers: refuseUpdate's 4005 "update needed" close, with its
 			// device bookkeeping and update_needed marking. (The engine vault's own hello-mismatch close is
 			// a different, bookkeeping-free path; this is the legacy one, unchanged.)
