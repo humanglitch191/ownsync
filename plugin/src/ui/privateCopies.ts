@@ -3,7 +3,7 @@ import {Flow, type List} from './flow';
 import {ListModal} from './listModal';
 import {say} from '../notice';
 
-export interface PrivateCopy {name:string;text:string}
+export type PrivateCopy = {name:string} & ({text:string;detail?:never} | {text?:never;detail:string});
 
 function choice<T>(modal:Modal,signal:AbortSignal,cancel:T,draw:(finish:(value:T)=>void)=>void):Promise<T>{
     return new Promise(resolve=>{
@@ -34,10 +34,14 @@ export function chooseExportFolder(app:App,signal:AbortSignal,moving=false){
 
 export function reviewPrivateCopies(app:App,rows:PrivateCopy[],leaving:boolean,phone:boolean,signal:AbortSignal){
     const list:List<PrivateCopy>={
-        title:'Unsaved typing',empty:'No private copies on this device.',load:async()=>rows,
-        key:r=>JSON.stringify([r.name,r.text]),name:r=>r.name,detail:()=>'On this device',
+        title:'Private copies on this device',empty:'No private copies on this device.',load:async()=>rows,
+        key:r=>JSON.stringify([r.name,r.text,r.detail]),name:r=>r.name,detail:r=>r.detail??'On this device',
         preview:async r=>r.text,
-        each:[{label:()=>'Copy',run:async([r])=>{await navigator.clipboard.writeText(r!.text);return 'done'},done:'Copied.'}]
+        each:[{label:()=>'Copy',when:([r])=>r?.text!==undefined,run:async([r])=>{
+            if(r?.text===undefined)return 'failed';
+            await navigator.clipboard.writeText(r.text);
+            return 'done';
+        },done:'Copied.'}]
     };
     const modal=new ListModal(app,new Flow(list,say));
     return choice(modal,signal,false,finish=>{

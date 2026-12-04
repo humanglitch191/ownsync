@@ -789,7 +789,7 @@ export class VaultClient {
     // the caller releases the inbox row.
     private async countQuarantine(item:string,frame:Head):Promise<boolean>{
         const key=this.prefix+"unreadable/"+item+"/"+frame.seq;
-        const record=await this.readQuarantined(key,frame);
+        const record=await VaultClient.readQuarantined(this.db,key,frame);
         if(record.failures<0)return false; // already quarantined and noticed: no recount, no second notice
         if(record.lastGeneration===this.generation)return false;
         record.lastGeneration=this.generation;
@@ -801,10 +801,10 @@ export class VaultClient {
     }
     // A legacy record predating the count is a bare wire Head: one honest cycle
     // already burned, so it parses as failures=1 and needs two more cycles.
-    private async readQuarantined(key:string,fresh:Head):Promise<Quarantined>;
-    private async readQuarantined(key:string):Promise<Quarantined|undefined>;
-    private async readQuarantined(key:string,fresh?:Head):Promise<Quarantined|undefined>{
-        const stored=await this.db.update<Quarantined|Head,Quarantined|Head|undefined>(key,row=>({result:row}));
+    private static async readQuarantined(db:ClientDatabase,key:string,fresh:Head):Promise<Quarantined>;
+    private static async readQuarantined(db:ClientDatabase,key:string):Promise<Quarantined|undefined>;
+    private static async readQuarantined(db:ClientDatabase,key:string,fresh?:Head):Promise<Quarantined|undefined>{
+        const stored=await db.update<Quarantined|Head,Quarantined|Head|undefined>(key,row=>({result:row}));
         if(stored===undefined)return fresh!==undefined?{head:fresh,failures:0,lastGeneration:-1}:undefined;
         if(typeof (stored as Partial<Quarantined>).failures==="number" && typeof (stored as Partial<Quarantined>).lastGeneration==="number" &&
             typeof (stored as Partial<Quarantined>).head==="object" && (stored as Partial<Quarantined>).head!==null){
@@ -813,26 +813,45 @@ export class VaultClient {
         }
         return {head:stored as Head,failures:1,lastGeneration:-1};
     }
-    async quarantinedDeliveries():Promise<{item:string;seq:number}[]>{
+    private static async keptDeliveries(db:ClientDatabase,prefix:string):Promise<{item:string;seq:number}[]>{
         const rows:{item:string;seq:number}[]=[];
-        for(const key of await this.db.keys(this.prefix+"unreadable/")){
-            const [item,position]=key.slice((this.prefix+"unreadable/").length).split("/");
+        for(const key of await db.keys(prefix)){
+            const [item,position]=key.slice(prefix.length).split("/");
             const seq=Number(position);
             if(item && Number.isSafeInteger(seq) && seq>=0)rows.push({item,seq});
         }
         return rows.sort((a,b)=>a.item<b.item?-1:a.item>b.item?1:a.seq-b.seq);
+    }
+    quarantinedDeliveries(){
+        return VaultClient.keptDeliveries(this.db,this.prefix+"unreadable/");
     }
     async dropQuarantined(item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
         // The inbox row is already gone at quarantine time; this releases only the kept copy.
         await this.db.update(this.prefix+"unreadable/"+itemPart(item)+"/"+seq,()=>({remove:true,result:undefined}));
     }
-    async recoverUnreadable(item:string,seq:number){
+    private static async keptHead(db:ClientDatabase,prefix:string,item:string,seq:number){
         if(!Number.isSafeInteger(seq) || seq<0)throw Error("Invalid recovery sequence");
-        const key=this.prefix+"unreadable/"+itemPart(item)+"/"+seq;
-        const wire=(await this.readQuarantined(key))?.head;
+        const wire=(await VaultClient.readQuarantined(db,prefix+itemPart(item)+"/"+seq))?.head;
         if(!wire || wire.item!==item || wire.seq!==seq)throw Error("Recovery version unavailable");
-        return this.codec.recoverContent(wire,n=>this.chunk(n));
+        return wire;
+    }
+    async recoverUnreadable(item:string,seq:number){
+        return this.codec.recoverContent(await VaultClient.keptHead(this.db,this.prefix+"unreadable/",item,seq),n=>this.chunk(n));
+    }
+    /** Inspect kept deliveries after the replica has stopped, without applying any of them. */
+    static keptReview(host:string,keys:VaultKeys,db:ClientDatabase,budget:OpenBudget,signal:AbortSignal){
+        const prefix="vault/"+Array.from(keys.vaultId,b=>b.toString(16).padStart(2,"0")).join("")+"/unreadable/";
+        const codec=new ItemSeal(keys,{read:async()=>undefined,write:async()=>{throw Error("Read-only recovery")}},budget);
+        return {
+            deliveries:()=>VaultClient.keptDeliveries(db,prefix),
+            recover:async(item:string,seq:number)=>{
+                const wire=await VaultClient.keptHead(db,prefix,item,seq);
+                if(!wire.chunks.length)return codec.recoverContent(wire,async()=>{throw Error("Missing kept delivery chunk")});
+                return InventorySocket.use(host,keys,budget,socket=>codec.recoverContent(wire,n=>socket.chunk(n)),
+                    AbortSignal.any([signal,AbortSignal.timeout(10000)]));
+            }
+        };
     }
     // Called after the host closes and independently re-reads a materialized file.
     async attachmentWritten(item:string,ref:Attachment){

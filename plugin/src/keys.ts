@@ -39,6 +39,10 @@ export interface KeyState {
 	mine: string[]; // hashes of the records this device wrote
 	alerted: string[];
 	pending?: Pending;
+	/** Ownsync 0.2.6 saved this kit alongside the first (device-removal) rotation. */
+	nextRecovery?: Pick<Recovery, "pub" | "sealed">;
+	/** Accepted removal that authorized the deferred replacement. */
+	nextRecoveryAfter?: { epoch: number; recoveryPub?: Uint8Array };
 	removed?: string; // why this device is no longer in the vault
 	dashboardRemovals?: string[]; // explicitly removed IDs still to clear from the Worker's reporting list
 	fork?: Candidate[];
@@ -91,11 +95,7 @@ export class VaultKeys extends EventTarget {
 		}
 		if (!ring.size) throw new Error("this device has no key for the vault");
 		const state = await ports.load();
-		if (state) {
-			// A state from an older build may still hold a deferred recovery key nothing reads any more; drop it.
-			delete (state as { nextRecovery?: unknown }).nextRecovery;
-			return new VaultKeys(await vaultIdOf(vaultIdSetting), ring, state, ports, opts);
-		}
+		if (state) return new VaultKeys(await vaultIdOf(vaultIdSetting), ring, state, ports, opts);
 		return VaultKeys.fresh(vaultIdSetting, ports, opts, ring);
 	}
 
@@ -198,7 +198,7 @@ export class VaultKeys extends EventTarget {
 	}
 
 	/** Takes in records from the Worker and accepts every one that follows the head by the rules. */
-	async receive(records: Stored[], confirmRemoval = false): Promise<void> {
+	async receive(records: Stored[], confirmRemoval = false, deferRecovery = false): Promise<void> {
 		const got = await parse(records);
 		const before = this.s.head;
 		const pending = confirmRemoval ? this.s.pending : undefined;
@@ -206,6 +206,7 @@ export class VaultKeys extends EventTarget {
 		try {
 			if (!this.s.head) await this.anchor(got);
 			await this.advance(got, records);
+			if (!deferRecovery && !records.some(record => record.number > (this.s.head?.number ?? -1))) await this.resumeDeferredRecovery();
 			const s = this.s;
 			if (s.head && !s.removed && !s.fork && !s.pending && !s.head.members.some((m) => same(m.id, s.me.id))) await this.enroll();
 		} catch (err) {
@@ -219,10 +220,29 @@ export class VaultKeys extends EventTarget {
 				const active = this.s.head?.recoveryPub;
 				if (!same(removal.recoveryPub, active)) this.alert("Device removed. A newer recovery kit is in force.");
 				else if (pending.recovery.length) this.alert("Device removed. Your newly saved recovery kit is now in force.");
+				else if (this.s.nextRecoveryAfter && this.s.nextRecovery) this.alert("Device removed. Your saved replacement recovery kit is waiting for its own rotation.");
 				else if (active) this.alert("Device removed. Your existing recovery kit remains in force.");
 				else this.alert("Device removed. This vault has no recovery kit.");
 			}
 			this.opts.onDashboardRemoval?.();
+		}
+	}
+
+	/** Verify the stored legacy removal against the Worker's head before committing a move. */
+	async verifyDeferredRecoveryForMove(records: Stored[]): Promise<void> {
+		await this.receive(records, false, true);
+		const { head, pending, fork, removed, nextRecovery, nextRecoveryAfter } = this.s;
+		const latest = records.reduce((number, record) => Math.max(number, record.number), -1);
+		if (!head || pending || fork || removed || latest !== head.number ||
+			!(await parse(records.filter(record => record.number === latest))).some(record => same(record.hash, head.hash))) {
+			throw Error("Verify device membership before moving this vault. Your saved replacement recovery kit is still kept on this device.");
+		}
+		if (nextRecovery && !nextRecoveryAfter) {
+			if (same(head.recoveryPub, nextRecovery.pub)) {
+				this.resolveDeferredRecovery("The replacement recovery kit you saved before the update is already active.");
+			} else {
+				this.alert("The replacement recovery kit saved before the update was kept. Ownsync could not verify which device removal it belonged to. Check which recovery kit is active before relying on it.");
+			}
 		}
 	}
 
@@ -273,6 +293,15 @@ export class VaultKeys extends EventTarget {
 	replaceRecovery(recovery: Pick<Recovery, "pub" | "sealed">): Promise<void> {
 		const h = this.ready();
 		return this.rotate(h, h.members, [], this.s.me, recovery);
+	}
+
+	/** A move needs a settled head before it can offer the saved follow-up rotation. */
+	async resumeDeferredRecovery(): Promise<void> {
+		const { head, pending, fork, removed, nextRecovery, nextRecoveryAfter } = this.s;
+		if (!head || pending || fork || removed || !nextRecovery || !nextRecoveryAfter ||
+			head.epoch < nextRecoveryAfter.epoch || !same(head.recoveryPub, nextRecoveryAfter.recoveryPub) ||
+			!head.members.some(m => same(m.id, this.me.id))) return;
+		await this.replaceRecovery(nextRecovery);
 	}
 
 	/**
@@ -415,11 +444,42 @@ export class VaultKeys extends EventTarget {
 			// Short IDs are for reporting. Leave another member's dashboard entry intact on a collision.
 			if (!rec.members.some(member => shortId(member.id) === id)) (s.dashboardRemovals ??= []).push(id);
 		}
+		const pending = s.pending;
+		const ownPending = same(pending?.hash, g.hash) && same(rec.senderId, me) && s.mine.includes(hex(g.hash));
 		this.setHead(rec, g.hash);
+		if (s.nextRecovery) {
+			if (same(rec.recoveryPub, s.nextRecovery.pub)) {
+				this.resolveDeferredRecovery("The replacement recovery kit you saved before the update is now active.");
+			} else if (s.nextRecoveryAfter) {
+				if (!same(rec.recoveryPub, s.nextRecoveryAfter.recoveryPub)) {
+					this.resolveDeferredRecovery("A different recovery kit is now active. The replacement kit you saved before the update was cleared because it was superseded.");
+				}
+			} else if (ownPending && vmk && rec.epoch > h.epoch && rec.removed.length && !pending?.recovery.length) {
+				s.nextRecoveryAfter = { epoch: rec.epoch, recoveryPub: rec.recoveryPub };
+			} else if (pending?.tokenHash && !s.pending && !ownPending && await this.isLegacyRemoval(pending, h)) {
+				this.resolveDeferredRecovery("The replacement recovery kit you saved before the update was cleared because another membership change took the place of its device removal. That kit never became active.");
+			}
+		}
 		if (h.members.some((m) => same(m.id, me)) && !rec.members.some((m) => same(m.id, me))) {
 			s.removed = `This device was removed from the vault by ${shortId(rec.senderId)}. Its notes stay here, but no longer sync.`;
 			this.alert(s.removed);
 		}
+	}
+
+	private async isLegacyRemoval(pending: Pending, head: Head): Promise<boolean> {
+		if (pending.recovery.length || !this.s.mine.includes(hex(pending.hash))) return false;
+		try {
+			const { record } = P.unpackStored(pending.blob);
+			const rec = await P.decodeRecord(record, this.vaultId, this.keyFor);
+			return same(await P.recordHash(record), pending.hash) && same(rec.prevHash, head.hash) &&
+				same(rec.senderId, this.me.id) && rec.epoch === head.epoch + 1 && rec.removed.length > 0;
+		} catch { return false; }
+	}
+
+	private resolveDeferredRecovery(message: string): void {
+		delete this.s.nextRecovery;
+		delete this.s.nextRecoveryAfter;
+		this.alert(message);
 	}
 
 	private setHead(rec: P.MemberRecord, hash: Uint8Array): void {
