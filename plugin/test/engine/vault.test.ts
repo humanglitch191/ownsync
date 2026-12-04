@@ -1524,6 +1524,75 @@ test('a transient publish failure on the first pass strands no durable attempt',
     assert.deepEqual(problems,['Error: Transient startup failure']);
 });
 
+async function pendingSiblings(t:import('node:test').TestContext){
+    const {db,texts,problems,adapter,client}=gateRig();
+    const v=client(),item=id(),incA="0".repeat(31)+"1",incB="f".repeat(32);
+    t.after(async()=>{v.disconnect();await db.close()});
+    const disk=new Map([[incA,'A pending edit'],[incB,'B pending edit']]);
+    const attach=adapter.attach.bind(adapter);
+    adapter.attach=async(h,...args)=>{
+        const parts=await attach(h,...args);
+        return {...parts,disk:disk.get(h.incarnation),adapter:{...parts.adapter,
+            sample:()=>({value:disk.get(h.incarnation)!,generation:0,diskGeneration:0}),
+            install(q){disk.set(h.incarnation,String(q.target));return 'installed'}}};
+    };
+    const seed=async(inc:string,path:string,content:string)=>{
+        await seedNote(v,db,texts,item,inc,path,content,disk.get(inc)!);
+        const row=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(
+            'item/'+JSON.stringify([v.codec.vault,item,inc]),s=>({result:s}));
+        return row!.attempts![0]!.put.op;
+    };
+    const opA=await seed(incA,'a.md','A text'),opB=await seed(incB,'b.md','B text');
+    const passes=t.mock.method(v,'syncPass');
+    const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
+        await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
+    const answer=async(op:string)=>{await v['receive']({t:'ok',op,rev:2});await v.settled()};
+    return {v,item,incA,opA,opB,adapter,problems,sweep,answer};
+}
+
+test('a first-pass attach failure leaves that incarnation eligible without stopping its sibling',async t=>{
+    const {v,item,incA,opA,opB,adapter,problems,sweep,answer}=await pendingSiblings(t);
+    const attach=adapter.attach.bind(adapter);
+    let failed=false;
+    adapter.attach=async(h,...args)=>{
+        if(h.incarnation===incA && !failed){failed=true;throw Error('Transient attach failure')}
+        return attach(h,...args);
+    };
+    const puts:string[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push(f.op);return true};
+    await sweep();
+    assert.equal(v['settledOnce'],true);
+    assert.deepEqual(puts,[opB],'the sibling sends even though the first row failed to attach');
+    await answer(opB);
+    await sweep();
+    assert.deepEqual(puts,[opB,opA],'the gated sweep retries the failed incarnation');
+    await answer(opA);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,['Error: Transient attach failure']);
+});
+
+test('an answer routes to a pending sibling and keeps its mark when dispatch fails',async t=>{
+    const {v,item,opA,opB,problems,sweep,answer}=await pendingSiblings(t);
+    const puts:string[]=[];
+    let refuseSibling=true;
+    v.connection.send=f=>{
+        if(f.t!=='put')return true;
+        puts.push(f.op);
+        return f.op!==opA || !refuseSibling;
+    };
+    await sweep();
+    assert.deepEqual(puts,[opB]);
+    await answer(opB);
+    assert.deepEqual(puts,[opB,opA],'the answer tail tries to dispatch the sibling');
+    assert.equal(v['touchedItems'].has(item),true,'the sibling still needs to send');
+    refuseSibling=false;
+    await sweep();
+    assert.deepEqual(puts,[opB,opA,opA],'the gated sweep retries the same sibling operation');
+    await answer(opA);
+    assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
 test('a second incarnation of one item id does not hide the first pending edit',async t=>{
     const key=randomBytes(32);
     const keys={vaultId:randomBytes(16),epoch:0,keyFor:()=>key,state:{}} as unknown as VaultKeys;

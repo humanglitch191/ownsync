@@ -104,6 +104,8 @@ export class VaultClient {
     // engine entry point is flush(), so without marking there a reconnect would
     // skip their persisted pending attempts.
     private touchedItems=new Set<string>();
+    // A failed startup open leaves its durable rows eligible beyond the full pass.
+    private unopenedItems=new Set<string>();
     private settledOnce=false;
     private generation=0;
     private status:Status="offline";
@@ -298,8 +300,11 @@ export class VaultClient {
         await this.flush(item);
         return item;
     }
+    private storedKeys(item:string){
+        return this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+',');
+    }
     private async storedState(item:string,key?:string){
-        key??=(await this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+','))[0];
+        key??=(await this.storedKeys(item))[0];
         if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
     }
     async itemKind(item:string){return (await this.storedState(item))?.base.kind}
@@ -517,56 +522,35 @@ export class VaultClient {
                 this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
             }
         }
-        // First-pass reconciliation: durable work loaded from disk starts
-        // unmarked, and a daily-limit publish exits at the status guard before
-        // the preparation site. The predicate runs BEFORE the publish attempt:
-        // the pre-publish state is already durable, so pending items get their
-        // mark before anything inside the publish can fail — a failed publish
-        // leaves the mark behind, and later gated sweeps resume the item.
-        // Every stored incarnation runs the predicate — the sessions map keys
-        // by item/incarnation, so an item-id route that resolved to a clean
-        // second row must not hide the first row's pending attempt — and the
-        // id then resolves to whichever incarnation has pending work, so the
-        // gated sweeps publish it. One state read per incarnation; the settle's
-        // retirement visit below re-checks the items that were already marked
-        // before this pass.
-        const reconcile=async(item:string)=>{
-            let pending:string|undefined;
-            const visit=async(inc:string)=>{
-                const local=await this.sessions.get(item+"/"+inc);
-                if(!local)return;
-                const after=await local.state();
-                if(this.inflight.has(item) || after.attempts?.length || after.placement || after.intent || after.dirty)
-                    pending=inc;
-            };
-            for(const key of rows.get(item)??[])await visit(String(JSON.parse(key.slice(5))[2]));
-            const open=this.current.get(item);
-            if(open!==undefined && !(rows.get(item)??[]).some(key=>String(JSON.parse(key.slice(5))[2])===open.slice(item.length+1)))
-                await visit(open.slice(item.length+1));
-            if(pending!==undefined){
-                this.touchedItems.add(item);
-                this.current.set(item,item+"/"+pending);
-            }else this.touchedItems.delete(item);
-        };
         for(const item of ids)this.observe(item,this.serialize(item,async()=>{
+            const inbox=inboxItems.has(item);
+            const reopen=full || this.unopenedItems.has(item);
+            if(!inbox && !reopen && !this.touchedItems.has(item))return;
             if(await this.sizePaused(item))return;
-            if(inboxItems.has(item)){
-                for(const key of rows.get(item)??[])await this.storedItem(item,key);
-                await this.drain(item);
-                if(full)await reconcile(item);
-                await this.publish(item);
-                return;
+            const keys=rows.get(item)??[];
+            if(reopen || inbox){
+                this.unopenedItems.delete(item);
+                for(const key of keys){
+                    const previous=this.current.get(item);
+                    try{await this.storedItem(item,key)}
+                    catch(error){
+                        this.unopenedItems.add(item);
+                        const current=this.current.get(item);
+                        if(current!==undefined && !this.sessions.has(current) &&
+                            previous!==undefined && this.sessions.has(previous))this.current.set(item,previous);
+                        if(error instanceof TooLarge)await this.pauseSize(item);
+                        else this.adapter.problem(item,error);
+                    }
+                }
             }
-            // The first pass after startup is full by design — persisted pending
-            // offline edits flush there; later passes trust that any mutation goes
-            // through a marking path, flush() included.
-            if(full){
-                for(const key of rows.get(item)??[])await this.storedItem(item,key);
-                await reconcile(item);
-                await this.publish(item);
-                return;
+            if(inbox)await this.drain(item);
+            // Mark durable work before publish can fail. Later sweeps only check
+            // sibling rows for IDs that already have a reason to run.
+            if(reopen || keys.length>1){
+                const key=await this.reconcilePending(item,keys);
+                if(key!==undefined)this.current.set(item,key);
             }
-            if(this.touchedItems.has(item))await this.publish(item);
+            await this.publish(item);
         }));
         if(full){
             this.settledOnce=true;
@@ -580,8 +564,35 @@ export class VaultClient {
             // re-mark, so the order is safe. Marks made after this snapshot are left
             // for later sweeps.
             for(const item of [...this.touchedItems])
-                this.observe(item,this.serialize(item,()=>reconcile(item)));
+                this.observe(item,this.serialize(item,async()=>{
+                    const key=await this.reconcilePending(item,rows.get(item)??[]);
+                    if(key!==undefined)this.current.set(item,key);
+                }));
         }
+    }
+    // Run inside the item's chain. The shared mark belongs to every incarnation,
+    // including one that has yet to open successfully.
+    private async reconcilePending(item:string,rows:string[]){
+        const flight=this.inflight.get(item);
+        if(flight){
+            this.touchedItems.add(item);
+            return flight.key;
+        }
+        const keys=new Set(rows.map(row=>item+"/"+String(JSON.parse(row.slice(5))[2])));
+        const current=this.current.get(item);
+        if(current!==undefined)keys.add(current);
+        let pending:string|undefined,attempt:string|undefined;
+        for(const key of keys){
+            const local=await this.sessions.get(key);
+            if(!local)continue;
+            const state=await local.state();
+            if(state.attempts?.length)attempt=key;
+            else if(state.placement || state.intent || state.dirty)pending=key;
+        }
+        const next=attempt??pending;
+        if(next!==undefined || this.unopenedItems.has(item))this.touchedItems.add(item);
+        else this.touchedItems.delete(item);
+        return next;
     }
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
@@ -647,23 +658,16 @@ export class VaultClient {
                     }
                 });
                 if(this.inflight.get(item)?.op===f.op)this.inflight.delete(item);
+                const published=this.current.get(item);
                 await this.publish(item);
-                // Retire only when nothing is pending after the answer and its
-                // follow-up publish — the same fields waitingReason reads. An
-                // answer that leaves work (a refusal keeping the attempt, a
-                // blocked item, a put still in flight, or one merely prepared
-                // and undispatched) keeps its mark so gated sweeps resume it.
-                // The check runs after the publish because the ok-advance
-                // projects a fresh intent that only that publish consumes.
-                // Ordering rule: every touchedItems mutation — add and delete —
-                // happens inside a per-item serialize action, so marks and
-                // retires are totally ordered by the chain: a queued mutation's
-                // mark lands after a running answer's retire, never before it.
-                // Marks are reconciled with state at the answer tail, at the
-                // settle point, and at the first pass's completion alike.
-                const after=await local.state();
-                if(!this.inflight.has(item) && !after.attempts?.length && !after.placement && !after.intent && !after.dirty)
-                    this.touchedItems.delete(item);
+                const rows=await this.storedKeys(item);
+                const next=await this.reconcilePending(item,rows);
+                // Keep the host's current incarnation, but allow a pending sibling
+                // to send as soon as the answered put has released the flight.
+                if(!this.inflight.has(item) && next!==undefined && next!==published && next!==flight[1].key){
+                    await this.publish(item,true,next);
+                    await this.reconcilePending(item,rows);
+                }
             }));
             return;
         }
@@ -932,9 +936,9 @@ export class VaultClient {
             }
         });
     }
-    private async publish(item:string,recheckUnchanged=true):Promise<void> {
+    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item)):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
-        const local=await this.localFor(item); if(!local)return;
+        const local=key===undefined?undefined:await this.sessions.get(key); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
         if(rev!==undefined && this.connection.canWrite(this.keys.epoch) && (this.status==="synced" || this.status==="daily limit")){
             const generation=this.generation;
@@ -958,7 +962,7 @@ export class VaultClient {
         if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
             this.sessions.delete(item+"/"+state.base.incarnation);
             if(checked.kind==="no-room")this.noRoom.add(item);
-            await this.storedItem(item);
+            await this.storedItem(item,'item/'+JSON.stringify([this.codec.vault,item,state.base.incarnation]));
             this.adapter.problem(item,Error(checked.kind==="no-room"?"no room for this file on this device":"File write unfinished"));
             return;
         }
@@ -969,7 +973,7 @@ export class VaultClient {
             // Dispatch has consumed the failed verification. Recheck the recovered no-op once.
             const before=intent.sample, live=local.sample();
             if(live.generation===before.generation && live.diskGeneration===before.diskGeneration && live.value===before.value)
-                return this.publish(item,false);
+                return this.publish(item,false,key);
         }
         await local.finish();
         await this.adapter.presented?.(item,local);
@@ -978,7 +982,7 @@ export class VaultClient {
             ref.stage && (await this.db.keys(this.prefix+"chunk/"+ref.stage+"/")).length))await this.attachmentWritten(item,ref);
         await local.freeze();
         if(rev===undefined && (await local.state()).placement?.fetchRevision!==undefined &&
-            (this.status==="synced" || this.status==="daily limit"))return this.publish(item);
+            (this.status==="synced" || this.status==="daily limit"))return this.publish(item,true,key);
         if(this.status!=="synced" || this.inflight.has(item) || this.blocked.has(item))return;
         let p=await local.enqueue();
         if(p && p.epoch!==this.keys.epoch){
