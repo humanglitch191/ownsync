@@ -17,7 +17,8 @@ export interface Action<T> {
 export interface List<T> {
 	title: string;
 	empty: string;
-	load(cursor?: string): Promise<Page<T>>;
+	/** An unavailable read may leave the screen without a page. */
+	load(cursor?: string): Promise<Page<T> | undefined>;
 	/** Changes when anything shown about the item changes: an action is only ever run on what was on screen. */
 	key(item: T): string;
 	name(item: T): string;
@@ -72,7 +73,10 @@ export class Flow<T> {
 	busy = false;
 	loading = false;
 	loadFailed = false;
-	message = "";
+	hasPage = false;
+	private loadMessage = "";
+	private actionMessage = "";
+	get message() { return this.loadMessage || this.actionMessage; }
 	/** The open window's redraw; without a window a result is told as a notice. */
 	redraw?: () => void;
 	private loadSeq = 0;
@@ -87,23 +91,26 @@ export class Flow<T> {
 		this.loading = false;
 		this.loadFailed = true;
 		if (!cursor) {
+			this.hasPage = false;
 			this.items = [];
 			this.next = undefined;
 		}
-		if (!keepMessage) this.message = isOfflineError(e) ? OFFLINE : LOAD_FAILED;
+		if (!keepMessage) this.loadMessage = isOfflineError(e) ? OFFLINE : LOAD_FAILED;
 		this.redraw?.();
 	}
 
 	private applyPage(page: Page<T>, append: boolean) {
 		this.loading = false;
 		this.loadFailed = false;
+		this.hasPage = true;
+		this.loadMessage = "";
 		const items = Array.isArray(page) ? page : (page as { items: readonly T[] }).items;
 		this.next = Array.isArray(page) ? undefined : (page as { next?: string }).next;
 		this.items = append ? [...this.items, ...items] : items;
 		const keys = new Set(this.items.map(item => this.list.key(item)));
 		if (this.asking && !this.asking.items.every(item => keys.has(this.list.key(item)))) {
 			this.asking = undefined;
-			this.message = CHANGED;
+			this.actionMessage = CHANGED;
 		}
 		this.redraw?.();
 	}
@@ -111,8 +118,10 @@ export class Flow<T> {
 	setList(list: List<T>) {
 		if (this.busy) return;
 		this.list = list;
+		this.hasPage = false;
 		this.asking = undefined;
-		this.message = "";
+		this.actionMessage = "";
+		this.loadMessage = "";
 		this.items = [];
 		this.next = undefined;
 		return this.refresh();
@@ -127,14 +136,19 @@ export class Flow<T> {
 		return Promise.resolve()
 			.then(() => this.list.load(cursor))
 			.then(
-				page => { if (seq === this.loadSeq) this.applyPage(page, !!cursor); },
+				page => {
+					if (seq !== this.loadSeq) return;
+					if (page === undefined) this.clearPage();
+					else this.applyPage(page, !!cursor);
+				},
 				e => { if (seq === this.loadSeq) this.failLoad(cursor, e, keepMessage); },
 			);
 	}
 
 	async press(action: Action<T>, items: readonly T[]) {
 		if (this.busy || !items.length || (action.ask && !this.redraw)) return;
-		this.message = "";
+		this.actionMessage = "";
+		this.loadMessage = "";
 		if (action.ask && !(this.asking?.action === action && this.sameItems(this.asking.items, items))) {
 			this.asking = { action, items };
 			this.redraw?.();
@@ -147,7 +161,7 @@ export class Flow<T> {
 			.then(() => action.run(items))
 			.catch(e => isOfflineError(e) ? "offline" : undefined);
 		this.busy = false;
-		this.message = formatResult(result, action.done);
+		this.actionMessage = formatResult(result, action.done);
 		if (this.redraw) await this.refresh(undefined, true);
 		else this.tell(this.message);
 	}
@@ -157,11 +171,22 @@ export class Flow<T> {
 		this.redraw?.();
 	}
 
+	clearPage() {
+		this.loadSeq++;
+		this.loading = this.loadFailed = this.hasPage = false;
+		this.loadMessage = "";
+		this.items = [];
+		this.next = undefined;
+		this.asking = undefined;
+		this.redraw?.();
+	}
+
 	close() {
 		this.loadSeq++;
 		this.loading = false;
 		this.redraw = undefined;
 		this.asking = undefined;
-		this.message = "";
+		this.actionMessage = "";
+		this.loadMessage = "";
 	}
 }

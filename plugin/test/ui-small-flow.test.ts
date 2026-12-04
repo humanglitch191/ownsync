@@ -178,3 +178,28 @@ test("unsaved: damaged offers hide Restore and missing edits are shown via previ
 	assert.equal(restore.when?.([offers[1]!]), false);
 	assert.match(list.detail(offers[1]!), /Damaged copy/);
 });
+
+test("successful retry clears load text while preserving an earlier action result", async () => {
+	const r = rig([note(1)]);
+	await r.ready;
+	const load = r.flow.list.load;
+	r.flow.list.load = async () => { throw Error("broken read"); };
+	await r.flow.refresh();
+	assert.equal(r.flow.message, LOAD_FAILED);
+	r.flow.list.load = load;
+	await r.flow.refresh();
+	assert.equal(r.flow.message, "");
+
+	const action = r.press(2, r.flow.items);
+	await tick();
+	r.answers[0]!.resolve("done");
+	await action;
+	const actionMessage = r.flow.message;
+	assert.match(actionMessage, /^Restored\./);
+	r.flow.list.load = async () => { throw Error("broken read"); };
+	await r.flow.refresh();
+	assert.equal(r.flow.message, LOAD_FAILED);
+	r.flow.list.load = load;
+	await r.flow.refresh();
+	assert.equal(r.flow.message, actionMessage);
+});

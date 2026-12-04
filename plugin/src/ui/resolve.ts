@@ -14,7 +14,7 @@ export interface ResolvePart {
 }
 
 interface ResolveHost {
-	parts(): Promise<readonly ResolvePart[]>;
+	parts(): Promise<readonly ResolvePart[] | undefined>;
 	done?(parts:readonly ResolvePart[]):Promise<Result>;
 	resolve(part: ResolvePart, choice: ResolveChoice): Promise<Result>;
 }
@@ -74,7 +74,7 @@ function renderSide(parent: HTMLElement, role: "Mine" | "Theirs", text: string, 
 }
 
 /** Mounts a collapsed-by-default resolve banner into `containerEl` above the note editor. */
-export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolvePart>, before?: Element) {
+export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolvePart>, before?: Element, loadOnMount = true) {
 	let expanded = false;
 	const rootEl = containerEl.createEl("section", {
 		cls: "ownsync-resolve",
@@ -94,7 +94,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 
 	const draw = () => {
 		const items = flow.items;
-		const msg = flow.message === "Part resolved."
+		const msg = flow.message === "Part resolved." && flow.hasPage
 			? (items.length ? `Part resolved. ${summaryText(items.length)}.` : "All conflicted parts resolved.")
 			: flow.message;
 		statusEl.setText(flow.busy ? "Applying…" : msg);
@@ -129,7 +129,7 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 	});
 
 	flow.redraw = draw;
-	if (flow.busy) draw();
+	if (flow.busy || !loadOnMount) draw();
 	else void flow.refresh();
 
 	return {

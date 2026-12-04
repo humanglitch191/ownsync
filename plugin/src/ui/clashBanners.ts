@@ -1,7 +1,8 @@
 import {ChangeSet} from '@codemirror/state';
 import type {App,MarkdownView} from 'obsidian';
-import {Flow,type Result} from './flow';
+import {Flow,isOfflineError,type Result} from './flow';
 import {mountResolveBanner,resolveList,type ResolveChoice,type ResolvePart} from './resolve';
+import {say} from '../notice';
 import {spans} from '../merge/markdown';
 import type {VaultSession} from '../session';
 import type {Sample,VersionKey} from '../engine/item';
@@ -29,11 +30,20 @@ function findSide(side:Side,map:ChangeSet,text:string):[number,number]|undefined
     const from=map.mapPos(side.start,-1),to=map.mapPos(side.end,1);
     if(text.slice(from,to)===side.text)return [from,to];
 }
+type Banner={
+    item:string;op?:string;flow:Flow<ResolvePart>;banner:ReturnType<typeof mountResolveBanner>;
+    dispose:()=>void;visible:()=>boolean;ready:boolean;generation:number;
+    retried:boolean;retry?:ReturnType<typeof setTimeout>;
+};
+const connectionError=(e:unknown)=>isOfflineError(e) || e instanceof Error &&
+    (e.message==='Connection unavailable'||e.message==='Connection changed');
+
 export class ClashBanners{
-    private banners=new Map<MarkdownView,{item:string;op?:string;flow:Flow<ResolvePart>;banner:ReturnType<typeof mountResolveBanner>}>();
+    private banners=new Map<MarkdownView,Banner>();
     private answered=new Map<string,Set<string>>();
-    constructor(private app:App,private session:VaultSession,private current:()=>boolean){}
-    close(){for(const h of this.banners.values())h.banner.destroy();this.banners.clear()}
+    private failed=new Set<string>();
+    constructor(private app:App,private session:VaultSession,private current:()=>boolean,private sessionReady:()=>boolean){}
+    close(){for(const h of this.banners.values())h.dispose();this.banners.clear();this.failed.clear()}
     layout(){
         const present=new Set<MarkdownView>();
         for(const leaf of this.app.workspace.getLeavesOfType('markdown')){
@@ -41,31 +51,93 @@ export class ClashBanners{
             const source=view.contentEl?.querySelector(':scope > .markdown-source-view');
             if(!item||!source||view.getMode()!=='source')continue;
             present.add(view);
+            const doc=source.ownerDocument,win=doc.defaultView;
             const prior=this.banners.get(view);
-            if(prior?.item===item)continue;
-            prior?.banner.destroy();
-            const flow=new Flow(resolveList({
-                parts:()=>this.parts(item),resolve:(p,c)=>this.answer(item,p as Part,c),
+            if(prior?.item===item && prior.banner.element.ownerDocument===doc){this.update(prior);continue}
+            prior?.dispose();
+            const flow:Flow<ResolvePart>=new Flow(resolveList({
+                parts:()=>this.load(h),resolve:(p,c)=>this.answer(item,p as Part,c),
                 done:rows=>this.done(item,rows as Part[])
             }),()=>{});
-            const banner=mountResolveBanner(view.contentEl,flow,source);
-            this.banners.set(view,{item,flow,banner});
+            const banner=mountResolveBanner(view.contentEl,flow,source,false);
+            const onVisibility=()=>this.update(h);
+            const h:Banner={item,flow,banner,ready:false,generation:0,retried:false,
+                visible:()=>!doc.hidden && win?.navigator.onLine!==false &&
+                    source.ownerDocument===doc && !!view.file && this.session.itemAt(view.file.path)===item,
+                dispose:()=>{
+                    this.invalidate(h);
+                    doc.removeEventListener('visibilitychange',onVisibility);
+                    win?.removeEventListener('online',onVisibility);
+                    win?.removeEventListener('offline',onVisibility);
+                    banner.destroy();
+                }
+            };
+            doc.addEventListener('visibilitychange',onVisibility);
+            win?.addEventListener('online',onVisibility);
+            win?.addEventListener('offline',onVisibility);
+            this.banners.set(view,h);
+            this.update(h);
         }
-        for(const [view,h] of this.banners)if(!present.has(view)){h.banner.destroy();this.banners.delete(view)}
+        for(const [view,h] of this.banners)if(!present.has(view)){h.dispose();this.banners.delete(view)}
+        const items=new Set([...this.banners.values()].map(h=>h.item));
+        for(const item of this.failed)if(!items.has(item))this.failed.delete(item);
     }
-    refresh(){
-        for(const h of this.banners.values())if(!h.banner.isExpanded())void h.flow.refresh();
+    private invalidate(h:Banner){
+        h.ready=false;h.generation++;h.retried=false;
+        clearTimeout(h.retry);h.retry=undefined;
+        h.flow.clearPage();
     }
+    private update(h:Banner,refresh=false){
+        if(!this.current()||!this.sessionReady()||!h.visible()){
+            if(h.ready)this.invalidate(h);
+            return;
+        }
+        const becameReady=!h.ready;
+        h.ready=true;
+        if((becameReady||refresh)&&!h.flow.loading)void h.flow.refresh();
+    }
+    refresh(){for(const h of this.banners.values())this.update(h,true)}
     changed(item:string,op:string){
         for(const h of this.banners.values())if(h.item===item && h.op!==op){
-            h.op=op;if(!h.banner.isExpanded()&&!h.flow.loading)void h.flow.refresh();
+            h.op=op;this.update(h,!h.banner.isExpanded());
         }
     }
-    async parts(item:string):Promise<Part[]>{
+    private async load(h:Banner){
+        const generation=h.generation;
+        const valid=()=>h.ready && h.generation===generation && this.current() && this.sessionReady() && h.visible();
+        if(!valid())return;
+        const report=()=>{
+            if(this.failed.has(h.item))return;
+            this.failed.add(h.item);
+            say("Ownsync couldn't load conflicted parts.",4000);
+        };
+        try{
+            let unreadable=false;
+            const parts=await this.parts(h.item,valid,()=>{unreadable=true});
+            if(!valid())return;
+            clearTimeout(h.retry);h.retry=undefined;h.retried=false;
+            if(unreadable)report();
+            else this.failed.delete(h.item);
+            return unreadable && !parts.length ? undefined : parts;
+        }catch(e){
+            if(!valid())return;
+            if(!connectionError(e))report();
+            else if(!h.retried){
+                // A socket can stop accepting reads just before its status changes.
+                h.retried=true;
+                h.retry=setTimeout(()=>{
+                    h.retry=undefined;
+                    if(valid())this.update(h,true);
+                },250);
+            }
+        }
+    }
+    async parts(item:string,valid=this.current,onUnreadable?:()=>void):Promise<Part[]>{
         const s=this.session,c=s.client,{state,screen}=await s.review(item),base=state.base;
-        if(!this.current() || base.deleted || typeof screen.value!=='string')return [];
+        if(!valid() || base.deleted || typeof screen.value!=='string')return [];
         const text=screen.value,sample={...screen,value:text},op=base.op,parts:Part[]=[];
         const versions=(await c.versions(item)).filter(v=>v.reason==='clash');
+        if(!valid())return [];
         const pending=state.replacement?.release??[];
         const groups=new Map<number,VersionKey[]>();
         for(const v of versions){
@@ -76,12 +148,19 @@ export class ClashBanners{
         for(const [rev,keys] of groups){
             keys.sort((a,b)=>a.n-b.n);
             for(let i=0;i<keys.length;i+=2){
+                if(!valid())return [];
                 const slots=keys.slice(i,i+2),group=item+'/'+rev+'/'+slots[0]!.n;
                 let remote:Awaited<ReturnType<typeof c.version>>,mine:typeof base.content;
                 try{
                     remote=await c.version(item,slots[0]!);
+                    if(!valid())return [];
                     mine=slots[1]?(await c.version(item,slots[1])).content:base.content;
-                }catch{continue}
+                }catch(e){
+                    if(connectionError(e))throw e;
+                    onUnreadable?.();
+                    continue;
+                }
+                if(!valid())return [];
                 const theirs=remote.content;
                 const writer=Object.keys(remote.last).find(key=>remote.last[key]===remote.op);
                 if(typeof mine!=='string'||typeof theirs!=='string')continue;
@@ -114,7 +193,7 @@ export class ClashBanners{
                         if(key!==undefined)regions.set(key,{part,revision:remote.rev});
                     }
                 }
-                if(!hasChoice && release.length && (mine!==theirs || text.includes(mine)) && this.current() &&
+                if(!hasChoice && release.length && (mine!==theirs || text.includes(mine)) && valid() &&
                     await c.replace(item,text,sample,op,release))this.answered.delete(group);
             }
         }

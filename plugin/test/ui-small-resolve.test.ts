@@ -8,7 +8,7 @@ import type { ResolveChoice, ResolvePart } from "../src/ui/resolve";
 
 const stub = fileURLToPath(new URL("./ui-small-obsidian.ts", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { obsidian: stub }, tryNative: false });
-const { FakeEl } = jiti("./ui-small-obsidian.ts") as typeof import("./ui-small-obsidian");
+const { FakeEl, Notice } = jiti("./ui-small-obsidian.ts") as typeof import("./ui-small-obsidian");
 const { CHANGED, FAILED, Flow, NO_ROOM, OFFLINE, UNKNOWN } = jiti("../src/ui/flow.ts") as typeof import("../src/ui/flow");
 const { mountResolveBanner, partHeading, resolveList, summaryText } = jiti("../src/ui/resolve.ts") as typeof import("../src/ui/resolve");
 
@@ -328,7 +328,7 @@ test("successive remote saves share one answer and a second region keeps its pro
 				return true;
 			},
 		},
-	} as never, () => true);
+	} as never, () => true, () => true);
 	const stale = (await host.parts("note"))[0]!;
 	listed = rows;
 	assert.equal(await host["answer"]("note", stale, "theirs"), "changed");
@@ -365,7 +365,7 @@ test("an unreadable saved copy leaves its pair protected and another pair availa
 				return true;
 			},
 		},
-	} as never, () => true);
+	} as never, () => true, () => true);
 	const parts = await host.parts("note");
 	assert.equal(parts.length, 1);
 	assert.equal(parts[0]!.theirs, theirs);
@@ -388,7 +388,7 @@ test("zero-row cleanup needs accounted-for text and an accepted guarded replacem
 			version: async (_: string, k: { n: number }) => ({ content: k.n === 1 ? theirs : mine, last: {} }),
 			replace: async (...args: unknown[]) => { calls.push(args); return accepted; },
 		},
-	} as never, () => true);
+	} as never, () => true, () => true);
 	assert.equal((await host.parts("note")).length, 1); // Only Mine matches.
 	screen.value = "manual edit\n";
 	assert.deepEqual(await host.parts("note"), []); // Neither side matches.
@@ -408,4 +408,173 @@ test("zero-row cleanup needs accounted-for text and an accepted guarded replacem
 	screen.value = mine;
 	assert.deepEqual(await host.parts("note"), []);
 	assert.deepEqual(calls.pop(), ["note", mine, screen, "head", slots]);
+});
+
+function resumeRig(count = 1) {
+	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
+	const win = Object.assign(new EventTarget(), { navigator: { onLine: true } });
+	const doc = Object.assign(new EventTarget(), { hidden: false, defaultView: win, activeElement: null });
+	const views = Array.from({length: count}, () => {
+		const contentEl = new FakeEl("div");
+		contentEl.ownerDocument = doc;
+		contentEl.createDiv({cls: "markdown-source-view"});
+		return {contentEl, file: {path: "Note.md"}, getMode: () => "source"};
+	});
+	const slots = [1, 2].map(n => ({rev: 4, n, reason: "clash"}));
+	const pending: ReturnType<typeof deferred<typeof slots>>[] = [];
+	const state = {ready: false};
+	const applied = deferred<boolean>();
+	const host = new ClashBanners({
+		workspace: {getLeavesOfType: () => views.map(view => ({view}))},
+	} as never, {
+		itemAt: (path: string) => path,
+		review: async () => ({screen: {value: "mine\n"}, state: {base: {op: "head", content: "mine\n"}}}),
+		client: {
+			versions: () => {
+				const request = deferred<typeof slots>();
+				pending.push(request);
+				return request.promise;
+			},
+			version: async (_: string, k: {n: number}) => ({content: k.n === 1 ? "theirs\n" : "mine\n", last: {}}),
+			resolve: () => applied.promise,
+		},
+	} as never, () => true, () => state.ready);
+	const setReady = (ready: boolean) => { state.ready = ready; host.refresh(); };
+	const hide = (hidden: boolean) => { doc.hidden = hidden; doc.dispatchEvent(new Event("visibilitychange")); };
+	const root = (i = 0) => views[i]!.contentEl.children[0]!;
+	return {host, setReady, hide, root, pending, slots, views, applied};
+}
+
+test("clash banner waits for readiness and reloads the same note through hidden and reconnect races", async () => {
+	const r = resumeRig();
+	const notices = Notice.shown.length;
+	r.host.layout();
+	await tick();
+	assert.equal(r.pending.length, 0);
+
+	r.setReady(true);
+	await tick();
+	assert.equal(r.pending.length, 1);
+	r.hide(true);
+	r.setReady(false);
+	r.hide(false);
+	await tick();
+	assert.equal(r.pending.length, 1);
+
+	r.setReady(true);
+	await tick();
+	r.pending[1]!.resolve(r.slots);
+	await tick();
+	assert.equal(toggleBtnOf(r.root())!.hidden, false);
+	toggleBtnOf(r.root())!.onclick?.();
+	r.pending[0]!.reject(Error("Connection changed"));
+	await tick();
+	assert.equal(toggleBtnOf(r.root())!.attrs["aria-expanded"], "true");
+
+	r.host.refresh();
+	await tick();
+	r.hide(true);
+	r.hide(false); // The owner document woke while the connection remained available.
+	await tick();
+	r.pending[3]!.resolve(r.slots);
+	r.pending[2]!.resolve([]); // Late success must not clear the current conflict.
+	await tick();
+	assert.equal(toggleBtnOf(r.root())!.hidden, false);
+	assert.equal(r.root().children[0]!.text, "");
+	assert.equal(Notice.shown.length, notices);
+	r.host.close();
+});
+
+test("real clash read failures show one short Notice across leaves and resume; success restores the conflict", async () => {
+	const r = resumeRig(2);
+	const notices = Notice.shown.length;
+	r.host.layout();
+	r.setReady(true);
+	await tick();
+	for (const load of r.pending) load.reject(Error("Invalid Worker response"));
+	await tick();
+	assert.deepEqual(Notice.shown.slice(notices), ["Ownsync couldn't load conflicted parts."]);
+	assert.equal(r.root().children[0]!.text, "");
+	assert.equal(r.root(1).children[0]!.text, "");
+
+	r.hide(true);
+	r.setReady(false);
+	r.hide(false);
+	r.setReady(true);
+	await tick();
+	r.pending[2]!.reject(Error("Invalid Worker response"));
+	r.pending[3]!.reject(Error("Invalid Worker response"));
+	await tick();
+	assert.equal(Notice.shown.length, notices + 1);
+
+	r.host.refresh();
+	await tick();
+	r.pending[4]!.resolve(r.slots);
+	r.pending[5]!.resolve(r.slots);
+	await tick();
+	assert.equal(toggleBtnOf(r.root())!.hidden, false);
+	assert.equal(toggleBtnOf(r.root(1))!.hidden, false);
+	r.host.close();
+});
+
+test("connection race gets one bounded retry and pending work is discarded when the pane switches or closes", async t => {
+	t.mock.timers.enable({apis: ["setTimeout"]});
+	const r = resumeRig();
+	const notices = Notice.shown.length;
+	r.host.layout();
+	r.setReady(true);
+	await tick();
+	r.pending[0]!.reject(Error("Connection unavailable"));
+	await tick();
+	t.mock.timers.tick(250);
+	await tick();
+	r.pending[1]!.reject(Error("Connection changed"));
+	await tick();
+	t.mock.timers.tick(1000);
+	await tick();
+	assert.equal(r.pending.length, 2);
+
+	r.hide(true);
+	r.hide(false);
+	await tick();
+	r.pending[2]!.reject(Error("Connection unavailable"));
+	await tick();
+	r.views[0]!.file.path = "Other.md";
+	r.host.layout();
+	await tick();
+	t.mock.timers.tick(250);
+	await tick();
+	assert.equal(r.pending.length, 4);
+	r.host.close();
+	r.pending[3]!.reject(Error("Invalid Worker response"));
+	r.hide(true);
+	r.hide(false);
+	await tick();
+	assert.equal(r.pending.length, 4);
+	assert.equal(Notice.shown.length, notices);
+});
+
+test("a running conflict action retains its result through readiness loss and a failed follow-up read", async () => {
+	const r = resumeRig();
+	r.host.layout();
+	r.setReady(true);
+	await tick();
+	r.pending[0]!.resolve(r.slots);
+	await tick();
+	toggleBtnOf(r.root())!.onclick?.();
+	partButtons(r.root(), "Part 1 of 1")[0]!.onclick?.();
+	await tick();
+	r.pending[1]!.resolve(r.slots); // Revalidate the explicit action.
+	await tick();
+
+	r.setReady(false);
+	r.setReady(true);
+	assert.equal(r.root().children[0]!.text, "Applying…");
+	r.applied.resolve(true);
+	await tick();
+	assert.equal(r.pending.length, 3);
+	r.pending[2]!.reject(Error("Connection changed"));
+	await tick();
+	assert.equal(r.root().children[0]!.text, "Part resolved.");
+	r.host.close();
 });

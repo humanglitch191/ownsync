@@ -591,10 +591,12 @@ export default class OwnsyncPlugin extends Plugin {
                 }catch(e){await session.stop();throw e}
             }
             this.setSession(session);this.screens=new SessionScreens(this.app,session,()=>this.session===session,this.snapshotsOn);
-            this.banners=new ClashBanners(this.app,session,()=>this.session===session);
+            let started=false;
+            this.banners=new ClashBanners(this.app,session,()=>this.session===session,
+                ()=>started && (this.status==='synced'||this.status==='daily limit'));
             this.extensions.splice(0,this.extensions.length,session.extension,session.live.extension);
             this.app.workspace.updateOptions();
-            try{await session.start(navigator.onLine);this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
+            try{await session.start(navigator.onLine);started=true;this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
             return session;
         }catch(e){await store.close();throw e}
     }
@@ -991,7 +993,8 @@ export default class OwnsyncPlugin extends Plugin {
 		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${this.statusText}`);
 		this.onStatusChange?.();
 		this.refreshStatus();
-		if(status==='synced' && changed){this.banners?.refresh();this.app.secretStorage.setSecret("ownsync-owner-code","");void this.reportNames().catch(()=>{})}
+		if(changed)this.banners?.refresh();
+		if(status==='synced' && changed){this.app.secretStorage.setSecret("ownsync-owner-code","");void this.reportNames().catch(()=>{})}
         if (!changed) return; // problems call this again in the same state: tell once per change
 		if (status === "update needed") {
 			const notice = new Notice(createFragment(f => {

@@ -20,6 +20,7 @@ export class FakeEl {
 	set hidden(v: boolean) { if (v) this.attrs.hidden = ""; else delete this.attrs.hidden; }
 	createEl(tag: string, opts?: { text?: string; attr?: Record<string, string>; cls?: string }) {
 		const el = new FakeEl(tag, opts);
+		el.ownerDocument = this.ownerDocument;
 		this.append(el);
 		return el;
 	}
