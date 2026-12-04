@@ -69,7 +69,7 @@ Your Worker's address is your dashboard. Pick a vault at the top of the sidebar.
 
 Your Worker updates itself, or it doesn't, depending on one file in the repository Cloudflare made in your account when you deployed.
 
-**Have an Update Ownsync workflow** (on GitHub: **Actions → Update Ownsync**)? Then your Worker updates itself. Once a day the workflow looks for a new Ownsync release and installs it once it has been out for 3 days, and Cloudflare redeploys your Worker in a minute or two. To apply the newest release now instead of waiting, open that workflow and choose **Run workflow**. The full details, including how to turn the updater off, are in [Updating](updating.md#update-the-worker-first).
+**Have an Update Ownsync workflow** (on GitHub: **Actions → Update Ownsync**)? Then your Worker updates itself. Once a day the workflow looks for a new Ownsync release and installs one only after the updater has first seen it, unchanged, 3 days ago or more; **Run workflow** skips the wait. Cloudflare then redeploys your Worker in a minute or two. A release that changes how your Worker stores data never installs on its own: the daily run tells you, and **Run workflow** installs it. The full details, including how to turn the updater off, are in [Updating](updating.md#update-the-worker-first).
 
 **No Update Ownsync workflow?** Cloudflare's Deploy button doesn't add one, so your Worker stays on the version you deployed until you add it yourself:
 
@@ -77,7 +77,7 @@ Your Worker updates itself, or it doesn't, depending on one file in the reposito
 2. Open [the workflow in Ownsync's repository](https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml), press **Raw**, copy everything, and paste it into your file. Commit.
 3. If GitHub asks you to enable workflows, do that.
 
-From then on the daily run takes over: your Worker catches up to the newest release that has passed its 3-day wait, and **Run workflow** installs the newest one now. The plugin in Obsidian doesn't update your Worker, so after it is updated, update the plugin too with Obsidian's **Settings → Community plugins → Check for updates**.
+From then on the daily run takes over: your Worker catches up to the newest release the updater has watched, unchanged, for 3 days, and **Run workflow** installs the newest one now. The plugin in Obsidian doesn't update your Worker, so after it is updated, update the plugin too with Obsidian's **Settings → Community plugins → Check for updates**.
 
 ## Read Status
 
