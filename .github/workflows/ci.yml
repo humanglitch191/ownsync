@@ -26,6 +26,7 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             plugin/package-lock.json
             server/package-lock.json
 
@@ -56,3 +57,14 @@ jobs:
         run: |
           npm test
           npm run build
+
+      - name: Reproduce the directory review from a clean root checkout
+        run: |
+          review=$(mktemp -d)
+          git archive HEAD | tar -x -C "$review"
+          cd "$review"
+          npm ci --ignore-scripts
+          npm run review:source
+          npm run build
+          cmp main.js "$GITHUB_WORKSPACE/plugin/main.js"
+          cmp styles.css "$GITHUB_WORKSPACE/plugin/styles.css"

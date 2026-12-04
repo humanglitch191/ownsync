@@ -4,3 +4,5 @@ server/.wrangler/
 server/worker-configuration.d.ts
 .claude/
 server/.dev.vars
+/main.js
+/styles.css

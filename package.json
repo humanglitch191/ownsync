@@ -2,6 +2,25 @@
 	"name": "ownsync",
 	"private": true,
 	"scripts": {
-		"verify": "npm test --prefix protocol && npm ci --prefix plugin && npm ci --prefix server && npm test --prefix plugin && OWNSYNC_OPEN_BYTES=8000000 npm run build --prefix plugin && npm run typecheck --prefix server && npm test --prefix server"
+		"verify": "npm test --prefix protocol && npm ci --prefix plugin && npm ci --prefix server && npm test --prefix plugin && OWNSYNC_OPEN_BYTES=8000000 npm run build --prefix plugin && npm run typecheck --prefix server && npm test --prefix server",
+		"review:source": "node scripts/check-review-deps.mjs && tsc -p tsconfig.json && tsc -p server && eslint --config scripts/review.config.mjs --max-warnings 0 \"plugin/src/**/*.ts\" \"server/src/**/*.ts\" protocol/ownsync.ts",
+		"build": "OWNSYNC_OPEN_BYTES=41943040 npm run build --prefix plugin && cp plugin/main.js plugin/styles.css ."
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "5.20261113.1",
+		"@codemirror/state": "6.5.0",
+		"@codemirror/view": "6.38.6",
+		"@simplewebauthn/server": "14.1.0",
+		"@types/qrcode": "1.5.6",
+		"esbuild": "0.25.5",
+		"eslint": "9.39.5",
+		"eslint-plugin-obsidianmd": "0.6.0",
+		"fake-indexeddb": "6.2.8",
+		"jiti": "2.6.1",
+		"obsidian": "1.13.1",
+		"qrcode": "1.5.4",
+		"typescript": "5.8.3",
+		"typescript-eslint": "8.74.0",
+		"yjs": "13.6.33"
 	}
 }
