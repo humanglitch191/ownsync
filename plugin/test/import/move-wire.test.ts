@@ -8,7 +8,7 @@ import { IDBFactory } from "fake-indexeddb";
 import * as Y from "yjs";
 import * as P from "../../../protocol/ownsync";
 import { moveEndpoint, moveVault, type MoveHost } from "../../src/import/moveVault";
-import { MoveCuts } from "../../src/import/moveSource";
+import { MoveCuts, moveSnapshot } from "../../src/import/moveSource";
 import { noteText } from "../../src/import/yState";
 import { unbase64 } from "../../src/import/move";
 import type { LegacyBackupSource } from "../../src/import/backup";
@@ -41,7 +41,6 @@ async function legacyDatabase(seed: (store: IDBObjectStore) => void) {
 	request.onupgradeneeded = () => {
 		const store = request.result.createObjectStore("kv");
 		store.put({ cursor: 0, synced: true, nextOut: 1 }, "meta");
-		store.put({ cursor: 0 }, "table/meta");
 		store.put({ noteAuthority: true }, "table/note-meta");
 		store.put(true, "table/migrated");
 		seed(store);
@@ -81,6 +80,7 @@ after(() => harness.close());
 
 test("move-wire: a legacy vault moves through the real worker wire", async t => {
 	const factory = await legacyDatabase(store => {
+		store.put({ cursor: 0 }, "table/meta");
 		for (const note of notes) {
 			store.put({ id: note.id, file: note.id, editor: "closed", row: { kind: "note", path: note.path, id: note.id, file: note.id, seq: 1, deleted: null } }, "table/note-state/" + note.id);
 			store.put(noteState(note.text), "state:" + note.id);
@@ -149,16 +149,17 @@ test("move-wire: the worker refuses a wrong-generation claim and a stale stage a
 // The stranded-vault upgrade path (the blocker fix): a pre-table vault — the RAW 0.2.6 fixture, without
 // the attachmentTable marker — first completes the table migration over the legacy wire with the three
 // frames the 0.2.6 plugin speaks (migrationEstimate, genesis; stagePart is covered server-side), and
-// only then runs the 0.2.13 move. The local note text below stands in for the device's pending local
+// only then runs the move. The local note text below stands in for the device's pending local
 // edit: it is the vault's own content, carried through the migration and the move into the engine vault.
-test("move-wire: a pre-table vault completes the 0.2.6 migration over the wire, then moves", async t => {
+test("move-wire: a pre-table vault migrates an empty table and moves without local table metadata", async t => {
 	const old = await harness.open(upgrading);
 	assert.deepEqual(await old.send({ t: "table" }, "format"), { t: "format", table: false });
 	assert.deepEqual(await old.send({ t: "migrationEstimate", writes: genesisWrites(0, 0, 0) }, "migrationBudget"), { t: "migrationBudget", allowed: true });
 	assert.deepEqual(await old.send({ t: "genesis", base: 0, rows: 0 }, "format"), { t: "format", table: true });
+	assert.deepEqual(await old.send({ t: "since", after: 0 }, "tableSynced"), { t: "tableSynced", seq: 0 });
 	old.ws.close();
-	// The server half of the migration is done; the device half is the local table/migrated marker,
-	// which the legacy database below already holds, as a 0.2.6 device does after completing it.
+	// 0.2.6 persists the migrated and note-authority markers, but leaves table/meta absent
+	// when the cursor and intent never change from their defaults.
 	const factory = await legacyDatabase(store => {
 		for (const note of notes) {
 			store.put({ id: note.id, file: note.id, editor: "closed", row: { kind: "note", path: note.path, id: note.id, file: note.id, seq: 1, deleted: null } }, "table/note-state/" + note.id);
@@ -193,4 +194,16 @@ test("move-wire: a pre-table vault completes the 0.2.6 migration over the wire, 
 		received.set(record.row.path, noteText(unbase64(record.state)));
 	}
 	assert.deepEqual(received, new Map([["First.md", "first note text"], ["Second.md", "second note text"]]));
+});
+
+test("move snapshot refuses missing file metadata at a nonzero cut and an explicit cursor mismatch", async () => {
+	const codec = new ItemSeal(keys, { read: async () => undefined, write: async () => { throw Error("unexpected local stage") } }, new OpenBudget(allowance));
+	const cuts = new MoveCuts(keys, 1, 0);
+	for (const [cursor, files] of [[undefined, 1], [1, 0]] as const) {
+		const factory = await legacyDatabase(store => {
+			if (cursor !== undefined) store.put({ cursor }, "table/meta");
+		});
+		await assert.rejects(moveSnapshot(source(factory), keys, codec, cuts, { docs: 0, files, membership: 0 }, async () => undefined),
+			{ message: "Start from a device that has caught up." });
+	}
 });

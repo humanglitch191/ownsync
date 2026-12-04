@@ -58,6 +58,11 @@ export class MoveCuts {
     }
 }
 
+export function canUseImplicitFileCursor(c:{migrated?:true;noteMeta?:{noteAuthority:boolean}},confirmedFiles:number):boolean {
+    // 0.2.6 persists table metadata only when its cursor or intent changes.
+    return confirmedFiles===0 && c.migrated===true && c.noteMeta?.noteAuthority===true;
+}
+
 export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sealer:ItemSeal,cuts:MoveCuts,expected:Position,
     attachmentBytes:(row:Row)=>Promise<Uint8Array|undefined>, frozen?:{delta:import('./frozen').FrozenDelta; start:Position}):Promise<Snapshot>{
     const device=await openDevice(source.factory,source.vaultId);
@@ -89,7 +94,8 @@ export async function moveSnapshot(source:LegacyPrivateSource,keys:VaultKeys,sea
     }
     try{
         const c=await device.catalog(), local=frozen?.start??expected;
-        if(!c.stream || !c.noteMeta?.noteAuthority || !c.migrated || !c.table || c.stream.cursor!==local.docs || c.table.cursor!==local.files ||
+        const filesCaughtUp=c.table===undefined?local.files===0 && canUseImplicitFileCursor(c,expected.files):c.table?.cursor===local.files;
+        if(!c.stream || !c.noteMeta?.noteAuthority || !c.migrated || c.stream.cursor!==local.docs || !filesCaughtUp ||
             keys.state.pending || keys.state.fork || keys.state.removed ||
             keys.state.head?.number!==expected.membership-1 || keys.state.head.epoch!==keys.epoch)
             throw Error('Start from a device that has caught up.');

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import ts from "typescript";
-import { CLOSE, encodeServer, decodeServer, encodeClient, type ClientFrame } from "../src/wire.ts";
+import { CLOSE, decodeServer, encodeClient, type ClientFrame, type ServerFrame } from "../src/wire.ts";
 
 const hooks = registerHooks({resolve(specifier, context, next) {
 	if (specifier === "cloudflare:workers") return {url:"data:text/javascript,export class DurableObject { constructor(ctx, env) {this.ctx=ctx; this.env=env} }", shortCircuit:true};
@@ -22,56 +22,65 @@ const {Vault} = await import("../src/index.ts");
 const {encodeItemClient} = await import("../src/itemsCodec.ts");
 hooks.deregister();
 
-test("a legacy reseal closes update-needed; a migration estimate suspends on the owner and survives it", async () => {
-	// These four tests used to be "reseal/migrationEstimate resumes after rotation on this/another socket".
-	// Plan 023 closed reseal (it still closes here), but the pre-table migration exemption re-opened
-	// migrationEstimate — the one legacy frame left that awaits an owner RPC — so the suspension it
-	// covers is live again: the handler re-checks the socket's token after the await.
-	for (const operation of ["reseal", "migrationEstimate"] as const) {
-		let asked = false;
-		const oldToken = "previous token";
-		const vault = Object.assign(Object.create(Vault.prototype), {
-			token:oldToken, migrated:operation === "reseal",
-			env:{OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() { asked = true; return Promise.resolve(0); }})}},
-			ctx:{getWebSockets:() => [], storage:{transactionSync:(run:()=>void) => run()}}, sql:{exec:() => ({one:() => ({n:0}), toArray:() => []})},
-			count() {}, write() {}, sendRecords() {}, rowsWrittenToday:() => 0,
-		});
-		function socket() {
-			let attachment = {token:oldToken, table:"table session", live:false};
-			const closes: number[] = [], replies: string[] = [];
-			return {closes, replies, deserializeAttachment:() => structuredClone(attachment),
-				serializeAttachment:(a:typeof attachment) => { attachment = structuredClone(a); },
-				send:(bytes:Uint8Array) => replies.push(decodeServer(bytes).t), close:(code:number) => closes.push(code)};
-		}
-		const sender = socket();
-		const id = new Uint8Array(16);
-		const handle = (instance: object, ws: ReturnType<typeof socket>, frame:ClientFrame) =>
-			(instance as {webSocketMessage(ws: unknown, bytes: ArrayBuffer): Promise<void>}).webSocketMessage(ws, encodeClient(frame).buffer);
-		if (operation === "reseal") {
-			await handle(vault, sender, {t:operation, base:1, req:id, file:id, record:id});
-			assert.deepEqual(sender.closes, [CLOSE.updateNeeded]);
-			assert.deepEqual(sender.replies, []);
-			assert.equal(asked, false, "reseal must not ask the owner");
-		} else {
-			// No rotation during the await: the estimate is answered with a budget.
-			await handle(vault, sender, {t:operation, writes:1});
-			assert.deepEqual(sender.closes, []);
-			assert.deepEqual(sender.replies, ["migrationBudget"]);
-			assert.equal(asked, true, "the estimate asks the owner for the shared budget");
-			// A rotation that lands while the estimate awaits the owner is caught after it.
-			const rotated = Object.assign(Object.create(Vault.prototype), vault, {});
-			rotated.token = "rotated token";
-			rotated.env = {OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() {
-				rotated.token = "rotated anyway"; return Promise.resolve(0);
-			}})}};
-			const stale = socket();
-			await handle(rotated, stale, {t:operation, writes:1});
-			assert.deepEqual(stale.closes, [CLOSE.unauthorized], "the rotated socket is closed after the await");
-			assert.deepEqual(stale.replies, []);
-		}
+function legacyVault(otherVaultWritesToday: () => Promise<number>, migrated = false) {
+	const oldToken = "previous token";
+	const vault: InstanceType<typeof Vault> = Object.assign(Object.create(Vault.prototype), {
+		token: oldToken, migrated,
+		env: { OWNER: { idFromName: () => "owner", get: () => ({ otherVaultWritesToday }) } },
+		// Omit peer close notifications so the resumed handler must enforce authorization itself.
+		ctx: { getWebSockets: () => [], storage: { transactionSync: (run: () => void) => run() } },
+		sql: { exec: () => ({ one: () => ({ n: 0 }), toArray: () => [] }) },
+		count() {}, write() {}, sendRecords() {}, rowsWrittenToday: () => 0,
+	});
+	function socket() {
+		let attachment = { token: oldToken, table: "table session", live: false };
+		const closes: number[] = [], replies: ServerFrame[] = [];
+		return { closes, replies, deserializeAttachment: () => structuredClone(attachment),
+			serializeAttachment(value: typeof attachment) { attachment = structuredClone(value); },
+			send(bytes: Uint8Array) { replies.push(decodeServer(bytes)); }, close(code: number) { closes.push(code); } };
 	}
+	const handle = (ws: ReturnType<typeof socket>, frame: ClientFrame) =>
+		vault.webSocketMessage(ws as never, encodeClient(frame).buffer as ArrayBuffer);
+	return { socket, handle };
+}
+
+test("a legacy reseal closes update-needed without asking the owner", async () => {
+	let asked = false;
+	const { socket, handle } = legacyVault(async () => { asked = true; return 0; }, true);
+	const sender = socket();
+	const id = new Uint8Array(16);
+	await handle(sender, { t: "reseal", base: 1, req: id, file: id, record: id });
+	assert.deepEqual(sender.closes, [CLOSE.updateNeeded]);
+	assert.deepEqual(sender.replies, []);
+	assert.equal(asked, false);
 });
 
+for (const rotatedHere of [true, false]) {
+	test(`migrationEstimate resumes after rotation on ${rotatedHere ? "this socket" : "another socket"}`, async () => {
+		const entered = Promise.withResolvers<void>(), usage = Promise.withResolvers<number>();
+		const { socket, handle } = legacyVault(() => { entered.resolve(); return usage.promise; });
+		const sender = socket(), rotating = rotatedHere ? sender : socket();
+		const estimate = { t: "migrationEstimate", writes: 1 } as const;
+		const budget = { t: "migrationBudget", allowed: true };
+		const pending = handle(sender, estimate);
+		try {
+			const first = await Promise.race([entered.promise.then(() => "entered"), pending.then(() => "returned")]);
+			assert.equal(first, "entered", "estimate enters the owner RPC before returning");
+			assert.deepEqual(sender.closes, []);
+			assert.deepEqual(sender.replies, [], "estimate is suspended on the owner RPC");
+			const tokenHash = crypto.getRandomValues(new Uint8Array(32));
+			await handle(rotating, { t: "rotate", number: 0, tokenHash, recovery: new Uint8Array(), blob: new Uint8Array(16) });
+			assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
+			assert.deepEqual(sender.replies, [], "rotation completes before the owner replies");
+		} finally { usage.resolve(0); }
+		await pending;
+		assert.deepEqual(sender.replies, rotatedHere ? [budget] : [], "a stale socket must receive no budget");
+		assert.deepEqual(sender.closes, rotatedHere ? [] : [CLOSE.unauthorized]);
+		await handle(rotating, estimate);
+		assert.deepEqual(rotating.replies, rotatedHere ? [budget, budget] : [budget]);
+		assert.deepEqual(rotating.closes, []);
+	});
+}
 
 // Production dispatch is synchronous except for gated hello. Inject a rotation at
 // its boundaries, including reentrant schedules workerd itself serializes.

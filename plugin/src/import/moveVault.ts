@@ -6,7 +6,7 @@ import * as P from '../../../protocol/ownsync';
 import type {VaultKeys} from '../keys';
 import type {ItemSeal} from '../engine/client/seal';
 import {driveMove,moveJournal,type MoveStatus,type Position} from './move';
-import {MoveCuts,moveSnapshot,type CutRecord} from './moveSource';
+import {canUseImplicitFileCursor,MoveCuts,moveSnapshot,type CutRecord} from './moveSource';
 import {frozenReads,type FrozenDelta} from './frozen';
 import {openDevice} from './store';
 import {captureLegacy,writeReturningBackup,writeLegacyBackup,type LegacyBackupSource} from './backup';
@@ -171,7 +171,7 @@ export async function moveVault(host:MoveHost) {
             snapshot:async(s,location)=>{
                 const isFrozen=s.phase==='frozen', expected=s.cut??s;
                 const codec=new MoveCuts(host.keys,s.generation+(s.phase==='idle'?1:0),host.keys.epoch);
-                opened??=await openBackup(host.directory(location));
+                const backup=opened??=await openBackup(host.directory(location));
                 if(isFrozen && !reader){
                     const now=await api.send(JSON.stringify({op:'status'}));
                     if(!now.cut || now.generation!==s.generation || now.phase!=='frozen')throw Error('Move is no longer frozen.');
@@ -179,20 +179,33 @@ export async function moveVault(host:MoveHost) {
                     const db=await openDevice(host.factory,host.vaultId);
                     try{
                         const c=await db.catalog();
-                        if(!c.stream || !c.table)throw Error('Missing stream positions.');
-                        const start={docs:c.stream.cursor,files:c.table.cursor,membership:expected.membership};
+                        const implicitFiles=now.cut.files===0 && canUseImplicitFileCursor(c,expected.files);
+                        const files=c.table===undefined && implicitFiles?0:c.table?.cursor;
+                        if(!c.stream || files===undefined)throw Error('Missing stream positions.');
+                        const start={docs:c.stream.cursor,files,membership:expected.membership};
                         // A still-running released client may have advanced during staging.
                         // The delta backup starts at the cursors in the original verified backup.
+                        const queuePath=async(key:string)=>'queues/'+await noteHash(key)+'.json';
+                        const readQueue=async(key:string,path?:string)=>{
+                            const row=JSON.parse(new TextDecoder().decode(await backup.read(path??await queuePath(key))));
+                            if(row.key!==key)throw Error('Invalid stream position in the verified backup.');
+                            return row.value;
+                        };
                         const cursor=async(key:string)=>{
-                            const row=JSON.parse(new TextDecoder().decode(await opened!.read('queues/'+await noteHash(key)+'.json')));
-                            if(row.key!==key || !Number.isSafeInteger(row.value?.cursor) || row.value.cursor<0)
+                            const path=await queuePath(key);
+                            if(key==='table/meta' && implicitFiles && files===0 && backup.scope==='full' && !backup.files.some(row=>row.path===path)){
+                                const [migrated,noteMeta]=await Promise.all([readQueue('table/migrated'),readQueue('table/note-meta')]);
+                                if(canUseImplicitFileCursor({migrated,noteMeta},expected.files))return 0;
+                            }
+                            const value=await readQueue(key,path);
+                            if(!Number.isSafeInteger(value?.cursor) || value.cursor<0)
                                 throw Error('Invalid stream position in the verified backup.');
-                            return row.value.cursor as number;
+                            return value.cursor as number;
                         };
                         const from={docs:await cursor('meta'),files:await cursor('table/meta'),membership:start.membership};
                         frozen={start,delta:await reader.delta(from,expected,db)};
                     }finally{db.close()}
-                    const delta=deltaFiles(host.source(s,reader.chunk),frozen.delta,opened);
+                    const delta=deltaFiles(host.source(s,reader.chunk),frozen.delta,backup);
                     try{
                         const first=await delta.next();
                         if(!first.done){
@@ -204,7 +217,6 @@ export async function moveVault(host:MoveHost) {
                     }finally{await delta.return(undefined)}
                 }
                 const source=host.source(s,reader?.chunk);
-                const backup=opened;
                 const attachment=async (row:Row)=>{
                     requireBody(source,row);
                     const ref=row.bytes,key=await noteHash(JSON.stringify([ref.h,ref.n,ref.c,ref.s,ref.s===1?ref.u:undefined]));
