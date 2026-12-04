@@ -1379,21 +1379,28 @@ test("since pages a seeded migrated table and resumes after the reader changes a
 	const existing = new Set(readdirSync(directory));
 	const v = vault(), tok = token();
 	const creator = await connect(v, tok);
-	await creator.catchUp(0);
-	creator.ws.close();
+	try {
+		await creator.catchUp(0);
+	} finally {
+		creator.ws.close();
+		await creator.closed;
+	}
 	const [file] = readdirSync(directory).filter((f) => /^[0-9a-f]{64}\.sqlite$/.test(f) && !existing.has(f));
 	assert.ok(file);
-	const db = new DatabaseSync(join(directory, file));
-	db.exec("INSERT INTO settings (key, value) VALUES ('attachmentTable', 1)");
-	const ins = db.prepare("INSERT INTO attachments(file, version, pathkey, record, deleted, seq) VALUES (?, ?, ?, ?, NULL, ?)");
 	const key = (i: number) => { const id = doc(0); new DataView(id.buffer).setUint32(0, i); return id; };
 	const count = 402;
-	for (let i = 1; i <= count; i++) {
-		const pathkey = name(0);
-		new DataView(pathkey.buffer).setUint32(0, i);
-		ins.run(key(i), name(1), pathkey, bytes("sealed"), i);
-	}
-	db.close();
+	// Workerd's storage transaction can briefly hold the lock after a socket response.
+	const db = new DatabaseSync(join(directory, file));
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("INSERT INTO settings (key, value) VALUES ('attachmentTable', 1)");
+		const ins = db.prepare("INSERT INTO attachments(file, version, pathkey, record, deleted, seq) VALUES (?, ?, ?, ?, NULL, ?)");
+		for (let i = 1; i <= count; i++) {
+			const pathkey = name(0);
+			new DataView(pathkey.buffer).setUint32(0, i);
+			ins.run(key(i), name(1), pathkey, bytes("sealed"), i);
+		}
+	} finally { db.close(); }
 	await fetch(`http://localhost:${PORT}/test-evict/${v}`, { method: "POST" });
 	const peer = await tablePeer(v, tok, true);
 	try {
@@ -1407,8 +1414,10 @@ test("since pages a seeded migrated table and resumes after the reader changes a
 		// The reader changes a row between pages: the deletion the CAS write would have staged, seeded
 		// as the same new-seq row it produced, on the file the first page already delivered.
 		const db2 = new DatabaseSync(join(directory, file));
-		db2.prepare("UPDATE attachments SET deleted = ?, record = ?, seq = ? WHERE file = ?").run(Date.now(), bytes("sealed deletion"), count + 1, key(1));
-		db2.close();
+		try {
+			db2.exec("PRAGMA busy_timeout = 5000");
+			db2.prepare("UPDATE attachments SET deleted = ?, record = ?, seq = ? WHERE file = ?").run(Date.now(), bytes("sealed deletion"), count + 1, key(1));
+		} finally { db2.close(); }
 		peer.send({ t: "since", after: last });
 		for (let i = last + 1; i <= count + 1; i++) {
 			const f = await peer.next();
