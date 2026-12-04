@@ -12,7 +12,7 @@ import {
 } from "@simplewebauthn/server";
 import { COMMIT, REPO } from "./repo.generated";
 import { boundedBody } from "./wire";
-import { b64url, sha256 } from "../../protocol/ownsync.ts";
+import { b64url, sha256 } from "./ownsync";
 
 // The integrator switches this on once automatic updates ship: the dashboard then says so.
 export const AUTO_UPDATE = true;
