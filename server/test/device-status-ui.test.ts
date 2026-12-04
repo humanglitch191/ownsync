@@ -29,6 +29,13 @@ test("the dashboard identifies a stopped device and explains automatic Worker up
 	const render = dashboard();
 	assert.match(render('deviceRow({id:"ABCD0001",name:"iPad",updateNeeded:true})'), /iPad has stopped syncing until it.s updated/);
 	assert.match(render('o={update:"0.2.7",autoUpdate:true};notice()'), /updates itself within three days/i);
+	// A repository made by Cloudflare's Deploy button has no updater workflow: the update card says where to copy it.
+	const auto = render('o={update:"0.2.7",autoUpdate:true};notice()');
+	assert.match(auto, /no Update Ownsync workflow .* add it to yours as \.github\/workflows\/update-ownsync\.yml/);
+	assert.match(auto, /copy it from Ownsync’s repository/);
+	// The fake elements above don't keep attributes, so the link's target is checked in the source itself.
+	assert.ok(readFileSync(new URL("../public/app.js", import.meta.url), "utf8").includes("https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml"));
+	assert.match(render('o={update:"0.2.7",autoUpdate:false};notice()'), /Open the Update Ownsync workflow on GitHub and choose Run workflow/);
 });
 
 test("the vault dashboard dismisses an unnamed refusal until a newer one arrives", () => {

@@ -65,6 +65,20 @@ Your Worker's address is your dashboard. Pick a vault at the top of the sidebar.
 
 **Missed the 10 minutes, or lost every passkey?** In your Cloudflare dashboard, open Workers → your Worker → Settings → Variables and Secrets, and set a new `SETUP_KEY`. It works for 10 minutes, and the passkey you add with it replaces all the old ones.
 
+## Keeping your Worker updated
+
+Your Worker updates itself, or it doesn't, depending on one file in the repository Cloudflare made in your account when you deployed.
+
+**Have an Update Ownsync workflow** (on GitHub: **Actions → Update Ownsync**)? Then your Worker updates itself. Once a day the workflow looks for a new Ownsync release and installs it once it has been out for 3 days, and Cloudflare redeploys your Worker in a minute or two. To apply the newest release now instead of waiting, open that workflow and choose **Run workflow**. The full details, including how to turn the updater off, are in [Updating](updating.md#update-the-worker-first).
+
+**No Update Ownsync workflow?** Cloudflare's Deploy button doesn't add one, so your Worker stays on the version you deployed until you add it yourself:
+
+1. In the repository Cloudflare created, choose **Add file → Create new file** and name it `.github/workflows/update-ownsync.yml` (typing the folders creates them).
+2. Open [the workflow in Ownsync's repository](https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml), press **Raw**, copy everything, and paste it into your file. Commit.
+3. If GitHub asks you to enable workflows, do that.
+
+From then on the daily run takes over: your Worker catches up to the newest release that has passed its 3-day wait, and **Run workflow** installs the newest one now. The plugin in Obsidian doesn't update your Worker, so after it is updated, update the plugin too with Obsidian's **Settings → Community plugins → Check for updates**.
+
 ## Read Status
 
 Open **Ownsync: Show sync status** from the command palette or select the Ownsync status indicator. **Review clashes** opens the list of unresolved versions. When a device keeps a clash copy, that device shows a notice. Another device can find it in the list, and a Markdown note can show its own banner. Ordinary saves and clean merges do not produce that notice.
