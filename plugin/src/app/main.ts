@@ -28,6 +28,7 @@ import {SHORT_ID_BYTES} from '../../../server/src/wire';
 import {VaultSession} from '../session';
 import {TypingStore} from '../adapter/typingCopy';
 import {ClientDatabase} from '../engine/client/database';
+import {VaultClient} from '../engine/client/vault';
 import {OpenBudget} from '../engine/client/seal';
 import {fetchRecords} from '../engine/client/membership';
 import {StatusFlow,StatusModal,type SyncStatusState} from '../ui/status';
@@ -514,8 +515,15 @@ export default class OwnsyncPlugin extends Plugin {
                 state=await identityIn('ownsync:'+vaultId);
                 if(!state)throw Error('This device has no saved vault identity.');
             }
-            const keys=await VaultKeys.open(vaultId,{...this.ports(store,vaultId),load:async()=>state},{
-                onAlert:m=>this.alert(m),onProblem:(what,e)=>this.problem(what,e)
+            const ports=this.ports(store,vaultId);
+            let stagingMove=moving, stagedRing:string|undefined;
+            const keys=await VaultKeys.open(vaultId,{
+                ...ports,load:async()=>state,
+                save:async value=>{if(!stagingMove)await ports.save(value)},
+                loadRing:()=>stagedRing??ports.loadRing(),
+                saveRing:value=>{if(stagingMove)stagedRing=value;else ports.saveRing(value)}
+            },{
+                onAlert:m=>{if(stagingMove)new Notice(m,0);else this.alert(m)},onProblem:(what,e)=>this.problem(what,e)
             });
             const prefix=this.identityName(vaultId)+':'+hex(keys.me.id);
             const clientDB=new ClientDatabase(prefix);
@@ -553,14 +561,25 @@ export default class OwnsyncPlugin extends Plugin {
                 try{
                     const reader=loadMoveReader(),files=new Files(this.app);
                     const dir=this.manifest.dir??this.app.vault.configDir+'/plugins/'+this.manifest.id;
-                    const moved=await moveScreen(this.app,reader.moveExplanation,folder=>reader.move(this.app,dir,host,vaultId,keys,clientDB,engine.client.codec,
-                        folder,p=>files.read(p),m=>new Notice(m,0),async n=>{
-                            const record=(await fetchRecords(host,keys.vaultId)).records.find(r=>r.number===n);
-                            if(!record)throw Error('Missing membership record.');
-                            return record.blob;
-                        },this.lifetime.signal),this.lifetime.signal);
+                    const moved=await moveScreen(this.app,reader.moveExplanation,async folder=>{
+                        if(keys.state.nextRecovery){
+                            const {records}=await fetchRecords(host,keys.vaultId);
+                            await keys.verifyDeferredRecoveryForMove(records);
+                        }
+                        return reader.move(this.app,dir,host,vaultId,keys,clientDB,engine.client.codec,
+                            folder,p=>files.read(p),m=>new Notice(m,0),async n=>{
+                                const record=(await fetchRecords(host,keys.vaultId)).records.find(r=>r.number===n);
+                                if(!record)throw Error('Missing membership record.');
+                                return record.blob;
+                            },this.lifetime.signal);
+                    },this.lifetime.signal);
                     if(!moved||this.lifetime.signal.aborted)throw Error('Move this vault to resume sync.');
+                    await keys.resumeDeferredRecovery();
+                    if(stagedRing!==undefined)ports.saveRing(stagedRing);
                     await store.commit(new Map([['keys',keys.state]]),[]);
+                    stagingMove=false;
+                    if(keys.state.nextRecoveryAfter && keys.pendingOffer)
+                        new Notice('The replacement recovery kit you saved before the update will activate when its key rotation syncs.',0);
                 }catch(e){await session.stop();throw e}
             }
             this.setSession(session);this.screens=new SessionScreens(this.app,session,()=>this.session===session,this.snapshotsOn);
@@ -651,7 +670,7 @@ export default class OwnsyncPlugin extends Plugin {
 		}
 	}
 
-    private async privateCopies(keys:VaultKeys,prefix:string){
+    private async privateCopies(keys:VaultKeys,prefix:string,leaving=false){
         const drafts=new TypingStore(prefix+'-typing',indexedDB,error=>this.durability(error));
         const db=new ClientDatabase(prefix);
         try{
@@ -659,6 +678,28 @@ export default class OwnsyncPlugin extends Plugin {
             for(const draft of await drafts.savedCopies()){
                 const name=draft.item&&this.session?.pathOf(draft.item);
                 rows.push({name:name||'Typing copy',text:draft.text});
+            }
+            if(leaving){
+                const budget=new OpenBudget(OWNSYNC_OPEN_BYTES);
+                const kept=VaultClient.keptReview(this.settings.host,keys,db,budget,this.lifetime.signal);
+                let retainedBytes=0;
+                for(const {item,seq} of await kept.deliveries()){
+                    this.lifetime.signal.throwIfAborted();
+                    const name='Kept delivery '+seq+' · '+item;
+                    try{
+                        const {content}=await kept.recover(item,seq);
+                        if(typeof content!=='string'){
+                            rows.push({name,detail:'This kept delivery has no note text to copy.'});
+                        }else if(retainedBytes+2*content.length>budget.bytes){
+                            rows.push({name,detail:'The text could not be included within this device’s review memory limit. Cancel to keep the delivery.'});
+                        }else{
+                            retainedBytes+=2*content.length;
+                            rows.push({name,text:content});
+                        }
+                    }catch{
+                        rows.push({name,detail:'The content could not be recovered for this review. Cancel to keep the delivery.'});
+                    }
+                }
             }
             if(keys.state.removed){
                 await exportRemovedNotes(this.app,keys,db,async(path,text)=>{
@@ -736,7 +777,7 @@ export default class OwnsyncPlugin extends Plugin {
                     keys=session?.keys??await VaultKeys.open(vaultId,{...this.ports(store,vaultId),load:async()=>installed});
                 }
                 finally{await store.close()}
-                const copies=await this.privateCopies(keys,prefix);
+                const copies=await this.privateCopies(keys,prefix,true);
                 if(copies.length && !await reviewPrivateCopies(this.app,copies,true,!!keys.state.removed&&!Platform.isDesktopApp,this.lifetime.signal)){
                     if(!this.lifetime.signal.aborted)await this.restartSession();
                     return;

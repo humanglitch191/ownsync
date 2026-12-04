@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { createJiti } from 'jiti';
 import { hex } from '../../protocol/ownsync';
 import { IdbStore } from '../src/idbStore';
+import { ClientDatabase } from "../src/engine/client/database";
+import { ItemSeal, OpenBudget, type Opened } from "../src/engine/client/seal";
 import { VaultKeys, vaultIdOf } from '../src/keys';
 
 const stub = fileURLToPath(new URL('./leave-obsidian.cjs', import.meta.url));
@@ -36,7 +38,7 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
     const erase = db.deleteDatabase.bind(db);
     db.deleteDatabase = name => { boundary(name.replace(prefix, 'replica')); return erase(name); };
     Object.assign(globalThis, {
-        indexedDB: db,
+        indexedDB: db, IDBKeyRange, OWNSYNC_OPEN_BYTES: 100000,
         window: { localStorage: { removeItem(key: string) { boundary('snapshot marker'); local.delete(key); } } },
     });
     const plugin = new Ownsync({} as never, {} as never);
@@ -65,7 +67,7 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
         try { await store.replaceReplica(name === legacy && other ? other : prepared.state); }
         finally { await store.close(); }
     }
-    return { plugin, db, secrets, local, other };
+    return { plugin, db, secrets, local, other, prefix };
 }
 
 test('Leave finishes after interruption at each persistent cleanup boundary', async t => {
@@ -152,4 +154,67 @@ test('independent ring loss with remaining replica stores preserves the engine i
     await assert.rejects(plugin.leave(), /no key for the vault/);
     assert.equal(plugin.settings.vaultId, vaultId);
     assert.deepEqual(await db.databases(), before);
+});
+
+test('Leave reviews readable and damaged kept deliveries before erasing either', async () => {
+    const { plugin, db, prefix, secrets } = await fixture();
+    Reflect.deleteProperty(plugin, 'privateCopies');
+    await IdbStore.erase(prefix + '-typing');
+    const store = new ClientDatabase(prefix);
+    const keys = await VaultKeys.open(vaultId, {
+        load: async () => undefined, save: async () => {},
+        loadRing: () => secrets.get(ringId) as string, saveRing: () => {},
+    });
+    const seal = new ItemSeal(keys, {
+        read: async () => undefined, write: async () => assert.fail('inline note'),
+    }, new OpenBudget(100000));
+    const item = 'a'.repeat(32), inc = 'b'.repeat(32), op = 'c'.repeat(32);
+    const head: Opened = {vault: seal.vault, item, incarnation: inc, op, version: 1, epoch: 0, rev: 1,
+        kind: 'note', deleted: false, path: 'kept.md', content: 'private kept text', last: {}};
+    const wire = await seal.put({head, item, inc, op, epoch: 0, expect: 0, path: head.path, deleted: false,
+        hold: false, keep: [], release: [], chunks: []}, async () => assert.fail('inline note'));
+    const kept = 'vault/' + seal.vault + '/unreadable/' + item + '/';
+    await store.update(kept + '5', () => ({put: {head: {...wire, rev: 1, seq: 5, at: 0}, failures: -1, lastGeneration: 3}, result: undefined}));
+    await store.update(kept + '6', () => ({put: {head: {...wire, head: new Uint8Array(), rev: 1, seq: 6, at: 0}, failures: -1, lastGeneration: 3}, result: undefined}));
+    await store.close();
+
+    const obsidian = jiti('obsidian') as {onModal?: (modal: {
+        flow: import('../src/ui/flow').Flow<import('../src/ui/privateCopies').PrivateCopy>;
+        buttons: Map<string, {onclick: () => void}>;
+    }) => void};
+    let review: Promise<void> | undefined;
+    function choose(button: string) {
+        obsidian.onModal = modal => {
+            review = Promise.resolve().then(async () => {
+                try {
+                    const list = modal.flow.list;
+                    const rows = await list.load() as import('../src/ui/privateCopies').PrivateCopy[];
+                    assert.equal(rows.length, 2);
+                    assert.match(list.name(rows[0]!), /Kept delivery/);
+                    assert.equal(await list.preview!(rows[0]!), 'private kept text');
+                    assert.match(list.detail(rows[1]!), /could not be recovered/i);
+                    assert.equal(list.each[0]?.when?.([rows[1]!]), false);
+                } finally {
+                    modal.buttons.get(button)!.onclick();
+                }
+            });
+            void review.catch(() => {});
+        };
+    }
+    try {
+        choose('Cancel');
+        await plugin.leave();
+        assert.ok(review, 'Leave erased the replica without opening a private-copy review');
+        await review;
+        assert.equal(plugin.settings.vaultId, vaultId);
+        const check = new ClientDatabase(prefix);
+        try { assert.deepEqual(await check.keys(kept), [kept + '5', kept + '6']); }
+        finally { await check.close(); }
+        assert.ok(secrets.get(ringId));
+        choose('Leave and forget private copies');
+        await plugin.leave();
+        await review;
+        assert.equal(plugin.settings.vaultId, '');
+        assert.equal((await db.databases()).some(entry => entry.name === prefix), false);
+    } finally { delete obsidian.onModal; }
 });

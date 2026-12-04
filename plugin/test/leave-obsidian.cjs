@@ -2,7 +2,20 @@
 exports.Plugin = class {};
 exports.PluginSettingTab = class {};
 exports.Component = class {};
-exports.Modal = class {};
+exports.Modal = class {
+	buttons = new Map();
+	contentEl = {
+		prepend() {},
+		createEl() {},
+		createDiv: () => ({ createEl: (_tag, {text}) => {
+			const button = {};
+			this.buttons.set(text, button);
+			return button;
+		} }),
+	};
+	open() { exports.onModal?.(this); }
+	close() { this.onClose(); }
+};
 exports.Platform = { isDesktopApp: true };
 exports.Notice = class { hide() {} };
 

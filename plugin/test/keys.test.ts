@@ -366,7 +366,7 @@ test("removal confirmation names the recovery kit of the final accepted head", a
 	assert.equal(owner!.alerts[owner!.alerts.length - 1], "Device removed. A newer recovery kit is in force.");
 });
 
-test("a state from an older build with a stale nextRecovery opens clean, and the field is dropped", async () => {
+test("an unverified legacy replacement kit survives opening the identity", async () => {
 	const { devs: [a] } = await vault(1);
 	const stale = structuredClone(a!.keys.state) as KeyState & { nextRecovery?: unknown };
 	stale.nextRecovery = { pub: P.randomBytes(32), sealed: P.randomBytes(16) };
@@ -374,5 +374,65 @@ test("a state from an older build with a stale nextRecovery opens clean, and the
 		load: async () => stale, save: async () => {}, loadRing: () => JSON.stringify({ 0: P.hex(a!.keys.vmk) }), saveRing() {},
 	});
 	assert.deepEqual(keys.state.head, a!.keys.state.head);
-	assert.equal("nextRecovery" in (keys.state as object), false);
+	assert.deepEqual(keys.state.nextRecovery, stale.nextRecovery);
+});
+
+async function legacyLostDeviceRemoval() {
+	const original = await newRecovery(vaultId), next = await newRecovery(vaultId);
+	const { log, devs: [owner, lost] } = await vault(2, original);
+	const keys = owner!.keys;
+	await keys.removeFromEngine(lost!.keys.me.id);
+	// The released writer queued a removal under the old recovery key and persisted the kit separately.
+	const legacy = structuredClone({ ...keys.state, nextRecovery: { pub: next.pub, sealed: next.sealed } });
+	const ports = memoryPorts(JSON.stringify({ 0: P.hex(keys.vmk) }));
+	await ports.save(legacy);
+	const notices: string[] = [];
+	const reopened = await VaultKeys.open(VAULT, ports, { onAlert: message => notices.push(message) });
+	return { log, keys, original, next, reopened, ports, notices };
+}
+
+test("a legacy lost-device removal activates the replacement kit saved before the removal landed", async () => {
+	const { log, keys, original, next, reopened, ports, notices } = await legacyLostDeviceRemoval();
+	log.offer(keys);
+	await reopened.receive(log.records);
+	assert.equal(reopened.epoch, 1);
+	assert.deepEqual(reopened.state.head?.recoveryPub, original.pub);
+	assert.deepEqual(reopened.pendingOffer?.recovery, next.sealed);
+	const restarted = await VaultKeys.open(VAULT, ports, { onAlert: message => notices.push(message) });
+	log.offer(restarted);
+	await restarted.receive(log.records);
+	assert.equal(restarted.epoch, 2);
+	assert.deepEqual(restarted.state.head?.recoveryPub, next.pub);
+	assert.equal(restarted.state.nextRecovery, undefined);
+	assert.match(notices.join("\n"), /replacement recovery kit .* now active/);
+	assert.deepEqual((await P.openRecoveryPrivate(P.decodeRecoveryCode(next.code), vaultId, log.recovery)).pub, next.pub);
+});
+
+test("move verifies the legacy removal and preserves the saved kit until its follow-up can be queued", async () => {
+	const { log, keys, next, reopened } = await legacyLostDeviceRemoval();
+	await assert.rejects(reopened.verifyDeferredRecoveryForMove(log.records), /Verify device membership/);
+	assert.deepEqual(reopened.state.nextRecovery?.pub, next.pub);
+	log.offer(keys);
+	await reopened.verifyDeferredRecoveryForMove(log.records);
+	assert.equal(reopened.epoch, 1);
+	assert.equal(reopened.state.nextRecoveryAfter?.epoch, 1);
+	assert.equal(reopened.pendingOffer, undefined);
+	await reopened.resumeDeferredRecovery();
+	assert.deepEqual(reopened.state.pending?.recovery, next.sealed);
+});
+
+test("move reports a superseded legacy recovery kit after verifying the newer membership head", async () => {
+	const { log, keys, reopened, notices } = await legacyLostDeviceRemoval();
+	log.offer(keys);
+	await keys.receive(log.records);
+	const newer = await newRecovery(vaultId);
+	await keys.replaceRecovery(newer);
+	log.offer(keys);
+	await reopened.verifyDeferredRecoveryForMove(log.records);
+	await reopened.resumeDeferredRecovery();
+	assert.equal(reopened.epoch, 2);
+	assert.deepEqual(reopened.state.head?.recoveryPub, newer.pub);
+	assert.equal(reopened.state.nextRecovery, undefined);
+	assert.equal(reopened.pendingOffer, undefined);
+	assert.match(notices.join("\n"), /saved before the update was cleared because it was superseded/);
 });
