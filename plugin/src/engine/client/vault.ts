@@ -4,7 +4,7 @@ import type {Head,ItemClientFrame,ItemServerFrame,VersionKey} from "../../../../
 import type {VaultKeys} from "../../keys";
 import type {Status} from "./connection";
 import {FlushClock,MismatchedHeader,resolveRange,storedPath,type Adapter,type MergeStrategy,type Sample,type State} from "../item.ts";
-import {EngineConnection,type ConnectionSink} from "./connection";
+import {EngineConnection,type ConnectionSink,type DeviceReport} from "./connection";
 import {InventorySocket} from "./inventorySocket.ts";
 import {MissingOpening,readInventory} from "./inventory";
 import type {openHeadList} from "./headList";
@@ -123,7 +123,7 @@ export class VaultClient {
     private waitingForList=false;
     private transportScope=new AbortController();
     constructor(private host:string, private keys:VaultKeys, private db:ClientDatabase, private adapter:VaultAdapter,
-                private display:string, budget:OpenBudget, owner?:Uint8Array) {
+                private display:string, budget:OpenBudget, owner?:Uint8Array, pluginVersion="") {
         this.link={...openedLink(keys),canFetchDeletedVersion:true};
         this.prefix="vault/"+Array.from(keys.vaultId,b=>b.toString(16).padStart(2,"0")).join("")+"/";
         const piece=(r:Attachment,n:string)=>this.prefix+"received/"+r.hash+"/"+n;
@@ -168,7 +168,9 @@ export class VaultClient {
             },
             status:s=>this.changeStatus(s),problem:e=>adapter.problem(undefined,e)
         };
-        this.connection=new EngineConnection(host,keys,sink,owner);
+        // The dashboard's device report: only armed with a version string, and gated on the Worker's own release.
+        const report:DeviceReport|undefined=pluginVersion?{version:pluginVersion,worker:()=>this.adapter.workerVersion?.()}:undefined;
+        this.connection=new EngineConnection(host,keys,sink,owner,report);
     }
     private permits(epoch:number,head:Head,slot:number,owner?:symbol){
         return this.codec.allowance.run(async()=>(await this.inventory(epoch)).permits(epoch,head,slot,slot===0?"live":"unresolved"),owner);

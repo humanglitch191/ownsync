@@ -526,6 +526,8 @@ export default class OwnsyncPlugin extends Plugin {
                 this.app.saveLocalStorage("ownsync-owner-code",null);
             }
             const ownerCode=this.app.secretStorage.getSecret("ownsync-owner-code")??"";
+            // What the owner's dashboard shows for this device: the plugin's version, then what kind of device it is.
+            const version=this.manifest.version+(Platform.isMobile?' mobile':'')+(this.settings.attachments?'':' notes-only');
             const engine=new VaultSession(this.app,host,keys,clientDB,new TypingStore(prefix+'-typing',indexedDB,error=>this.durability(error)),hex(keys.me.id),new OpenBudget(OWNSYNC_OPEN_BYTES),{
                 deviceName:()=>this.deviceName,
                 status:s=>{if(this.session===session)this.setStatus(s)},
@@ -541,7 +543,7 @@ export default class OwnsyncPlugin extends Plugin {
                 },
                 durability:e=>this.durability(e)
             },this.settings.createdHere===vaultId && ownerCode?unhex(ownerCode):undefined,
-            {attachments:this.attachments,maxBytes:this.settings.maxFileMB*1024*1024});
+            {attachments:this.attachments,maxBytes:this.settings.maxFileMB*1024*1024},version);
             const stop=engine.stop.bind(engine);
             const session=Object.assign(engine,{keys,transport:engine.client.connection,stop:async()=>{
                 this.banners?.close();this.banners=undefined;this.screens?.close();this.screens=undefined;this.durability(null);
