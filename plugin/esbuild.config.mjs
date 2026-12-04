@@ -19,8 +19,10 @@ const moveReader = {
                 format:"iife", globalName:"moveReader", target:"es2018", external, minify:true, write:false, metafile:true});
             // The bundled IIFE is embedded as a JSON string and compiled by new Function on first call,
             // so no device parses the legacy move reader at startup — only a legacy 0.2.6 vault entry does.
+            // The module's require is passed in as a parameter: the reader's CJS shim then resolves
+            // "obsidian" on every host, whether or not it exposes a global require.
             return {contents:"export function loadMoveReader(){const src=" + JSON.stringify(reader.outputFiles[0].text)
-                + ";return new Function(src + ';return moveReader;')();}",
+                + ";return new Function('require', src + ';return moveReader;')(require);}",
                 watchFiles:Object.keys(reader.metafile.inputs).map(p=>resolve(p))};
         });
     }
