@@ -33,7 +33,7 @@ export class ClashBanners{
     private banners=new Map<MarkdownView,{item:string;op?:string;flow:Flow<ResolvePart>;banner:ReturnType<typeof mountResolveBanner>}>();
     private answered=new Map<string,Set<string>>();
     constructor(private app:App,private session:VaultSession,private current:()=>boolean){}
-    close(){for(const h of this.banners.values()){h.banner.destroy();h.banner.element.remove()}this.banners.clear()}
+    close(){for(const h of this.banners.values())h.banner.destroy();this.banners.clear()}
     layout(){
         const present=new Set<MarkdownView>();
         for(const leaf of this.app.workspace.getLeavesOfType('markdown')){
@@ -43,15 +43,15 @@ export class ClashBanners{
             present.add(view);
             const prior=this.banners.get(view);
             if(prior?.item===item)continue;
-            prior?.banner.destroy();prior?.banner.element.remove();
+            prior?.banner.destroy();
             const flow=new Flow(resolveList({
                 parts:()=>this.parts(item),resolve:(p,c)=>this.answer(item,p as Part,c),
                 done:rows=>this.done(item,rows as Part[])
             }),()=>{});
-            const banner=mountResolveBanner(view.contentEl,flow);source.before(banner.element);
+            const banner=mountResolveBanner(view.contentEl,flow,source);
             this.banners.set(view,{item,flow,banner});
         }
-        for(const [view,h] of this.banners)if(!present.has(view)){h.banner.destroy();h.banner.element.remove();this.banners.delete(view)}
+        for(const [view,h] of this.banners)if(!present.has(view)){h.banner.destroy();this.banners.delete(view)}
     }
     refresh(){
         for(const h of this.banners.values())if(!h.banner.isExpanded())void h.flow.refresh();

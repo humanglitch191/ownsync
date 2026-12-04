@@ -1,9 +1,12 @@
-import { Modal, Setting, type App, type ButtonComponent } from "obsidian";
+import { Modal, Setting, requireApiVersion, type App, type ButtonComponent } from "obsidian";
 import { LOAD_FAILED, OFFLINE, isOfflineError, shown, type Action, type Flow, type List } from "./flow";
 export { shown };
 
 export function destructiveButton(button: ButtonComponent): ButtonComponent {
-	if (typeof button.setDestructive === "function") return button.setDestructive().setCta();
+	if (requireApiVersion("1.13.0")) {
+		button.setDestructive();
+		return button.setCta();
+	}
 	button.buttonEl.addClass("mod-warning");
 	return button;
 }

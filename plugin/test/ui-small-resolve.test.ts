@@ -38,6 +38,38 @@ const partElOf = (root: FakeElType, headingPrefix: string) =>
 const partButtons = (root: FakeElType, headingPrefix: string) =>
 	partElOf(root, headingPrefix)?.all().filter(e => e.tag === "button") ?? [];
 
+test("direct and wrapped resolve banners keep the editor spacing selector until the last banner is removed", () => {
+	const container = new FakeEl("div");
+	const editor = container.createDiv({ cls: "markdown-source-view" });
+	const wrapper = container.createDiv();
+	editor.before(wrapper);
+	const mount = (parent: FakeElType, before?: FakeElType) => mountResolveBanner(
+		parent as unknown as HTMLElement,
+		new Flow(resolveList({ parts: async () => [], resolve: async () => "done" }), () => {}),
+		before as unknown as Element | undefined,
+	);
+	const usesBannerSpacing = () => {
+		const previous = container.children[container.children.indexOf(editor) - 1];
+		return previous?.classes.some(cls => cls === "ownsync-resolve" || cls === "ownsync-resolve-wrapper") ?? false;
+	};
+	const firstWrapped = mount(wrapper);
+	const secondWrapped = mount(wrapper);
+	assert.equal(usesBannerSpacing(), true);
+	firstWrapped.destroy();
+	assert.equal(usesBannerSpacing(), true);
+	secondWrapped.destroy();
+	assert.equal(usesBannerSpacing(), false);
+
+	const firstDirect = mount(container, editor);
+	const secondDirect = mount(container, editor);
+	assert.equal(usesBannerSpacing(), true);
+	secondDirect.destroy();
+	assert.equal(usesBannerSpacing(), true);
+	firstDirect.destroy();
+	assert.equal(usesBannerSpacing(), false);
+	assert.deepEqual(container.children, [wrapper, editor]);
+});
+
 test("resolveList words, partHeading, and Keep Both visibility on empty sides", () => {
 	assert.equal(summaryText(1), "1 part was changed on both devices");
 	assert.equal(summaryText(2), "2 parts were changed on both devices");

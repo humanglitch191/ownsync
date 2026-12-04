@@ -50,24 +50,27 @@ class Element {
 	colors = new Map<string, string>();
 	style = { backgroundColor: "", color: "", setProperty: (name: string, value: string) => this.colors.set(name, value) };
 	ownerDocument = {
-		createElement: (tag: string) => this.createInOwnerDocument(tag),
-		createDocumentFragment: () => this.createInOwnerDocument("#document-fragment"),
+		defaultView: { createSpan: (options: ElementOptions) => this.createInOwnerDocument("span", options) },
 	};
-	private createInOwnerDocument(tag: string) {
+	get doc() { return this.ownerDocument; }
+	private createInOwnerDocument(tag: string, options?: ElementOptions) {
 		assert.notEqual(tag, "style");
 		const element = new Element(tag);
 		element.ownerDocument = this.ownerDocument;
-		return element;
-	}
-	createEl(tag: string, options?: { cls?: string; text?: string }) {
-		const element = this.ownerDocument.createElement(tag);
 		element.className = options?.cls ?? "";
 		element.textContent = options?.text ?? "";
-		this.append(element);
+		for (const [name, value] of Object.entries(options?.attr ?? {})) element.setAttribute(name, value);
+		element.hidden = !!options?.attr && "hidden" in options.attr;
 		return element;
 	}
-	createDiv(options?: { cls?: string }) { return this.createEl("div", options); }
-	createSpan(options?: { cls?: string; text?: string }) { return this.createEl("span", options); }
+	createEl(tag: string, options?: ElementOptions) {
+		const element = this.createInOwnerDocument(tag, options);
+		if (options?.prepend) this.prepend(element);
+		else this.append(element);
+		return element;
+	}
+	createDiv(options?: ElementOptions) { return this.createEl("div", options); }
+	createSpan(options?: ElementOptions) { return this.createEl("span", options); }
 	set innerHTML(_value: string) { assert.fail("Peer markup passed to innerHTML"); }
 	setAttribute(name: string, value: string) { this.attrs.set(name, value); }
 	append(element: Element) { element.parentElement = this; this.children.push(element); }
@@ -83,6 +86,8 @@ class Element {
 		this.parentElement = undefined;
 	}
 }
+
+type ElementOptions = { cls?: string; text?: string; prepend?: boolean; attr?: Record<string, string> };
 
 const peer = "phone";
 const frame = (extra: Partial<LiveEditFrame> = {}): LiveEditFrame =>
@@ -102,6 +107,7 @@ function editor(doc = "a\nb\nc", config: Partial<LiveLettersConfig> = {}, enable
 		...config,
 	});
 	const dom = new Element(), container = new Element(), actions = new Element();
+	actions.ownerDocument = container.ownerDocument;
 	actions.className = "view-actions";
 	container.append(actions);
 	Object.assign(dom, { closest: () => container });
@@ -541,7 +547,11 @@ test("presence uses clean text and derives colour only from the relay session", 
 	assert.equal(person(peer, "😀".repeat(41)).name, "😀".repeat(40));
 	assert.equal(person(peer, "\u0000").name, "Another device");
 	assert.equal(person(peer, {}).name, "Another device");
-	assert.equal(e.ranges().find(range => range.widget)?.widget.toDOM(e.view).children[0]?.textContent, "<b>Alice</b> Mobile");
+	const caret = e.ranges().find(range => range.widget)?.widget.toDOM(e.view) as unknown as Element;
+	assert.equal(caret.children[0]?.textContent, "<b>Alice</b> Mobile");
+	assert.equal(caret.ownerDocument, e.dom.ownerDocument);
+	assert.equal(caret.children[0]?.ownerDocument, e.dom.ownerDocument);
+	assert.equal(caret.parentElement, undefined);
 });
 
 test("cursor bounds, selection mapping, and removal on explicit leave and expiry", () => {
@@ -624,7 +634,11 @@ test("a cursor in live letters survives the installed edit and rejects a split s
 	e.receive({ from: 2, to: 2, insert: "😀x", name: "Phone", cursor: { anchor: 3, head: 3, edit: 1 } });
 	assert.equal(e.view.state.field(e.api.field).peers.get(peer)?.cursor, undefined);
 	e.receive({ n: 2, from: 2, to: 2, insert: "😀x", name: "Phone", cursor: { anchor: 4, head: 4, edit: 2 } });
-	assert.equal(e.ghost()?.children[0]?.textContent, "😀");
+	const ghost = e.ghost()!;
+	assert.equal(ghost.children[0]?.textContent, "😀");
+	assert.equal(ghost.ownerDocument, e.dom.ownerDocument);
+	assert.equal(ghost.parentElement, undefined);
+	assert.ok(ghost.children.every(child => child.ownerDocument === e.dom.ownerDocument));
 	e.api.setBase(e.view, { baseRev: 2, baseText: "ab😀xcd", docChanges: { from: 2, insert: "😀x" } });
 	assert.deepEqual(e.ranges().map(range => [range.from, range.to]), [[4, 4]]);
 });

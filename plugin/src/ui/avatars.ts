@@ -43,9 +43,8 @@ export function createAvatars(jump: (session: string) => void) {
 			const next = JSON.stringify(people);
 			if (header?.parentElement === actions && floating?.parentElement === view && key === next) return;
 			clear();
-			const fragment = view.ownerDocument.createDocumentFragment();
-			const createGroup = (className: string) => {
-				const group = fragment.createDiv({ cls: className });
+			const createGroup = (parent: Element, className: string, prepend = false) => {
+				const group = parent.createDiv({ cls: className, prepend });
 				group.setAttribute("role", "group");
 				group.setAttribute("aria-label", "Devices in this note");
 				const add = (button: HTMLElement, name: string, text: string, p?: Person) => {
@@ -68,10 +67,8 @@ export function createAvatars(jump: (session: string) => void) {
 				if (overflow > 0) add(group.createDiv(), `+${overflow} more devices`, `+${overflow}`);
 				return group;
 			};
-			header = createGroup("ownsync-avatars");
-			floating = createGroup("ownsync-avatars ownsync-avatars-float");
-			actions.prepend(header);
-			view.append(floating);
+			header = createGroup(actions, "ownsync-avatars", true);
+			floating = createGroup(view, "ownsync-avatars ownsync-avatars-float");
 			key = next;
 		},
 	};

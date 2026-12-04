@@ -74,12 +74,14 @@ function renderSide(parent: HTMLElement, role: "Mine" | "Theirs", text: string, 
 }
 
 /** Mounts a collapsed-by-default resolve banner into `containerEl` above the note editor. */
-export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolvePart>) {
+export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolvePart>, before?: Element) {
 	let expanded = false;
 	const rootEl = containerEl.createEl("section", {
 		cls: "ownsync-resolve",
 		attr: { "aria-label": "Conflicted note parts" },
 	});
+	if (before) before.before(rootEl);
+	else containerEl.addClass("ownsync-resolve-wrapper");
 	const statusEl = rootEl.createDiv({
 		attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" },
 	});
@@ -136,6 +138,10 @@ export function mountResolveBanner(containerEl: HTMLElement, flow: Flow<ResolveP
 		destroy: () => {
 			flow.close();
 			rootEl.empty();
+			rootEl.remove();
+			if (!before && !containerEl.querySelector(":scope > .ownsync-resolve")) {
+				containerEl.removeClass("ownsync-resolve-wrapper");
+			}
 		},
 	};
 }

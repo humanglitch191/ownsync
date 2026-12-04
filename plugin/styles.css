@@ -151,7 +151,7 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 .ownsync-resolve-part .ownsync-shown { max-height: 14em; overflow-y: auto; padding: var(--size-4-2) var(--size-4-3); border-radius: var(--radius-s); background: var(--background-secondary); }
 .ownsync-resolve-done.setting-item { margin-top: var(--size-4-3); }
 .ownsync-resolve button[hidden] { display: none; }
-:is(.ownsync-resolve, :has(> .ownsync-resolve)) + .markdown-source-view { --view-top-spacing-markdown: 0px; }
+:is(.ownsync-resolve, .ownsync-resolve-wrapper) + .markdown-source-view { --view-top-spacing-markdown: 0px; }
 
 .ownsync-remote-caret {
 	position: relative; display: inline-block; width: 0; height: 1em; vertical-align: text-bottom;

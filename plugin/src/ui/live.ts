@@ -147,13 +147,12 @@ class RemoteCaret extends WidgetType {
 	}
 
 	toDOM(view: EditorView) {
-		const el = view.dom.ownerDocument.createElement("span");
-		el.className = this.active ? "ownsync-remote-caret is-active" : "ownsync-remote-caret";
+		const el = (view.dom.doc.defaultView ?? window).createSpan({
+			cls: this.active ? "ownsync-remote-caret is-active" : "ownsync-remote-caret",
+		});
 		el.style.setProperty("--ownsync-peer-colour", this.peer.colour);
 		el.style.setProperty("--ownsync-peer-text", textColour(this.peer.colour));
-		const name = view.dom.ownerDocument.createElement("span");
-		name.textContent = this.peer.name;
-		el.append(name);
+		el.createSpan({ text: this.peer.name });
 		return el;
 	}
 }
@@ -173,9 +172,9 @@ class Ghost extends WidgetType {
 	}
 
 	toDOM(view: EditorView) {
-		const el = view.dom.ownerDocument.createElement("span");
-		el.className = "ownsync-live-ghost";
-		el.setAttribute("aria-hidden", "true");
+		const el = (view.dom.doc.defaultView ?? window).createSpan({
+			cls: "ownsync-live-ghost", attr: { "aria-hidden": "true" },
+		});
 		const cursor = this.cursor;
 		if (!cursor) el.textContent = this.text;
 		else {
@@ -185,13 +184,11 @@ class Ghost extends WidgetType {
 				if (head === start) el.append(caret.toDOM(view));
 				const end = cuts[i + 1];
 				if (end === undefined) break;
-				const chunk = view.dom.ownerDocument.createElement("span");
-				chunk.textContent = this.text.slice(start, end);
+				const chunk = el.createSpan({ text: this.text.slice(start, end) });
 				if (start >= from && end <= to) {
 					chunk.className = "ownsync-remote-selection";
 					chunk.style.setProperty("--ownsync-peer-colour", caret.peer.colour);
 				}
-				el.append(chunk);
 			}
 		}
 		return el;
@@ -430,11 +427,9 @@ export function createLiveLetters(config: LiveLettersConfig) {
 		private readonly indicator: HTMLElement;
 
 		constructor(private readonly view: EditorView) {
-			this.indicator = view.dom.ownerDocument.createElement("div");
-			this.indicator.className = "ownsync-live-indicator";
-			this.indicator.setAttribute("role", "status");
-			this.indicator.hidden = true;
-			view.dom.append(this.indicator);
+			this.indicator = view.dom.createDiv({
+				cls: "ownsync-live-indicator", attr: { role: "status", hidden: "" },
+			});
 			this.refresh();
 		}
 

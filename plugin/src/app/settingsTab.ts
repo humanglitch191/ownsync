@@ -1,4 +1,4 @@
-import {type App, Modal, Platform, PluginSettingTab, Setting, requireApiVersion, type SettingDefinitionGroup, type SettingDefinitionRender} from 'obsidian';
+import {type App, Modal, Platform, PluginSettingTab, Setting, requireApiVersion} from 'obsidian';
 import {say} from '../notice';
 import {destructiveButton} from '../ui/listModal';
 import {hex} from '../../../protocol/ownsync';
@@ -10,10 +10,24 @@ import {MAX_MARK} from '../../../server/src/wire';
 import {UNFINISHED_MOVE,OTHER_IDENTITY,openPluginUpdate,STUCK} from './main';
 import type OwnsyncPlugin from './main';
 
-type OwnsyncSettingRow = Omit<SettingDefinitionRender, "render"> & { render(setting: Setting): void | (() => void) };
-type OwnsyncSettingDefinition = OwnsyncSettingRow | (Omit<SettingDefinitionGroup, "items"> & { type: "group"; items: OwnsyncSettingRow[] });
+type SettingVisibility = boolean | (() => boolean);
 
-function isSettingVisible(visible: boolean | (() => boolean) | undefined): boolean {
+type OwnsyncSettingRow = {
+	name: string;
+	desc?: string;
+	visible?: SettingVisibility;
+	searchable?: SettingVisibility;
+	render(setting: Setting): void | (() => void);
+};
+
+type OwnsyncSettingDefinition = OwnsyncSettingRow | {
+	type: "group";
+	heading?: string;
+	visible?: SettingVisibility;
+	items: OwnsyncSettingRow[];
+};
+
+function isSettingVisible(visible: SettingVisibility | undefined): boolean {
 	return typeof visible === "function" ? visible() : visible !== false;
 }
 
@@ -110,6 +124,10 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 	}
 
 	display(): void {
+		this.renderLegacy();
+	}
+
+	private renderLegacy(): void {
 		const { containerEl, plugin } = this;
 		containerEl.empty();
 		containerEl.addClass("ownsync-settings");
@@ -128,7 +146,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 
 	private redraw(): void {
 		if (requireApiVersion("1.13.0")) this.update();
-		else this.display();
+		else this.renderLegacy();
 	}
 
 	private renderStatus(status: Setting): () => void {
@@ -222,7 +240,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 				if (legacy) setting.setHeading();
 				if (!keys || !head || this.namesAsked) return;
 				this.namesAsked = true;
-				void plugin.refreshNames().then(changed => { if (changed && legacy) this.display(); });
+				void plugin.refreshNames().then(changed => { if (changed && legacy) this.renderLegacy(); });
 			}, hasKey, false),
 		];
 		if (keys && head) {

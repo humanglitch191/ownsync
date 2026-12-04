@@ -93,3 +93,19 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 	assert.strictEqual(content.all().find(e => e.attrs.role === "status"), statusEl);
 	modal.close();
 });
+
+test("destructive actions use the warning style on 1.11.4 and destructive CTA on 1.13", t => {
+	const obsidian = jiti(stub) as { requireApiVersion(version: string): boolean };
+	const { destructiveButton } = jiti("../src/ui/listModal.ts") as typeof import("../src/ui/listModal");
+	const { Setting } = jiti(stub) as typeof import("obsidian");
+	const parent = new FakeEl("div");
+	const row = new Setting(parent as unknown as HTMLElement);
+	row.addButton(destructiveButton);
+	let seenVersion: string | undefined;
+	t.mock.method(obsidian, "requireApiVersion", (version: string) => { seenVersion = version; return true; });
+	row.addButton(destructiveButton);
+	assert.equal(seenVersion, "1.13.0");
+	assert.deepEqual(parent.all().filter(e => e.tag === "button").map(e => e.classes), [
+		["mod-warning"], ["mod-destructive", "mod-cta"],
+	]);
+});

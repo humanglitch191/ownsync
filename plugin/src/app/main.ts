@@ -427,7 +427,8 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private refreshSettingsDefinitions = () => {
-		if (!this.lifetime.signal.aborted && this.settingsTab && requireApiVersion("1.13.0")) this.settingsTab.update();
+		if (this.lifetime.signal.aborted || !this.settingsTab) return;
+		if (requireApiVersion("1.13.0")) this.settingsTab.update();
 	};
 
 	private setSession(session: Session | null): void {

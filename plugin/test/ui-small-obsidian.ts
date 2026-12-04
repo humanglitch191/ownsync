@@ -1,6 +1,7 @@
 export class FakeEl {
 	static active: FakeEl | null = null;
 	children: FakeEl[] = [];
+	parent?: FakeEl;
 	classes: string[] = [];
 	attrs: Record<string, string> = {};
 	text = "";
@@ -19,7 +20,7 @@ export class FakeEl {
 	set hidden(v: boolean) { if (v) this.attrs.hidden = ""; else delete this.attrs.hidden; }
 	createEl(tag: string, opts?: { text?: string; attr?: Record<string, string>; cls?: string }) {
 		const el = new FakeEl(tag, opts);
-		this.children.push(el);
+		this.append(el);
 		return el;
 	}
 	createDiv(opts?: { text?: string; attr?: Record<string, string>; cls?: string }) { return this.createEl("div", opts); }
@@ -27,8 +28,26 @@ export class FakeEl {
 	contains(el: FakeEl | null) { return !!el && this.all().includes(el); }
 	empty() { if (this.contains(FakeEl.active)) FakeEl.active = null; this.children = []; this.text = ""; }
 	addClass(...cls: string[]) { this.classes.push(...cls); }
+	removeClass(cls: string) { this.classes = this.classes.filter(name => name !== cls); }
+	querySelector(selector: string) {
+		return this.children.find(child => child.classes.includes(selector.replace(":scope > .", "")));
+	}
 	setText(text: string) { this.text = text; }
-	append(...nodes: FakeEl[]) { this.children.push(...nodes); }
+	append(...nodes: FakeEl[]) {
+		for (const node of nodes) { node.parent = this; this.children.push(node); }
+	}
+	before(node: FakeEl) {
+		const parent = this.parent;
+		if (!parent) return;
+		node.remove();
+		node.parent = parent;
+		parent.children.splice(parent.children.indexOf(this), 0, node);
+	}
+	remove() {
+		if (!this.parent) return;
+		this.parent.children = this.parent.children.filter(child => child !== this);
+		this.parent = undefined;
+	}
 	focus() { this.focused = true; FakeEl.active = this; }
 	setAttribute(k: string, v: string) { this.attrs[k] = v; }
 	addEventListener(type: string, fn: () => void) {
@@ -58,7 +77,7 @@ class FakeButton {
 		return this;
 	}
 	setCta() { this.buttonEl.addClass("mod-cta"); return this; }
-	setWarning() { this.buttonEl.addClass("mod-warning"); return this; }
+	setDestructive() { this.buttonEl.addClass("mod-destructive"); return this; }
 }
 
 export class Setting {
@@ -82,6 +101,8 @@ export class Setting {
 export function setIcon(parent: FakeEl, iconId: string) {
 	parent.setAttribute("data-icon", iconId);
 }
+
+export function requireApiVersion() { return false; }
 
 export class Notice {
 	static shown: string[] = [];
