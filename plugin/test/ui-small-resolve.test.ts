@@ -352,12 +352,13 @@ test("an unreadable saved copy leaves its pair protected and another pair availa
 	const screen = { value: mine, generation: 0, diskGeneration: 0 };
 	const slots = [1, 2, 3, 4].map(n => ({ rev: 4, n, reason: "clash" }));
 	const releases: unknown[] = [];
+	let readError = "Version unavailable";
 	const host = new ClashBanners({} as never, {
 		review: async () => ({ screen, state: { base: { op: "head", content: mine } } }),
 		client: {
 			versions: async () => slots,
 			version: async (_: string, k: { n: number }) => {
-				if (k.n === 2) throw Error("Version unavailable");
+				if (k.n === 2) throw Error(readError);
 				return { content: k.n % 2 === 0 ? mine : theirs, last: {} };
 			},
 			replace: async (_: string, _text: string, _screen: unknown, _op: string, release: unknown) => {
@@ -370,6 +371,8 @@ test("an unreadable saved copy leaves its pair protected and another pair availa
 	assert.equal(parts.length, 1);
 	assert.equal(parts[0]!.theirs, theirs);
 	assert.deepEqual(releases, []);
+	readError = "Connection changed";
+	await assert.rejects(host.parts("note", () => true, () => {}), /Connection changed/);
 	assert.equal(await host["done"]("note", parts), "done");
 	assert.deepEqual(releases, [slots.slice(2)]);
 });
@@ -412,7 +415,11 @@ test("zero-row cleanup needs accounted-for text and an accepted guarded replacem
 
 function resumeRig(count = 1) {
 	const { ClashBanners } = jiti("../src/ui/clashBanners.ts") as typeof import("../src/ui/clashBanners");
-	const win = Object.assign(new EventTarget(), { navigator: { onLine: true } });
+	const win = Object.assign(new EventTarget(), {
+		navigator: { onLine: true },
+		setTimeout: (fn: () => void, delay: number) => Number(setTimeout(fn, delay)),
+		clearTimeout: (id?: number) => clearTimeout(id),
+	});
 	const doc = Object.assign(new EventTarget(), { hidden: false, defaultView: win, activeElement: null });
 	const views = Array.from({length: count}, () => {
 		const contentEl = new FakeEl("div");

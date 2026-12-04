@@ -33,7 +33,7 @@ function findSide(side:Side,map:ChangeSet,text:string):[number,number]|undefined
 type Banner={
     item:string;op?:string;flow:Flow<ResolvePart>;banner:ReturnType<typeof mountResolveBanner>;
     dispose:()=>void;visible:()=>boolean;ready:boolean;generation:number;
-    retried:boolean;retry?:ReturnType<typeof setTimeout>;
+    timerWindow:Window;retried:boolean;retry?:number;
 };
 const connectionError=(e:unknown)=>isOfflineError(e) || e instanceof Error &&
     (e.message==='Connection unavailable'||e.message==='Connection changed');
@@ -61,7 +61,7 @@ export class ClashBanners{
             }),()=>{});
             const banner=mountResolveBanner(view.contentEl,flow,source,false);
             const onVisibility=()=>this.update(h);
-            const h:Banner={item,flow,banner,ready:false,generation:0,retried:false,
+            const h:Banner={item,flow,banner,ready:false,generation:0,retried:false,timerWindow:win??window,
                 visible:()=>!doc.hidden && win?.navigator.onLine!==false &&
                     source.ownerDocument===doc && !!view.file && this.session.itemAt(view.file.path)===item,
                 dispose:()=>{
@@ -84,7 +84,7 @@ export class ClashBanners{
     }
     private invalidate(h:Banner){
         h.ready=false;h.generation++;h.retried=false;
-        clearTimeout(h.retry);h.retry=undefined;
+        h.timerWindow.clearTimeout(h.retry);h.retry=undefined;
         h.flow.clearPage();
     }
     private update(h:Banner,refresh=false){
@@ -115,7 +115,7 @@ export class ClashBanners{
             let unreadable=false;
             const parts=await this.parts(h.item,valid,()=>{unreadable=true});
             if(!valid())return;
-            clearTimeout(h.retry);h.retry=undefined;h.retried=false;
+            h.timerWindow.clearTimeout(h.retry);h.retry=undefined;h.retried=false;
             if(unreadable)report();
             else this.failed.delete(h.item);
             return unreadable && !parts.length ? undefined : parts;
@@ -125,7 +125,7 @@ export class ClashBanners{
             else if(!h.retried){
                 // A socket can stop accepting reads just before its status changes.
                 h.retried=true;
-                h.retry=setTimeout(()=>{
+                h.retry=h.timerWindow.setTimeout(()=>{
                     h.retry=undefined;
                     if(valid())this.update(h,true);
                 },250);
@@ -156,7 +156,7 @@ export class ClashBanners{
                     if(!valid())return [];
                     mine=slots[1]?(await c.version(item,slots[1])).content:base.content;
                 }catch(e){
-                    if(connectionError(e))throw e;
+                    if(onUnreadable && connectionError(e))throw e;
                     onUnreadable?.();
                     continue;
                 }
