@@ -152,6 +152,8 @@ export class VaultClient {
                 // Re-fetch queued heads as well: the previous delivery may have been damaged.
                 for(const key of await db.keys(this.prefix+"in/")){
                     const [item,position]=key.slice((this.prefix+"in/").length).split("/");
+                    const frame=await db.update<Head,Head|undefined>(key,v=>({result:v}));
+                    if(!frame || await this.releaseNoticed(frame,key))continue;
                     if(!await this.sizePaused(item!))seq=Math.min(seq,Number(position)-1);
                 }
                 return seq;
@@ -597,6 +599,10 @@ export class VaultClient {
     private inbox(h:Head){return this.prefix+"in/"+h.item+"/"+h.seq.toString().padStart(16,"0")}
     private async receive(f:Frame){
         if(f.t==="item"){
+            if(await this.wasNoticed(f)){
+                await this.releaseDelivery(f,this.inbox(f));
+                return;
+            }
             await this.db.update(this.inbox(f),()=>({put:f,result:undefined}));
             this.failed.delete(f.item);
             if(this.status==="synced" || this.status==="daily limit")
@@ -615,6 +621,16 @@ export class VaultClient {
                 const local=await this.sessions.get(flight[1]!.key);
                 // A session deleted mid-flight took its attempt with it: nothing to apply.
                 if(!local)return;
+                const head=f.t==="refused"?f.head:null;
+                if(head && head.item!==item)throw Error("Wrong refusal item");
+                const other=!!head && head.inc!==(await local.state()).base.incarnation;
+                // A same-incarnation head we cannot apply leaves the put in
+                // flight, as an opening failure does. Keep its durable attempt.
+                if(head && !other && await this.wasNoticed(head)){
+                    await this.releaseDelivery(head,this.inbox(head));
+                    return;
+                }
+                let revisionUnavailable=false;
                 await this.codec.allowance.delivery(async owner=>{
                     if(f.t==="ok"){
                         const attempt=(await local.state()).attempts?.find(a=>a.put.op===f.op);
@@ -625,17 +641,15 @@ export class VaultClient {
                         }else await local.receive({kind:"ok",op:f.op,rev:f.rev},()=>{if(attempt)this.codec.checkLive(attempt.put.epoch)});
                     }
                     else {
-                        if(f.head && f.head.item!==item)throw Error("Wrong refusal item");
                         // A head from another incarnation of this item id can never apply to
                         // this session: keep it for review like an undeliverable delivery —
                         // never a silent drop, and never an inbox row that retries forever.
                         // Any future frame type that stores heads must repeat this guard.
-                        const other=!!f.head && f.head.inc!==(await local.state()).base.incarnation;
                         if(other && f.head){
                             // Three states, one record: a still-counting mismatch reports the
                             // honest failure; a newly-quarantined one gives its single notice; an
                             // already-noticed replay never re-notifies.
-                            const kept=await this.countQuarantine(item,f.head);
+                            const kept=await this.countQuarantine(f.head);
                             if(kept==="quarantined")
                                 this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
                             else if(kept==="counting")this.adapter.problem(item,new MismatchedHeader());
@@ -644,6 +658,7 @@ export class VaultClient {
                             await this.db.update(this.inbox(f.head),()=>({put:f.head,result:undefined}));
                         }
                         const h=f.head && !other ? await this.openCurrent(f.head,0,n=>this.chunk(n),owner):null;
+                        revisionUnavailable=f.reason==="rev" && !h;
                         if(h){
                             this.codec.retainOpened(owner,h);
                             await this.verifyCopies(local,h,owner);this.codec.checkOpened(h)
@@ -662,9 +677,11 @@ export class VaultClient {
                 await this.publish(item);
                 const rows=await this.storedKeys(item);
                 const next=await this.reconcilePending(item,rows);
-                // Keep the host's current incarnation, but allow a pending sibling
-                // to send as soon as the answered put has released the flight.
-                if(!this.inflight.has(item) && next!==undefined && next!==published && next!==flight[1].key){
+                // Route durable follow-up work without changing the host's
+                // current incarnation. A headless revision refusal leaves the
+                // answered attempt waiting for catch-up, with no new work to send.
+                if(!this.inflight.has(item) && next!==undefined && next!==published &&
+                    !(next===flight[1].key && revisionUnavailable)){
                     await this.publish(item,true,next);
                     await this.reconcilePending(item,rows);
                 }
@@ -770,7 +787,7 @@ export class VaultClient {
             let frame:Head|undefined;
             try{
                 frame=await this.db.update<Head,Head|undefined>(key,v=>({result:v}));
-                if(!frame)continue;
+                if(!frame || await this.releaseNoticed(frame,key))continue;
                 const packet=frame;
                 const local=await this.codec.allowance.delivery(async owner=>{
                     const h=await this.openCurrent(packet,0,n=>this.chunk(n),owner);
@@ -804,9 +821,9 @@ export class VaultClient {
                     // delivery releases its inbox row immediately — the record is already kept and
                     // noticed, and a replayed delivery must not re-pin the cursor.
                     if(frame && (e instanceof InvalidPath || e instanceof MismatchedHeader))
-                        state=await this.countQuarantine(item,frame);
-                    if(state!=="counting"){
-                        await this.db.update(key,()=>({remove:true,result:undefined}));
+                        state=await this.countQuarantine(frame);
+                    if(frame && state!=="counting"){
+                        await this.releaseDelivery(frame,key);
                         if(state==="quarantined")
                             this.adapter.problem(item,Error("A delivery for this item could not be applied; it is kept for review in Ownsync"));
                     }
@@ -828,6 +845,26 @@ export class VaultClient {
         }
         return pending.length===0;
     }
+    private quarantineKey(frame:Head){return this.prefix+"unreadable/"+frame.item+"/"+frame.seq}
+    private sameDelivery(a:Head,b:Head){
+        return a.item===b.item && a.seq===b.seq && a.inc===b.inc && a.rev===b.rev && a.op===b.op &&
+            a.epoch===b.epoch && a.path===b.path && a.deleted===b.deleted && a.at===b.at &&
+            a.chunks.length===b.chunks.length && a.chunks.every((chunk,i)=>chunk===b.chunks[i]) &&
+            a.head.length===b.head.length && a.head.every((byte,i)=>byte===b.head[i]);
+    }
+    private async wasNoticed(frame:Head){
+        const record=await VaultClient.readQuarantined(this.db,this.quarantineKey(frame));
+        return !!record && record.failures<0 && this.sameDelivery(record.head,frame);
+    }
+    private async releaseNoticed(frame:Head,key:string){
+        return await this.wasNoticed(frame) && await this.releaseDelivery(frame,key);
+    }
+    private releaseDelivery(frame:Head,key:string){
+        return this.db.update<Head,boolean>(key,current=>{
+            if(!current)return {result:true};
+            return this.sameDelivery(current,frame)?{remove:true,result:true}:{result:false};
+        });
+    }
     private static readonly QUARANTINE_AFTER=3;
     // Read-or-create the quarantine record, then count one honest connection cycle
     // (this.generation increments on every reconnect; same-cycle retries do not
@@ -841,9 +878,11 @@ export class VaultClient {
     //                   delivery: the caller releases the inbox row immediately
     //                   on receipt; a replayed delivery must not re-pin the
     //                   cursor or re-notify.
-    private async countQuarantine(item:string,frame:Head):Promise<"counting"|"quarantined"|"noticed">{
-        const key=this.prefix+"unreadable/"+item+"/"+frame.seq;
+    private async countQuarantine(frame:Head):Promise<"counting"|"quarantined"|"noticed">{
+        const key=this.quarantineKey(frame);
         const record=await VaultClient.readQuarantined(this.db,key,frame);
+        // Preserve the kept copy if conflicting data reuses the same slot.
+        if(!this.sameDelivery(record.head,frame))return "counting";
         if(record.failures<0)return "noticed";
         if(record.lastGeneration===this.generation)return "counting";
         record.lastGeneration=this.generation;

@@ -1547,7 +1547,7 @@ async function pendingSiblings(t:import('node:test').TestContext){
     const sweep=async()=>{v['changeStatus']('connecting');v['changeStatus']('synced');
         await passes.mock.calls[passes.mock.calls.length-1]!.result;await v.settled()};
     const answer=async(op:string)=>{await v['receive']({t:'ok',op,rev:2});await v.settled()};
-    return {v,item,incA,opA,opB,adapter,problems,sweep,answer};
+    return {v,item,incA,incB,opA,opB,adapter,disk,problems,sweep,answer};
 }
 
 test('a first-pass attach failure leaves that incarnation eligible without stopping its sibling',async t=>{
@@ -1590,6 +1590,30 @@ test('an answer routes to a pending sibling and keeps its mark when dispatch fai
     assert.deepEqual(puts,[opB,opA,opA],'the gated sweep retries the same sibling operation');
     await answer(opA);
     assert.equal(v['touchedItems'].has(item),false);
+    assert.deepEqual(problems,[]);
+});
+
+test('a sibling path refusal publishes its follow-up without changing the host route',async t=>{
+    const {v,item,incA,incB,opA,opB,disk,problems,sweep,answer}=await pendingSiblings(t);
+    const puts:{op:string;inc:string;expect:number}[]=[];
+    v.connection.send=f=>{if(f.t==='put')puts.push({op:f.op,inc:f.inc,expect:f.expect});return true};
+    await sweep();
+    await answer(opB);
+    assert.deepEqual(puts,[{op:opB,inc:incB,expect:1},{op:opA,inc:incA,expect:1}]);
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB);
+    await v['receive']({t:'refused',op:opA,reason:'path',head:null});
+    await v.settled();
+    assert.equal(puts.length,3,'the answered sibling sends its follow-up without a reconnect');
+    const follow=puts[2]!;
+    assert.equal(follow.inc,incA);
+    assert.equal(follow.expect,1);
+    assert.notEqual(follow.op,opA);
+    const a=await v['localFor'](item,incA);
+    assert.equal((await a!.state()).attempts?.find(attempt=>attempt.put.op===follow.op)?.put.head.content,'A pending edit');
+    await answer(follow.op);
+    assert.equal((await a!.state()).base.content,'A pending edit');
+    assert.equal((await (await v.item(item)).state()).base.incarnation,incB);
+    assert.deepEqual(disk,new Map([[incA,'A pending edit'],[incB,'B pending edit']]));
     assert.deepEqual(problems,[]);
 });
 
@@ -1663,37 +1687,47 @@ test('a second incarnation of one item id does not hide the first pending edit',
     assert.deepEqual(problems,[]);
 });
 
-test("a replayed quarantined delivery releases immediately instead of re-pinning the cursor",async()=>{
+for(const route of ["receipt","restart"] as const)
+test("a noticed replay with MissingOpening keeps the cursor released on "+route,async t=>{
     const {client,db,problems}=rig(),v=client(10000),item=id(),frame=poison(item);
-    let attempts=0;
-    v.codec.openLive=async()=>{attempts++;throw new InvalidPath("Invalid vault path")};
+    t.after(()=>db.close());
+    v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
     await v["receive"](frame);
+    for(let cycle=0;cycle<3;cycle++){
+        v["changeStatus"]("connecting");await v["drain"](item);
+    }
     const inbox=()=>db.keys(v["prefix"]+"in/");
-    const record=async()=>(await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/"))[0]!;
-    // Cycles one through three: quarantined once — the row is released, one notice.
-    await v["drain"](item);
-    await v["changeStatus"]("connecting");await v["drain"](item);
-    await v["changeStatus"]("connecting");await v["drain"](item);
+    const [record]=await db.entries<QuarantineRecord>(v["prefix"]+"unreadable/"+item+"/");
+    assert.equal(record!.failures,-1);
     assert.deepEqual(await inbox(),[]);
-    assert.equal((await record()).failures,-1);
+    const reader=route==="restart"?client(10000):v;
+    const open=t.mock.method(reader.codec,"openLive",async()=>{throw new MissingOpening()});
+    if(route==="receipt")await reader["receive"](frame);
+    else await db.update(reader["inbox"](frame),()=>({put:frame,result:undefined}));
+    if(route==="receipt")assert.deepEqual(await inbox(),[]);
+    const sink=reader.connection["sink"];
+    await sink.checkpoint(frame.seq);
+    assert.equal(await sink.cursor(),frame.seq,"the noticed replay cannot clamp the cursor");
+    assert.deepEqual(await inbox(),[]);
+    if(route==="restart")await db.update(reader["inbox"](frame),()=>({put:frame,result:undefined}));
+    await reader["drain"](item);
+    assert.deepEqual(await inbox(),[]);
+    assert.equal(open.mock.callCount(),0);
+    assert.equal(reader["waitingForList"],false);
+    assert.equal(problems.filter(p=>p.includes("kept for review")).length,1);
     assert.equal(problems.length,3);
-    // REDLIVER the same frame: the record is already kept and noticed, so the
-    // replayed delivery must release immediately — no re-pin, no second notice.
-    await v["receive"](frame);
-    assert.equal((await inbox()).length,1);
-    const attempted=attempts,noticed=problems.length;
-    await v["drain"](item);
-    assert.equal(attempts,attempted+1);
-    assert.deepEqual(await inbox(),[]);
-    assert.equal(problems.length,noticed);
-    assert.equal((await record()).failures,-1);
-    // The cursor stays released: a later cycle delivers and attempts nothing.
-    await v["changeStatus"]("connecting");
-    const settled=attempts;
-    await v["drain"](item);
-    assert.equal(attempts,settled);
-    assert.deepEqual(await v.quarantinedDeliveries(),[{item,seq:frame.seq}]);
-    await db.close();
+    assert.deepEqual(await db.entries(reader["prefix"]+"unreadable/"+item+"/"),[record]);
+    if(route==="receipt"){
+        // The same slot alone cannot prove that the sealed delivery is identical.
+        const different={...frame,head:Uint8Array.of(4,5,6)};
+        await reader["receive"](different);
+        await reader["receive"](frame);
+        await reader["drain"](item);
+        assert.equal(open.mock.callCount(),1);
+        assert.equal(await sink.cursor(),frame.seq-1);
+        assert.equal(reader["waitingForList"],true);
+        assert.deepEqual(await db.entries(reader["prefix"]+"unreadable/"+item+"/"),[record]);
+    }
 });
 
 test("dropping a quarantine record releases its live inbox row too",async()=>{
@@ -1716,7 +1750,8 @@ test("dropping a quarantine record releases its live inbox row too",async()=>{
     await db.close();
 });
 
-test("a replayed mismatched refusal head never re-notifies",async t=>{
+for(const matching of [false,true])
+test("a noticed refusal head never re-opens or re-notifies (matching incarnation: "+matching+")",async t=>{
     const {db,texts,problems,client}=gateRig();
     const v=client();
     t.after(async()=>{void db.close()});
@@ -1724,7 +1759,7 @@ test("a replayed mismatched refusal head never re-notifies",async t=>{
     await seedNote(v,db,texts,item,incA,"a.md","A text","A pending edit");
     await v.item(item); // open A's session; the item id resolves to A.
     // Quarantine the (item, seq) slot through the drain path: three honest cycles.
-    const frame=poison(item,7);
+    const frame={...poison(item,7),inc:matching?incA:incB};
     v.codec.openLive=async()=>{throw new InvalidPath("Invalid vault path")};
     await v["receive"](frame);
     await v["drain"](item);
@@ -1732,19 +1767,16 @@ test("a replayed mismatched refusal head never re-notifies",async t=>{
     await v["changeStatus"]("connecting");await v["drain"](item);
     assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
     const noticed=problems.length; // two honest failures plus the one quarantine notice
-    // The server refuses A's pending put and attaches a mismatched head at the
-    // SAME delivery sequence: the record is already kept and noticed, so the
-    // replayed refusal must not re-notify.
     const rowA='item/'+JSON.stringify([v.codec.vault,item,incA]);
     const stored=await db.update<State<Opened,Value>,State<Opened,Value>|undefined>(rowA,s=>({result:s}));
     const op=stored!.attempts![0]!.put.op;
     v["inflight"].set(item,{op,key:item+"/"+incA});
-    const baseB:Opened={...v['initial'](item,incB,'note'),deleted:false,path:'b.md',rev:6,op:id(),content:'B head'};
-    const saved=await v.codec.put({head:baseB,item,inc:incB,op:baseB.op,epoch:baseB.epoch,expect:baseB.rev-1,
-        path:baseB.path,deleted:false,hold:false,keep:[],release:[],chunks:[]},async()=>assert.fail('inline note'));
-    await v["receive"]({t:"refused",op,reason:"rev",head:{...saved,rev:6,seq:7,at:0}});
+    const open=t.mock.method(v.codec,"openLive",async()=>{throw new MissingOpening()});
+    await v["receive"]({t:"refused",op,reason:"rev",head:frame});
     await v.settled();
     assert.equal(problems.length,noticed);
+    assert.equal(open.mock.callCount(),0);
+    assert.equal((await (await v.item(item)).enqueue())?.op,op);
     assert.deepEqual(await db.keys(v["prefix"]+"in/"),[]);
 });
 
