@@ -28,9 +28,10 @@ function dashboard(saved = new Map<string,string>()) {
 test("the dashboard identifies a stopped device and explains automatic Worker updates", () => {
 	const render = dashboard();
 	assert.match(render('deviceRow({id:"ABCD0001",name:"iPad",updateNeeded:true})'), /iPad has stopped syncing until it.s updated/);
-	assert.match(render('o={update:"0.2.7",autoUpdate:true};notice()'), /updates itself within three days/i);
 	// A repository made by Cloudflare's Deploy button has no updater workflow: the update card says where to copy it.
 	const auto = render('o={update:"0.2.7",autoUpdate:true};notice()');
+	assert.match(auto, /checks daily and installs an unchanged signed release at least three days after it first saw it/);
+	assert.match(auto, /Run workflow skips the wait and is required for releases that change how your Worker stores data/);
 	assert.match(auto, /no Update Ownsync workflow .* add it to yours as \.github\/workflows\/update-ownsync\.yml/);
 	assert.match(auto, /copy it from Ownsync’s repository/);
 	// The fake elements above don't keep attributes, so the link's target is checked in the source itself.

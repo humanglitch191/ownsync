@@ -368,7 +368,7 @@ const NOTICE = "ownsync-notice-0.1.1";
 function notice(dismissable = true) {
 	const flow = flowOf();
 	if (o.update) return h("div", { class: "card notice" }, h("span", { class: "label" }, "Update"),
-		o.autoUpdate ? [h("p", {}, `Ownsync ${o.update} is out. Your Worker updates itself within three days of noticing the release. You don’t need to do anything.`),
+		o.autoUpdate ? [h("p", {}, `Ownsync ${o.update} is out. The workflow checks daily and installs an unchanged signed release at least three days after it first saw it. Run workflow skips the wait and is required for releases that change how your Worker stores data.`),
 			h("p", { class: "quiet" }, "If your repository has no Update Ownsync workflow — Cloudflare’s Deploy button doesn’t add one — ",
 				h("a", { href: "https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml" }, "copy it from Ownsync’s repository"),
 				" and add it to yours as .github/workflows/update-ownsync.yml. Without it your Worker never updates itself.")]

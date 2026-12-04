@@ -42,6 +42,7 @@ export class EngineConnection {
 	private ready = false;
 	private caughtUp = false;
 	private helloSent = false;
+	private statusSent = false;
 	private offered?: number;
 	private writeRetry?: number;
 	private writeFailures = 0;
@@ -54,6 +55,15 @@ export class EngineConnection {
 		return epoch === this.epoch() && !this.keys.state.pending && !this.keys.state.removed && !this.keys.state.fork;
 	}
 	get status() { return this.state; }
+	// Called after hello and whenever the names reply reports the Worker's release.
+	reportStatus() {
+		const ws = this.socket;
+		if (!this.helloSent || this.statusSent || ws?.readyState !== WebSocket.OPEN ||
+			!this.report || !takesStatus(this.report.worker())) return;
+		// The short ID matches /names. The engine has no durable count of kept copies.
+		ws.send(encodeClient({t: "status", id: this.keys.me.id.subarray(0, SHORT_ID_BYTES), conflicts: 0, version: this.report.version}));
+		this.statusSent = true;
+	}
 	private setStatus(s: Status) {
 		if (s !== this.state) { this.state = s; this.sink.status(s); }
 	}
@@ -101,7 +111,7 @@ export class EngineConnection {
 		this.opening=undefined;
 		const ws = this.socket;
 		this.socket = undefined;
-		this.ready = this.caughtUp = this.helloSent = false;
+		this.ready = this.caughtUp = this.helloSent = this.statusSent = false;
 		this.offered = undefined;
 		ws?.close();
 		window.clearTimeout(this.retry);
@@ -177,12 +187,7 @@ export class EngineConnection {
 						if (ws !== this.socket) return;
 						this.helloSent = true;
 						ws.send(encodeClient({t: "hello", token, owner: this.owner}));
-						// The owner's dashboard books this device from this frame (the /names POST only names it): the
-						// short ID matches what it reports there, and the version carries `mobile` / `notes-only` flags.
-						// One frame per connection, right after hello. The engine has no durable count of kept copies
-						// at hello time, so it reports none.
-						if (this.report && takesStatus(this.report.worker()))
-							ws.send(encodeClient({t: "status", id: this.keys.me.id.subarray(0, SHORT_ID_BYTES), conflicts: 0, version: this.report.version}));
+						this.reportStatus();
 						this.setStatus("catching up");
 						this.offer(); // Removal is independent of the item scan.
 						const seq = await this.sink.cursor();

@@ -44,7 +44,10 @@ export class VaultSession extends Component {
     private copies=new WeakMap<EditorView,{location:Location;copy:TypingCopy}>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
     private storedWorkerVersion?: string;
-    rememberWorkerVersion(worker: string | undefined) { this.storedWorkerVersion = worker; }
+    rememberWorkerVersion(worker: string | undefined) {
+        this.storedWorkerVersion = worker;
+        this.client.connection.reportStatus();
+    }
     constructor(private app:App,host:string,keys:VaultKeys,private db:ClientDatabase,private typing:TypingStore,
         device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number},version=""){
         super();
