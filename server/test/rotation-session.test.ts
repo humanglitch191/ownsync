@@ -22,11 +22,11 @@ const {Vault} = await import("../src/index.ts");
 const {encodeItemClient} = await import("../src/itemsCodec.ts");
 hooks.deregister();
 
-test("a legacy reseal or migration estimate closes update-needed instead of suspending on the owner", async () => {
-	// These four tests used to be "reseal/migrationEstimate resumes after rotation on this/another socket":
-	// the suspension they covered — a rotation injected while another frame's dispatch awaited an
-	// owner RPC — no longer exists on the legacy wire, because plan 023 closed both frames that performed
-	// one (and the owner is never asked). The engine-side rotation boundaries stay covered below.
+test("a legacy reseal closes update-needed; a migration estimate suspends on the owner and survives it", async () => {
+	// These four tests used to be "reseal/migrationEstimate resumes after rotation on this/another socket".
+	// Plan 023 closed reseal (it still closes here), but the pre-table migration exemption re-opened
+	// migrationEstimate — the one legacy frame left that awaits an owner RPC — so the suspension it
+	// covers is live again: the handler re-checks the socket's token after the await.
 	for (const operation of ["reseal", "migrationEstimate"] as const) {
 		let asked = false;
 		const oldToken = "previous token";
@@ -45,11 +45,30 @@ test("a legacy reseal or migration estimate closes update-needed instead of susp
 		}
 		const sender = socket();
 		const id = new Uint8Array(16);
-		const handle = (ws: ReturnType<typeof socket>, frame:ClientFrame) => vault.webSocketMessage(ws, encodeClient(frame).buffer);
-		await handle(sender, operation === "reseal" ? {t:operation, base:1, req:id, file:id, record:id} : {t:operation, writes:1});
-		assert.deepEqual(sender.closes, [CLOSE.updateNeeded], operation);
-		assert.deepEqual(sender.replies, [], operation);
-		assert.equal(asked, false, operation + " must not ask the owner");
+		const handle = (instance: object, ws: ReturnType<typeof socket>, frame:ClientFrame) =>
+			(instance as {webSocketMessage(ws: unknown, bytes: ArrayBuffer): Promise<void>}).webSocketMessage(ws, encodeClient(frame).buffer);
+		if (operation === "reseal") {
+			await handle(vault, sender, {t:operation, base:1, req:id, file:id, record:id});
+			assert.deepEqual(sender.closes, [CLOSE.updateNeeded]);
+			assert.deepEqual(sender.replies, []);
+			assert.equal(asked, false, "reseal must not ask the owner");
+		} else {
+			// No rotation during the await: the estimate is answered with a budget.
+			await handle(vault, sender, {t:operation, writes:1});
+			assert.deepEqual(sender.closes, []);
+			assert.deepEqual(sender.replies, ["migrationBudget"]);
+			assert.equal(asked, true, "the estimate asks the owner for the shared budget");
+			// A rotation that lands while the estimate awaits the owner is caught after it.
+			const rotated = Object.assign(Object.create(Vault.prototype), vault, {});
+			rotated.token = "rotated token";
+			rotated.env = {OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() {
+				rotated.token = "rotated anyway"; return Promise.resolve(0);
+			}})}};
+			const stale = socket();
+			await handle(rotated, stale, {t:operation, writes:1});
+			assert.deepEqual(stale.closes, [CLOSE.unauthorized], "the rotated socket is closed after the await");
+			assert.deepEqual(stale.replies, []);
+		}
 	}
 });
 

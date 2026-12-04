@@ -128,6 +128,8 @@ test("every frame survives encoding and decoding", () => {
 // Plan 023 Phase 1: on a vault that has not moved to the item engine, a legacy session is read+membership
 // only (ruling Option A, 2026-12-03). These are every legacy frame the current plugin still sends — hello,
 // fetch, append, rotate, and the import reader's table/since/subscribe/get — plus the device report.
+// The sanctioned pre-table migration frames (migrationEstimate, stagePart, genesis) are exempted: they are
+// not ordinary sync writes but the one-time path a 0.2.6 device's vault takes to become move-eligible.
 // Every other frame in the legacy dispatch is a pre-engine write and closes with the update-needed close.
 test("a legacy vault closes every pre-engine write frame with the update-needed close", async () => {
 	const v = vault(), tok = token();
@@ -155,10 +157,7 @@ test("a legacy vault closes every pre-engine write frame with the update-needed 
 	await closed({ t: "stageUpdate", index: 0, envelope: bytes("part") });
 	await closed({ t: "finishUpdate", count: 1, doc: doc(1), base: 0, publish: 2 });
 	await closed({ t: "enableMultipart" });
-	await closed({ t: "migrationEstimate", writes: 1 });
 	await closed({ t: "stageRow", row: { file: doc(1), version: null, pathkey: name(2), seq: 1, deleted: null, record: bytes("sealed") }, expectedChunks: null });
-	await closed({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
-	await closed({ t: "genesis", base: 0, rows: 1 });
 	await closed({ t: "forget", req: doc(5) });
 	// The kept set still serves a reading session on the same vault, before and after the refusals.
 	const reader = await connect(v, tok);
@@ -170,6 +169,36 @@ test("a legacy vault closes every pre-engine write frame with the update-needed 
 	reader.send({ t: "get", name: name(1) });
 	assert.deepEqual(await reader.next(), { t: "missing", name: name(1) });
 	reader.ws.close();
+});
+
+// The exempted frames are the sanctioned one-time path (see the gate test above): a pre-table vault —
+// what a 0.2.6 device's vault is — completes its attachment-table migration through them, and ordinary
+// legacy sync writes stay refused before and after.
+test("the migration frames are accepted on a legacy vault and complete a table migration", async () => {
+	const v = vault(), tok = token();
+	const a = await tablePeer(v, tok, false);
+	const row = { file: doc(1), version: null, pathkey: name(1), seq: 1, deleted: null, record: bytes("sealed") };
+	const frames = [{ t: "stageRow" as const, row, expectedChunks: null }];
+	// The 0.2.6 client's own sequence, as server/test/fixtures/move-0.2.6/generate.ts recorded it:
+	// estimate, staged parts, transactional genesis.
+	a.send({ t: "migrationEstimate", writes: await estimateGenesis(frames) });
+	assert.deepEqual(await a.next(), { t: "migrationBudget", allowed: true });
+	for (const [i, part] of (await Array.fromAsync(packGenesis(frames))).entries()) {
+		a.send({ t: "stagePart", part: i + 1, data: part! });
+		assert.deepEqual(await a.next(), { t: "stagedPart", seq: i + 1 });
+	}
+	a.send({ t: "genesis", base: 0, rows: 1 });
+	assert.deepEqual(await a.next(), { t: "format", table: true });
+	// The vault is migrated: a fresh session is told so, and the kept `since` reader serves the table.
+	const b = await tablePeer(v, tok, true);
+	b.send({ t: "since", after: 0 });
+	assert.deepEqual(await b.next(), { t: "row", row });
+	assert.deepEqual(await b.next(), { t: "tableSynced", seq: 1 });
+	// Ordinary legacy sync stays refused (ruling Option A), before and after the migration.
+	const writer = await connect(v, tok);
+	writer.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("still on legacy sync") });
+	assert.equal(await writer.closed, CLOSE.updateNeeded);
+	a.ws.close(); b.ws.close();
 });
 
 test("a publish or a live frame from a legacy session closes update-needed; nothing is stored or relayed", async () => {
@@ -1131,7 +1160,7 @@ test("packed genesis streams across frame and length boundaries", async () => {
 	assert.throws(() => [...unpackGenesis(parts.slice(0, -1))], /truncated/);
 });
 
-test("a table-negotiated legacy session's staging and genesis frames close update-needed", async () => {
+test("a table-negotiated session cannot stage or commit a migration without an estimate", async () => {
 	const v = vault(), tok = token();
 	let a = await tablePeer(v, tok, false);
 	try {
@@ -1139,65 +1168,67 @@ test("a table-negotiated legacy session's staging and genesis frames close updat
 			for (let seq = 1; seq <= 3; seq++) yield { t: "stageRow" as const, expectedChunks: null, row: { file: doc(seq), version: null, pathkey: name(seq), seq, deleted: null, record: bytes("sealed") } };
 		};
 		for (const f of rows()) {
+			// stageRow stays a gate refusal: rows belong inside staged parts.
 			a.send(f);
 			assert.equal(await a.closed, CLOSE.updateNeeded, f.t);
 			const b = await tablePeer(v, tok, false);
 			a.ws.close();
 			a = b;
 		}
-		const [data] = await Array.fromAsync(packGenesis([{ t: "stageRow", expectedChunks: null, row: { file: doc(1), version: null, pathkey: name(1), seq: 1, deleted: null, record: bytes("sealed") } }]));
-		a.send({ t: "stagePart", part: 1, data: data! });
-		assert.equal(await a.closed, CLOSE.updateNeeded);
-		a = await tablePeer(v, tok, false);
-		a.ws.close();
-		a = await tablePeer(v, tok, false);
+		// The migration frames reach their handlers, which still demand an estimate first.
+		a.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
+		assert.deepEqual(await a.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		a.send({ t: "genesis", base: 0, rows: 1 });
-		assert.equal(await a.closed, CLOSE.updateNeeded);
-		// The in-place migration is retired (plan 023 Phase 1): the vault stays unmigrated.
-		a = await tablePeer(v, tok, false);
-		a.ws.close();
+		assert.deepEqual(await a.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
+		// Nothing was staged or installed: a fresh session still hears the vault is unmigrated.
+		const fresh = await tablePeer(v, tok, false);
+		fresh.ws.close();
 	} finally {
 		a.ws.close();
 	}
 });
 
-test("migration estimate and staging close update-needed and stage nothing", async () => {
+test("a migration estimate is answered with a budget; staging without one stages nothing", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const a = await tablePeer(v, tok, false);
 	try {
 		a.send({ t: "migrationEstimate", writes: 1 });
-		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await a.next(), { t: "migrationBudget", allowed: true });
+		// A session without an estimate stages nothing: its parts are refused with a reply, not stored.
 		const b = await tablePeer(v, tok, false);
 		b.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
-		assert.equal(await b.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await b.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
-		// Legacy sync is what the refusal says it is: the vault's sessions are readers now.
+		// Legacy sync is what the refusal says it is: the vault's ordinary writes still close.
 		const writer = await connect(v, tok);
 		writer.send({ t: "publish", id: 1, doc: doc(1), envelope: bytes("still on legacy sync") });
 		assert.equal(await writer.closed, CLOSE.updateNeeded);
 		writer.ws.close();
+		b.ws.close();
 	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
 });
 
-test("a refused genesis leaves no partial table and no failure marker", async () => {
+test("a failed genesis leaves no partial table and no failure marker", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const a = await tablePeer(v, tok, false);
 	try {
-		a.send({ t: "genesis", base: 0, rows: 2 });
-		assert.equal(await a.closed, CLOSE.updateNeeded);
+		a.send({ t: "migrationEstimate", writes: genesisWrites(0, 0, 0) });
+		assert.deepEqual(await a.next(), { t: "migrationBudget", allowed: true });
+		a.send({ t: "genesis", base: 0, rows: 2 }); // two rows it never staged
+		assert.deepEqual(await a.next(), { t: "migrationFailed", reason: "incomplete genesis" });
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()!.n, 0);
 		assert.equal(db.prepare("SELECT value FROM settings WHERE key='attachmentTable'").get(), undefined);
 		assert.notEqual((await (await fetch(`http://localhost:${PORT}/test-stats/${v}`)).json()).migration, "failedToday");
 	} finally { db.close(); a.ws.close(); legacy.ws.close(); }
 });
 
-test("a returning connection finds nothing to reclaim: staging closes update-needed", async () => {
+test("a returning connection finds nothing to reclaim: unstimated staging stages nothing", async () => {
 	const { v, tok, a: legacy, db } = await snapshotVaultWithDb();
 	const a = await tablePeer(v, tok, false), b = await tablePeer(v, tok, false);
 	try {
 		for (const peer of [a, b]) {
 			peer.send({ t: "stagePart", part: 1, data: Uint8Array.of(0) });
-			assert.equal(await peer.closed, CLOSE.updateNeeded);
+			assert.deepEqual(await peer.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		}
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
 		const c = await tablePeer(v, tok, false);
@@ -1206,20 +1237,20 @@ test("a returning connection finds nothing to reclaim: staging closes update-nee
 	} finally { db.close(); legacy.ws.close(); }
 });
 
-test("genesis closes update-needed on a legacy vault, whatever its head or row count", async () => {
+test("an unstimated genesis fails without installing, whatever its head or row count", async () => {
 	const v = vault(), tok = token();
 	const legacy = await connect(v, tok), a = await tablePeer(v, tok, false), b = await tablePeer(v, tok, false);
 	try {
 		await legacy.catchUp(0);
 		a.send({ t: "genesis", base: 0, rows: 1 });
-		assert.equal(await a.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await a.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		b.send({ t: "genesis", base: 0, rows: 0 });
-		assert.equal(await b.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await b.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		// An old device's read still works: every legacy session is a moveReader now, in everything but name.
 		const old = await connect(v, tok);
 		assert.deepEqual((await old.catchUp(0)).got, []);
 		old.ws.close();
-	} finally { legacy.ws.close(); }
+	} finally { for (const x of [a, b, legacy]) x.ws.close(); }
 });
 
 test("a kept hello reclaims abandoned genesis parts and preserves a live session's", async () => {
@@ -1314,12 +1345,12 @@ test("scoped declarations are the engine's now: vput and set close update-needed
 	} finally { peer.ws.close(); }
 });
 
-test("genesis closes update-needed before any scoped or tombstone check", async () => {
+test("an unstimated genesis fails before any scoped or tombstone check", async () => {
 	const { v, tok, a: old, db } = await snapshotVaultWithDb();
 	const peer = await tablePeer(v, tok, false);
 	try {
 		peer.send({ t: "genesis", base: 0, rows: 4 });
-		assert.equal(await peer.closed, CLOSE.updateNeeded);
+		assert.deepEqual(await peer.next(), { t: "migrationFailed", reason: "migration estimate required before staging" });
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()!.n, 0);
 		assert.equal(db.prepare("SELECT COUNT(*) AS n FROM genesis_parts").get()!.n, 0);
 		old.ws.close();
