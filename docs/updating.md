@@ -48,6 +48,8 @@ Open the same vault on each device with the updated plugin and complete **Move t
 
 A returning device backs up its local work before replay. The same rule applies to files over its opening allowance. They stay in the vault uncopied, are named on screen and have their size and modification time checked again. If Ownsync cannot safely combine conflicting work, it can keep a separate version for review. A file that exists only on disk and is too large to sync can stay on that device. Check **Status** after the move.
 
+Move checks the device list before connecting, so a still-authorized device can catch up if the vault key changed while it was away. If access is refused, use **Back up local work** on the Move screen. It works offline and leaves the current setup in place. Keep your old vault and the verified backup. If the device was removed, pair a new local vault from a device that still syncs, then review the backup for edits you need to bring back.
+
 The owner's **Storage** page lists devices still waiting to finish. Keep waiting for any device you expect to return. Use **Mark gone** only for one that will never finish. Once the waiting period and device checks allow it, **Finish cleanup** can remove the old recovery data from the Worker. Marking a device gone can therefore cost it the evidence used to reconcile old edits. The updated plugin can still back up work that survives locally.
 
 ## Leave before or after the move

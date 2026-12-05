@@ -6,7 +6,7 @@ import {discoverVaultFiles} from '../adapter/inventory';
 import type {ClientDatabase} from '../engine/client/database';
 import type {ItemSeal} from '../engine/client/seal';
 import type {VaultKeys} from '../keys';
-import {backupEditor} from './backup';
+import {backupEditor,writeReturningBackup,type LegacyPrivateSource} from './backup';
 import {legacyBackupReads} from './backupReads';
 import {desktopBackup,desktopBackupDirectory} from './desktopBackup';
 import {mobileBackup,mobileBackupDirectory,mobileBackupMessage} from './mobileBackup';
@@ -14,16 +14,16 @@ import {frozenReads} from './frozen';
 import {moveVault,type MoveHost} from './moveVault';
 export {moveExplanation} from './move';
 
-export async function move(app:App, pluginDir:string, host:string, vaultId:string, keys:VaultKeys, db:ClientDatabase, codec:ItemSeal,
+async function localBackup(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
     folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
-    membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal){
+    mobileVerified?:(location:string)=>void){
     const vault=app.vault, a=vault.adapter, scratch=pluginDir+'/attachments/'+vaultId;
     const desktop=Platform.isDesktopApp && a instanceof FileSystemAdapter?{
         adapter:a,
         fs:window.require('fs/promises') as typeof import('fs/promises'),
         path:window.require('path') as typeof import('path'),
     }:undefined;
-    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder!):mobileBackup(a,p=>show(mobileBackupMessage(p)));
+    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder??''):mobileBackup(a,mobileVerified);
     const directory=(location:string)=>desktop?desktopBackupDirectory(desktop.fs,desktop.path,location):mobileBackupDirectory(a,location);
     const included=(p:string)=>visiblePath(p)&&p!==vault.configDir&&!p.startsWith(vault.configDir+'/');
     const stat=async(p:string)=>{
@@ -31,7 +31,7 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
         return entry?.type==='file'?{path:p,size:entry.size,mtime:entry.mtime}:undefined;
     };
     const left=new Set<string>();
-    async function* privateFiles(dir=scratch):ReturnType<import('./backup').LegacyPrivateSource['privateFiles']>{
+    async function* privateFiles(dir=scratch):ReturnType<LegacyPrivateSource['privateFiles']>{
         if(!await a.exists(dir))return;
         if(desktop){
             const {adapter,fs,path}=desktop;
@@ -49,6 +49,56 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
         }
         for(const p of entries.folders)yield* privateFiles(p);
     }
+    const historyId=()=>{
+        const value:unknown=app.loadLocalStorage('ownsync-history-id');
+        return typeof value==='string'?value:undefined;
+    };
+    const localSource=():LegacyPrivateSource=>({
+        leftInPlace:p=>left.add(p),factory:indexedDB,vaultId,snapshotJsonLimit:codec.allowance.bytes,historyId:historyId(),naming:{vault:keys.vaultId,first:keys.keyFor(0)!},
+        files:{stat,readBinary:async p=>{if(!included(p))throw Error('Expected a visible vault file.');if(((await stat(p))?.size??Infinity)>codec.allowance.bytes)throw Error('File changed before reading '+p);return readFile(p)},
+            list:async()=>(await discoverVaultFiles(vault,included)).map(f=>({path:f.path,size:f.stat.size,mtime:f.stat.mtime}))},
+        editors:()=>app.workspace.getLeavesOfType('markdown').flatMap(leaf=>{
+            const v=leaf.view;
+            if(!(v instanceof MarkdownView && v.editor && v.file && included(v.file.path)))return [];
+            const disk=v as MarkdownView & {lastSavedData?:string;saving?:boolean};
+            return backupEditor((leaf as typeof leaf&{id:string}).id,v.file.path,v.editor,v.file.stat.size,codec.allowance.bytes,
+                disk.saving===false?disk.lastSavedData??undefined:undefined);
+        }),privateFiles,
+    });
+    const showLeft=()=>{if(left.size)show('Left in this vault, uncopied:\n'+[...left].join('\n'))};
+    return {dest,directory,localSource,phone:!desktop,showLeft};
+}
+
+export async function backupLocalWork(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
+    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void, signal:AbortSignal):Promise<string>{
+    signal.throwIfAborted();
+    const {dest,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show);
+    try{
+        const result=await writeReturningBackup(localSource(),{
+            available:()=>dest.available(),
+            async begin(){
+                signal.throwIfAborted();
+                const output=await dest.begin();
+                return {...output,
+                    write(path,bytes){signal.throwIfAborted();return output.write(path,bytes)},
+                    publish(){signal.throwIfAborted();return output.publish()},
+                };
+            },
+        });
+        if(result.state!=='verified'){
+            signal.throwIfAborted();
+            throw Error(result.reason);
+        }
+        show('Your verified backup is in '+result.location+(phone?' inside this vault.':'.'));
+        return result.location;
+    }finally{showLeft()}
+}
+
+export async function move(app:App, pluginDir:string, host:string, vaultId:string, keys:VaultKeys, db:ClientDatabase, codec:ItemSeal,
+    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
+    membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal){
+    const {dest,directory,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,
+        p=>show(mobileBackupMessage(p)));
     const post:MoveHost['post']=async(url,body)=>{
         signal.throwIfAborted();
         const r=await requestUrl({url,method:'POST',contentType:'application/octet-stream',body:Uint8Array.from(body).buffer,throw:false});
@@ -60,23 +110,10 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
             if(key)yield [epoch,key];
         }
     }
-    const historyId=()=>{
-        const value:unknown=app.loadLocalStorage('ownsync-history-id');
-        return typeof value==='string'?value:undefined;
-    };
     let reader:ReturnType<typeof frozenReads>|undefined;
     const source:MoveHost['source']=(status,chunk)=>({
-        phone:!desktop,leftInPlace:p=>left.add(p),factory:indexedDB,vaultId,snapshotJsonLimit:codec.allowance.bytes,historyId:historyId(),naming:{vault:keys.vaultId,first:keys.keyFor(0)!},
-        files:{stat,readBinary:async p=>{if(!included(p))throw Error('Expected a visible vault file.');if(((await stat(p))?.size??Infinity)>codec.allowance.bytes)throw Error('File changed before reading '+p);return readFile(p)},
-            list:async()=>(await discoverVaultFiles(vault,included)).map(f=>({path:f.path,size:f.stat.size,mtime:f.stat.mtime}))},
-        editors:()=>app.workspace.getLeavesOfType('markdown').flatMap(leaf=>{
-            const v=leaf.view;
-            if(!(v instanceof MarkdownView && v.editor && v.file && included(v.file.path)))return [];
-            const disk=v as MarkdownView & {lastSavedData?:string;saving?:boolean};
-            return backupEditor((leaf as typeof leaf&{id:string}).id,v.file.path,v.editor,v.file.stat.size,codec.allowance.bytes,
-                disk.saving===false?disk.lastSavedData??undefined:undefined);
-        }),privateFiles,
-        ...legacyBackupReads({openingBytes:desktop?undefined:codec.allowance.bytes,vault:keys.vaultId,epochs:epochs(),hasBackedHistory:status.hasBackedHistory,
+        ...localSource(),phone,
+        ...legacyBackupReads({openingBytes:phone?codec.allowance.bytes:undefined,vault:keys.vaultId,epochs:epochs(),hasBackedHistory:status.hasBackedHistory,
             async read(route,id){
                 const reply=await post(new URL('/vault/'+hex(keys.vaultId)+route,host).href,concat(await keys.token(),id));
                 if(reply.status!==200)throw Error('Could not read the legacy backup source ('+reply.status+').');
@@ -84,5 +121,5 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
             },chunk:chunk??(async name=>(await (reader??=frozenReads(host,keys,false))).chunk(name))})
     });
     try{return await moveVault({host,vaultId,keys,db,codec,directory,source,post,destination:dest,factory:indexedDB,membershipRecord})}
-    finally{if(left.size)show('Left in this vault, uncopied:\n'+[...left].join('\n'));if(reader)await reader.then(r=>r.close(),()=>{})}
+    finally{showLeft();if(reader)await reader.then(r=>r.close(),()=>{})}
 }

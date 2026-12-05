@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as P from '../../../protocol/ownsync';
 import type {VaultKeys} from '../../src/keys';
-import {driveMove,type Snapshot,type MoveJournal,type MoveStatus} from '../../src/import/move';
+import {driveMove,MoveHttpError,type Snapshot,type MoveJournal,type MoveStatus} from '../../src/import/move';
+import {moveEndpoint} from '../../src/import/moveVault';
 import {MoveCuts} from '../../src/import/moveSource';
 import {ItemSeal,OpenBudget,type Opened} from '../../src/engine/client/seal';
 import {MAX_CHUNK} from '../../../server/src/wire';
@@ -124,4 +125,54 @@ test('the losing claimant replays as a returning member even with a journal for 
         generation:journal.generation,waiting:[{id:P.hex(r.port.keys.me.id),grant:'from winner'}]}),
         installed:async()=>{throw Error('Wrong claimant inventory')},returning:async()=>{returned=true}}),'Vault moved.');
     assert.ok(returned);assert.equal(await r.port.journal.load(),undefined);
+});
+
+test('Move status refusal keeps backup and journal untouched and allows retry',async()=>{
+    const {port,publishes}=await rig();
+    const send=port.send.bind(port), requests:string[]=[];
+    let refused=true;
+    const keys=Object.assign(port.keys,{token:async()=>new Uint8Array(32)});
+    const endpoint=moveEndpoint('https://worker.test',keys,async (_url,bytes)=>{
+        const body=new TextDecoder().decode(bytes.subarray(32));
+        requests.push(JSON.parse(body).op);
+        return refused?{status:401,bytes:new TextEncoder().encode('Unauthorized')}:
+            {status:200,bytes:new TextEncoder().encode(JSON.stringify(await send(body)))};
+    });
+    let backupCalls=0;
+    const backup=port.backup.bind(port);
+    const run=()=>driveMove({...port,send:endpoint.send,backup:async()=>{
+        backupCalls++;
+        return backup();
+    }});
+    await assert.rejects(run(),error=>error instanceof MoveHttpError && error.status===401);
+    assert.deepEqual(requests,['status']);
+    assert.equal(backupCalls,0);
+    assert.equal(await port.journal.load(),undefined);
+    assert.equal(publishes(),0);
+    refused=false;
+    assert.equal(await run(),'Vault moved.');
+    assert.equal(backupCalls,1);
+    assert.equal(publishes(),1);
+});
+
+test('A refusal during Move preserves the staged journal for the next attempt',async()=>{
+    const {port,publishes}=await rig();
+    const send=port.send.bind(port), requests:string[]=[];
+    const refusal=new MoveHttpError(401,'unauthorized');
+    let refused=true;
+    port.send=async body=>{
+        const {op}=JSON.parse(body);
+        requests.push(op);
+        if(refused && op==='freeze')throw refusal;
+        return send(body);
+    };
+    await assert.rejects(driveMove(port),error=>error===refusal);
+    assert.equal(requests[requests.length-1],'freeze');
+    const staged=await port.journal.load();
+    assert.ok(staged && staged.batch>0);
+    assert.equal(publishes(),0);
+    refused=false;
+    assert.equal(await driveMove(port),'Vault moved.');
+    assert.equal(publishes(),1);
+    assert.equal(await port.journal.load(),undefined);
 });

@@ -408,12 +408,56 @@ test("a legacy lost-device removal activates the replacement kit saved before th
 	assert.deepEqual((await P.openRecoveryPrivate(P.decodeRecoveryCode(next.code), vaultId, log.recovery)).pub, next.pub);
 });
 
+test("move catches up a returning device through roster changes and rotations, retaining the cut key", async () => {
+	const { log, devs: [a, returning, lost] } = await vault(3);
+	const oldToken = await returning!.keys.token();
+	const added = await pair(a!);
+	await settle(log, [a!, added]);
+	await a!.keys.removeFromEngine(lost!.keys.me.id);
+	await settle(log, [a!, added]);
+	const cut = a!.keys.state.head!;
+	const replacement = await newRecovery(vaultId);
+	await a!.keys.replaceRecovery(replacement);
+	await settle(log, [a!, added]);
+
+	await returning!.keys.verifyMembershipForMove(log.records);
+	assert.deepEqual(await returning!.keys.token(), await a!.keys.token());
+	assert.notDeepEqual(await returning!.keys.token(), oldToken);
+	assert.equal(returning!.keys.epoch, cut.epoch + 1);
+	const cutBlob = await returning!.keys.recordForMove(cut.number, log.records);
+	assert.ok(cutBlob);
+	const roster = await P.decodeRecord(P.unpackStored(cutBlob).record, vaultId, returning!.keys.keyFor);
+	assert.equal(roster.epoch, cut.epoch);
+	assert.deepEqual(roster.members, cut.members);
+	assert.ok(roster.members.some(m => P.hex(m.id) === P.hex(added.keys.me.id)));
+	assert.deepEqual(returning!.keys.keyFor(0), a!.keys.keyFor(0));
+
+	await assert.rejects(lost!.keys.verifyMembershipForMove(log.records), /This device was removed/);
+	assert.equal(lost!.keys.epoch, 0);
+});
+
+test("move waits for a rotation wrap and retries without changing the device identity", async () => {
+	const { log, devs: [a, returning] } = await vault(2);
+	const me = returning!.keys.me;
+	await a!.keys.replaceRecovery(await newRecovery(vaultId));
+	log.offer(a!.keys);
+	const newest = log.records[log.records.length - 1]!;
+	const withoutWrap = P.packStored({ ...P.unpackStored(newest.blob), wraps: [] });
+	await assert.rejects(returning!.keys.verifyMembershipForMove([
+		...log.records.slice(0, -1), { ...newest, blob: withoutWrap },
+	]), /Verify device membership/);
+	assert.equal(returning!.keys.epoch, 0);
+	await returning!.keys.verifyMembershipForMove(log.records);
+	assert.equal(returning!.keys.epoch, 1);
+	assert.equal(returning!.keys.me, me);
+});
+
 test("move verifies the legacy removal and preserves the saved kit until its follow-up can be queued", async () => {
 	const { log, keys, next, reopened } = await legacyLostDeviceRemoval();
-	await assert.rejects(reopened.verifyDeferredRecoveryForMove(log.records), /Verify device membership/);
+	await assert.rejects(reopened.verifyMembershipForMove(log.records), /Verify device membership/);
 	assert.deepEqual(reopened.state.nextRecovery?.pub, next.pub);
 	log.offer(keys);
-	await reopened.verifyDeferredRecoveryForMove(log.records);
+	await reopened.verifyMembershipForMove(log.records);
 	assert.equal(reopened.epoch, 1);
 	assert.equal(reopened.state.nextRecoveryAfter?.epoch, 1);
 	assert.equal(reopened.pendingOffer, undefined);
@@ -428,7 +472,7 @@ test("move reports a superseded legacy recovery kit after verifying the newer me
 	const newer = await newRecovery(vaultId);
 	await keys.replaceRecovery(newer);
 	log.offer(keys);
-	await reopened.verifyDeferredRecoveryForMove(log.records);
+	await reopened.verifyMembershipForMove(log.records);
 	await reopened.resumeDeferredRecovery();
 	assert.equal(reopened.epoch, 2);
 	assert.deepEqual(reopened.state.head?.recoveryPub, newer.pub);

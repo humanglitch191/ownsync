@@ -228,15 +228,20 @@ export class VaultKeys extends EventTarget {
 		}
 	}
 
-	/** Verify the stored legacy removal against the Worker's head before committing a move. */
-	async verifyDeferredRecoveryForMove(records: Stored[]): Promise<void> {
+	/** Catch up the original device identity without starting a new recovery rotation during Move. */
+	async verifyMembershipForMove(records: Stored[]): Promise<void> {
 		await this.receive(records, false, true);
 		const { head, pending, fork, removed, nextRecovery, nextRecoveryAfter } = this.s;
+		if (removed) throw Error(removed + " Use Back up local work to save your edits before pairing again.");
 		const latest = records.reduce((number, record) => Math.max(number, record.number), -1);
-		if (!head || pending || fork || removed || latest !== head.number ||
-			!(await parse(records.filter(record => record.number === latest))).some(record => same(record.hash, head.hash))) {
-			throw Error("Verify device membership before moving this vault. Your saved replacement recovery kit is still kept on this device.");
+		if (!head || (pending && nextRecovery) || fork || latest !== head.number || head.epoch !== this.epoch ||
+			!head.members.some(member => same(member.id, this.me.id) && same(member.pub, this.me.pub)) ||
+			!await this.recordForMove(latest, records)) {
+			throw Error("Verify device membership before moving this vault. You can back up your local work and retry." +
+				(nextRecovery ? " Your saved replacement recovery kit is still kept on this device." : ""));
 		}
+		if (this.missingOlder) await this.learnOlder(records);
+		if (!this.keyFor(0)) throw Error("Could not open the original vault key. You can back up your local work and retry.");
 		if (nextRecovery && !nextRecoveryAfter) {
 			if (same(head.recoveryPub, nextRecovery.pub)) {
 				this.resolveDeferredRecovery("The replacement recovery kit you saved before the update is already active.");
@@ -244,6 +249,11 @@ export class VaultKeys extends EventTarget {
 				this.alert("The replacement recovery kit saved before the update was kept. Ownsync could not verify which device removal it belonged to. Check which recovery kit is active before relying on it.");
 			}
 		}
+	}
+
+	async recordForMove(number: number, records: Stored[]): Promise<Uint8Array | undefined> {
+		const hash = this.s.seen[number];
+		return (await parse(records.filter(record => record.number === number))).find(record => hex(record.hash) === hash)?.blob;
 	}
 
 	async reportedDashboardRemoval(id: string): Promise<void> {

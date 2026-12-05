@@ -108,6 +108,8 @@ export function setIcon(parent: FakeEl, iconId: string) {
 	parent.setAttribute("data-icon", iconId);
 }
 
+export const Platform = { isDesktopApp: false };
+
 export function requireApiVersion() { return false; }
 
 export class Notice {

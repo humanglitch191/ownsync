@@ -20,7 +20,7 @@ const { Miniflare, convertV4MiniflareOptions } = serverRequire("miniflare") as {
 	convertV4MiniflareOptions: (options: unknown) => unknown;
 };
 
-export async function moveWireHarness(vaultIds: readonly string[], options: { preTable?: readonly string[] } = {}) {
+export async function moveWireHarness(vaultIds: readonly string[], options: { preTable?: readonly string[]; restoreSuffix?: ReadonlyMap<string, string> } = {}) {
 	const tmp = mkdtempSync(join(tmpdir(), "ownsync-move-wire-"));
 	const workerSource = fileURLToPath(new URL("src/index.ts", new URL("../../../server/", import.meta.url)));
 	const script = (await build({
@@ -67,7 +67,7 @@ export default {fetch(req,env){const path=new URL(req.url).pathname; if(!path.en
 	// exactly the stored state of a 0.2.6 device's vault before its table migration.
 	const raw = restore.replace("INSERT INTO settings VALUES('attachmentTable',1);\n", "");
 	for (const id of vaultIds) {
-		const body = options.preTable?.includes(id) ? raw : restore;
+		const body = (options.preTable?.includes(id) ? raw : restore) + (options.restoreSuffix?.get(id) ?? "");
 		const reply = await (await mf.dispatchFetch("http://workerd.invalid/vault/" + id + "/test", { method: "POST", body: JSON.stringify({ restore: body }) })).json();
 		if (reply !== true) throw Error("Fixture restore failed for vault " + id + ".");
 	}
@@ -77,8 +77,8 @@ export default {fetch(req,env){const path=new URL(req.url).pathname; if(!path.en
 		origin: async () => origin,
 		// A legacy wire session, speaking the frames the tagged 0.2.6 client speaks (hello, fetch,
 		// table, and the exempted migration frames), as server/test/moveHarness.ts opens one.
-		open: async (vaultId: string, token = new Uint8Array(32)) => {
-			const ws = new WebSocket("ws://" + new URL(origin).host + "/vault/" + vaultId);
+		open: async (vaultId: string, token = new Uint8Array(32), engine = false) => {
+			const ws = new WebSocket("ws://" + new URL(origin).host + "/vault/" + vaultId + (engine ? "?engine=2" : ""));
 			ws.binaryType = "arraybuffer";
 			await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
 			const send = async (f: ClientFrame, t: string) => {

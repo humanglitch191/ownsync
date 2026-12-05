@@ -590,18 +590,23 @@ export default class OwnsyncPlugin extends Plugin {
                 try{
                     const reader=loadMoveReader(),files=new Files(this.app);
                     const dir=this.manifest.dir??this.app.vault.configDir+'/plugins/'+this.manifest.id;
+                    const readFile=(path:string)=>files.read(path);
+                    const show=(message:string)=>{new Notice(message,0)};
+                    const signal=this.lifetime.signal;
                     const moved=await moveScreen(this.app,reader.moveExplanation,async folder=>{
-                        if(keys.state.nextRecovery){
-                            const {records}=await fetchRecords(host,keys.vaultId);
-                            await keys.verifyDeferredRecoveryForMove(records);
-                        }
+                        const {records}=await fetchRecords(host,keys.vaultId,signal);
+                        await keys.verifyMembershipForMove(records);
+                        signal.throwIfAborted();
                         return reader.move(this.app,dir,host,vaultId,keys,clientDB,engine.client.codec,
-                            folder,p=>files.read(p),m=>new Notice(m,0),async n=>{
-                                const record=(await fetchRecords(host,keys.vaultId)).records.find(r=>r.number===n);
-                                if(!record)throw Error('Missing membership record.');
-                                return record.blob;
-                            },this.lifetime.signal);
-                    },this.lifetime.signal);
+                            folder,readFile,show,async n=>{
+                                const record=await keys.recordForMove(n,records);
+                                if(!record)throw Error('Missing verified membership record for this move.');
+                                return record;
+                            },signal);
+                    },signal,async folder=>{
+                        const location=await reader.backupLocalWork(this.app,dir,vaultId,keys,engine.client.codec,folder,readFile,show,signal);
+                        return 'Verified backup saved in '+location+'.';
+                    });
                     if(!moved||this.lifetime.signal.aborted)throw Error('Move this vault to resume sync.');
                     await keys.resumeDeferredRecovery();
                     if(stagedRing!==undefined)ports.saveRing(stagedRing);

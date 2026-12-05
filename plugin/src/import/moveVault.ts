@@ -5,7 +5,7 @@ import type {ClientDatabase} from '../engine/client/database';
 import * as P from '../../../protocol/ownsync';
 import type {VaultKeys} from '../keys';
 import type {ItemSeal} from '../engine/client/seal';
-import {driveMove,moveJournal,type MoveStatus,type Position} from './move';
+import {driveMove,moveJournal,MoveHttpError,type MoveStatus,type Position} from './move';
 import {canUseImplicitFileCursor,MoveCuts,moveSnapshot,type CutRecord} from './moveSource';
 import {frozenReads,type FrozenDelta} from './frozen';
 import {openDevice} from './store';
@@ -39,7 +39,7 @@ export function moveEndpoint(host:string,keys:VaultKeys,post:MoveHost['post']) {
             }catch{
                 // Keep the status-based message when the response is not JSON.
             }
-            throw Error(message);
+            throw new MoveHttpError(r.status,message);
         }
         return r.bytes;
     }

@@ -9,6 +9,12 @@ const utf8 = new TextEncoder();
 const digest = async (body:string) => P.hex(await P.sha256(utf8.encode(body)));
 export const base64 = (bytes:Uint8Array) => btoa(Array.from(bytes, c=>String.fromCharCode(c)).join(''));
 export const unbase64 = (s:string) => Uint8Array.from(atob(s), c=>c.charCodeAt(0));
+export class MoveHttpError extends Error {
+    constructor(readonly status:number,message:string) {
+        super(message);
+        this.name='MoveHttpError';
+    }
+}
 export interface Position { docs:number; files:number; membership:number }
 interface Member { id:string; grant:string }
 export interface MoveStatus extends Position {
@@ -195,6 +201,7 @@ export async function driveMove(port:MovePort):Promise<string> {
         if(published.phase!=='waiting' || published.generation!==j.generation)throw Error('Confirm the move status.');
         await port.installed?.(j);await port.journal.clear();return 'Vault moved.';
     }catch(error){
+        if(error instanceof MoveHttpError && error.status===401)throw error;
         const current=await status();
         if(current.engine)return published(current);
         if(!current.engine && current.phase!=='idle' && (!current.mine || current.membership!==j.position.membership))return cancel;

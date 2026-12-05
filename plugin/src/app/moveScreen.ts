@@ -1,27 +1,51 @@
 import {type App, Platform} from 'obsidian';
-import {Flow,type List} from '../ui/flow';
+import {Flow,type Action,type List} from '../ui/flow';
 import {ListModal} from '../ui/listModal';
 import {chooseExportFolder} from '../ui/privateCopies';
+import {MoveHttpError} from '../import/move';
 import {say} from '../notice';
 
-export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>Promise<string>,signal:AbortSignal):Promise<boolean>{
+const errorMessage=(error:unknown)=>error instanceof Error?error.message:String(error);
+
+export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>Promise<string>,signal:AbortSignal,
+    backup?:(folder:string|null)=>Promise<string>):Promise<boolean>{
     return new Promise(resolve=>{
-        let message=explanation+' Changes made on this device will sync after the move.', running=false, completed=false, closed=false;
-        const list:List<string>={
-            title:'Move this vault',empty:'',load:async()=>[message],key:s=>s,name:()=>'Move from Ownsync 0.2.6',detail:s=>s,
-            each:[{label:()=>'Move this vault',done:'',run:async()=>{
+        let message=explanation+' Changes made on this device will sync after the move.';
+        let backupMessage='', running=false, completed=false, closed=false;
+        const refusal='The Worker declined this device’s Move request (HTTP 401). Keep this vault and its Ownsync setup in place. '+
+            (backup?'Use Back up local work to save a copy of your edits. ':'Save a separate copy of your local edits. ')+
+            'Retry Move. If another device still syncs, check whether this device is still listed there before pairing again.';
+        function action(label:string,perform:(folder:string|null)=>Promise<void>,
+            failed:(error:unknown)=>string):Action<string>{
+            return {label:()=>label,done:'',run:async()=>{
                 running=true;
                 try{
                     const folder=Platform.isDesktopApp?await chooseExportFolder(app,signal,true):null;
-                    if(Platform.isDesktopApp&&!folder || signal.aborted)return 'changed';
-                    message=await run(folder);
-                    completed=message==='Vault moved.';
-                    if(completed){say(message);modal.close()}
-                    else if(closed)say(message);
-                }catch(e){message=e instanceof Error?e.message:String(e);if(closed)say(message)}
-                finally{running=false;if(closed)resolve(completed)}
+                    if(Platform.isDesktopApp&&!folder || signal.aborted || closed)return 'done';
+                    await perform(folder);
+                }catch(error){
+                    const detail=failed(error);
+                    if(closed)say(detail);
+                }finally{
+                    running=false;
+                    if(closed)resolve(completed);
+                }
                 return 'done';
-            }}]
+            }};
+        }
+        const actions=[action('Move this vault',async folder=>{
+            message=await run(folder);
+            completed=message==='Vault moved.';
+            if(completed){say(message);modal.close()}
+            else if(closed)say(message);
+        },error=>message=error instanceof MoveHttpError && error.status===401?refusal:errorMessage(error))];
+        if(backup)actions.push(action('Back up local work',async folder=>{
+            backupMessage=await backup(folder);
+            if(closed)say(backupMessage);
+        },error=>backupMessage=errorMessage(error)));
+        const list:List<string>={
+            title:'Move this vault',empty:'',load:async()=>[backupMessage?message+' '+backupMessage:message],
+            key:()=>'move',name:()=>'Move from Ownsync 0.2.6',detail:s=>s,each:actions
         };
         const modal=new ListModal(app,new Flow(list,say)), close=modal.onClose.bind(modal);
         const cancel=()=>modal.close();

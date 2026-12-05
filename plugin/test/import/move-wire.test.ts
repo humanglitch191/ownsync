@@ -10,13 +10,14 @@ import * as P from "../../../protocol/ownsync";
 import { moveEndpoint, moveVault, type MoveHost } from "../../src/import/moveVault";
 import { MoveCuts, moveSnapshot } from "../../src/import/moveSource";
 import { noteText } from "../../src/import/yState";
-import { unbase64 } from "../../src/import/move";
+import { MoveHttpError, unbase64 } from "../../src/import/move";
 import type { LegacyBackupSource } from "../../src/import/backup";
 import { ItemSeal, OpenBudget, type Opened, type Value } from "../../src/engine/client/seal";
 import { ClientDatabase } from "../../src/engine/client/database";
 import { desktopBackup, desktopBackupDirectory } from "../../src/import/desktopBackup";
 import type { State } from "../../src/engine/item";
-import type { VaultKeys } from "../../src/keys";
+import { VaultKeys, newRecovery, type Stored } from "../../src/keys";
+import { fetchRecords } from "../../src/engine/client/membership";
 import { genesisWrites } from "../../../server/src/wire";
 import { moveWireHarness } from "./moveWireHarness";
 
@@ -74,7 +75,42 @@ function source(factory: IDBFactory, vaultHex = moving): LegacyBackupSource {
 	};
 }
 
-const harness = await moveWireHarness([moving, frozen, upgrading], { preTable: [upgrading] });
+const rotatingSetting = "04".repeat(16);
+const membership: Stored[] = [];
+const fresh = (ring: Map<number, Uint8Array>, pin?: Parameters<typeof VaultKeys.fresh>[4]) =>
+	VaultKeys.fresh(rotatingSetting, { load: async () => undefined, save: async () => {},
+		loadRing: () => null, saveRing: () => {} }, {}, ring, pin);
+function acceptOffer(device: VaultKeys) {
+	const offer = device.pendingOffer;
+	assert.ok(offer);
+	assert.equal(offer.number, membership.length);
+	membership.push({ number: offer.number, blob: offer.blob });
+	return device.receive(membership);
+}
+const claimant = await fresh(new Map([[0, vmk]]));
+const rotating = P.hex(claimant.vaultId);
+await claimant.genesis();
+await acceptOffer(claimant);
+async function pairDevice() {
+	const pairing = P.unpackPairing(claimant.pairingPayload()!);
+	const device = await fresh(new Map([[pairing.epoch, pairing.vmk]]),
+		{ number: pairing.number, hash: pairing.hash, pairedBy: pairing.pairerId });
+	await device.receive(membership);
+	await acceptOffer(device);
+	await claimant.receive(membership);
+	return device;
+}
+const returning = await pairDevice(), removed = await pairDevice();
+await returning.receive(membership);
+const staleToken = await returning.token();
+await claimant.removeFromEngine(removed.me.id);
+await acceptOffer(claimant);
+const currentHash = P.hex(await P.sha256(await claimant.token()));
+const seedMembership = membership.map(({number, blob}) => `INSERT INTO records VALUES(${number},X'${P.hex(blob)}');`).join("\n");
+const harness = await moveWireHarness([moving, frozen, upgrading, rotating], {
+	preTable: [upgrading],
+	restoreSuffix: new Map([[rotating, seedMembership + `\nUPDATE auth SET token_hash=X'${currentHash}' WHERE id=0;`]]),
+});
 const origin = await harness.origin();
 after(() => harness.close());
 
@@ -206,4 +242,115 @@ test("move snapshot refuses missing file metadata at a nonzero cut and an explic
 		await assert.rejects(moveSnapshot(source(factory), keys, codec, cuts, { docs: 0, files, membership: 0 }, async () => undefined),
 			{ message: "Start from a device that has caught up." });
 	}
+});
+
+test("move-wire: a stale listed device authenticates during freeze and later returns using its older grant", { timeout: 15_000 }, async t => {
+	const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+	Object.defineProperty(globalThis, "window", { configurable: true, value: {
+		setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
+	} });
+	t.after(() => {
+		if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+		else Reflect.deleteProperty(globalThis, "window");
+	});
+	const signal = AbortSignal.timeout(10_000);
+	const identity = returning.me;
+	const poll = JSON.stringify({ op: "status" });
+	const live = moveEndpoint(origin, returning, post);
+	const stale = moveEndpoint(origin, { vaultId: returning.vaultId, token: async () => staleToken } as VaultKeys, post);
+	const unauthorized = (error: unknown) => error instanceof MoveHttpError && error.status === 401;
+	await assert.rejects(live.send(poll), unauthorized);
+	assert.equal(returning.epoch, 0);
+	assert.equal(claimant.epoch, 1);
+
+	const note = notes[0]!, base = noteState(note.text);
+	const withNote = (heldText?: string) => legacyDatabase(store => {
+		store.put({ id: note.id, file: note.id, editor: "closed", heldText,
+			row: { kind: "note", path: note.path, id: note.id, file: note.id, seq: 1, deleted: null } },
+			"table/note-state/" + note.id);
+		store.put(base, "state:" + note.id);
+	});
+	const factory = await withNote();
+	const root = await fs.mkdtemp(path.join(tmpdir(), "ownsync-move-wire-rotation-"));
+	t.after(() => fs.rm(root, { recursive: true, force: true }));
+	const vaultFolder = path.join(root, "vault");
+	await fs.mkdir(vaultFolder);
+	const destination = await desktopBackup(fs, path, vaultFolder, root);
+	const directory = (location: string) => desktopBackupDirectory(fs, path, location);
+	const codec = (device: VaultKeys) => new ItemSeal(device, {
+		read: async () => undefined, write: async () => { throw Error("unexpected local stage"); },
+	}, new OpenBudget(allowance));
+	const db = new ClientDatabase(crypto.randomUUID(), factory);
+	t.after(() => db.close());
+	const legacySource = (index: IDBFactory, device: VaultKeys): LegacyBackupSource => ({
+		...source(index, rotating), naming: { vault: device.vaultId, first: device.keyFor(0)! }, keyFor: device.keyFor,
+	});
+	let verifiedWhileFrozen = false;
+	const duringFreeze: MoveHost["post"] = async (url, body) => {
+		const reply = await post(url, body);
+		if (JSON.parse(new TextDecoder().decode(body.subarray(32))).op === "freeze") {
+			assert.equal(reply.status, 200);
+			await assert.rejects(fetchRecords(origin, returning.vaultId), /could not reach the Worker|closed the connection/);
+			const { records } = await fetchRecords(origin, returning.vaultId, signal);
+			assert.deepEqual(records.map(({ number, blob }) => ({ number, blob })), membership);
+			await returning.verifyMembershipForMove(records);
+			assert.equal(returning.me, identity);
+			assert.deepEqual(await returning.token(), await claimant.token());
+			assert.notDeepEqual(await returning.token(), staleToken);
+			await assert.rejects(removed.verifyMembershipForMove(records), /This device was removed/);
+			assert.equal(removed.epoch, 0);
+			assert.equal((await live.send(poll)).phase, "frozen");
+			await assert.rejects(stale.send(poll), unauthorized);
+			verifiedWhileFrozen = true;
+		}
+		return reply;
+	};
+	assert.equal(await moveVault({
+		host: origin, keys: claimant, db, codec: codec(claimant), factory, vaultId: "test",
+		destination, directory, source: () => legacySource(factory, claimant), post: duringFreeze,
+	}), "Vault moved.");
+	assert.equal(verifiedWhileFrozen, true);
+	const waiting = await live.send(poll);
+	assert.equal(waiting.phase, "waiting");
+	assert.deepEqual(waiting.waiting.map(member => member.id), [P.hex(identity.id)]);
+	assert.equal(waiting.cut?.membership, membership.length);
+	assert.deepEqual(await live.list(waiting.generation, ""), [note.id]);
+
+	// Rotate through the authenticated engine wire after publication. The stored
+	// grant and cut still belong to the previous epoch and membership head.
+	const cutEpoch = returning.epoch;
+	const cutToken = await claimant.token();
+	await claimant.replaceRecovery(await newRecovery(claimant.vaultId));
+	const offer = claimant.pendingOffer;
+	assert.ok(offer?.tokenHash);
+	const socket = await harness.open(rotating, cutToken, true);
+	try {
+		await socket.send({ t: "rotate", number: offer.number, blob: offer.blob,
+			recovery: offer.recovery, tokenHash: offer.tokenHash }, "records");
+	} finally { socket.ws.close(); }
+	await assert.rejects(live.send(poll), unauthorized);
+	const { records, recovery } = await fetchRecords(origin, returning.vaultId, signal);
+	assert.deepEqual(recovery, offer.recovery);
+	await returning.verifyMembershipForMove(records);
+	assert.equal(returning.epoch, cutEpoch + 1);
+	assert.equal(returning.me, identity);
+	assert.deepEqual((await live.send(poll)).waiting, waiting.waiting);
+
+	const localEdit = "A private edit from the stale device.";
+	const returningFactory = await withNote(localEdit);
+	const returningDb = new ClientDatabase(crypto.randomUUID(), returningFactory);
+	t.after(() => returningDb.close());
+	assert.equal(await moveVault({
+		host: origin, keys: returning, db: returningDb, codec: codec(returning), factory: returningFactory,
+		vaultId: "test", destination, directory, source: () => legacySource(returningFactory, returning), post,
+		membershipRecord: number => returning.recordForMove(number, records).then(blob => {
+			assert.ok(blob);
+			return blob;
+		}),
+	}), "Vault moved.");
+	const [seed] = await returningDb.entries<State<Opened, Value>>("item/");
+	assert.equal(seed?.base.content, note.text);
+	assert.ok(seed?.pins.some(pin => pin.content === localEdit));
+	assert.deepEqual((await live.send(poll)).waiting, []);
+	await assert.rejects(stale.send(poll), unauthorized);
 });
