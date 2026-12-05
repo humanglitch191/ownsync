@@ -10,12 +10,12 @@ import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type
 import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
+import {VaultInventory,vaultPathIncluded} from './adapter/inventory';
 import {noteEditors,openNotePaths,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
 import {TypingCopy,TypingStore} from './adapter/typingCopy';
 import {markdownStrategy} from './merge/markdown';
 import {createLiveLetters,createLiveSession,type LiveEditFrame,type ParagraphFrame} from './ui/live';
 import {keepBoth} from './merge/attachments';
-import {visiblePath} from './core/table/path';
 import {conflictName} from './core/places';
 import type {WaitingItem} from './ui/status';
 
@@ -36,6 +36,7 @@ export class VaultSession extends Component {
     private byItem=new Map<string,string>();
     private byDisk=new Map<string,string>();
     private files:Files;
+    private inventory:VaultInventory;
     private buffered:(()=>Promise<void>)[]|undefined=[];
     private closed=false;
     private joining=false;
@@ -52,6 +53,7 @@ export class VaultSession extends Component {
         device:string,private budget:OpenBudget,private ui:UI,owner?:Uint8Array,private limits?:{attachments:boolean;maxBytes:number},version=""){
         super();
         this.files=new Files(app);
+        this.inventory=new VaultInventory(app.vault,path=>this.included(path));
         this.client=new VaultClient(host,keys,db,{
             publishInventory:(prefix,signal)=>publishInventory(db,prefix,host,keys,this.client.connection,budget,signal),
             workerVersion:()=>this.storedWorkerVersion,
@@ -149,7 +151,7 @@ export class VaultSession extends Component {
     }
     localWaiting(){
         const waiting:WaitingItem[]=[];
-        for(const f of this.app.vault.getFiles()){
+        for(const f of this.inventory.files()){
             const path=f.path;
             if(this.itemAt(path)||!this.included(path)||this.limits?.attachments===false && f.extension.toLowerCase()!=='md')continue;
             if(!validVaultPath(path))waiting.push({id:path,name:path,sinceLabel:'',reason:'unsupported name'});
@@ -164,8 +166,7 @@ export class VaultSession extends Component {
         if(kind==='attachment' && this.limits && (!this.limits.attachments || size>this.limits.maxBytes))throw new TooLarge();
     }
     private included(path:string){
-        const config=this.app.vault.configDir;
-        return visiblePath(path)&&path!==config&&!path.startsWith(config+'/');
+        return vaultPathIncluded(this.app.vault.configDir,path);
     }
     private move(loc:Location,path:string|null){
         this.unindex(loc);
@@ -391,6 +392,16 @@ export class VaultSession extends Component {
         }
         return result;
     }
+    // A populated folder can appear without individual child events. Rescan its
+    // subtree, then enroll the files the snapshot newly made visible.
+    private async refreshFolder(path:string){
+        const within=(file:TFile)=>file.path===path||file.path.startsWith(path+'/');
+        const before=new Set(this.inventory.files().filter(within).map(file=>file.path));
+        await this.inventory.refresh(path);
+        for(const file of this.inventory.files())if(within(file)&&!before.has(file.path)){
+            try{await this.enroll(file)}catch(error){this.ui.problem(undefined,error)}
+        }
+    }
     private async enroll(file:TFile){
         const path=file.path;
         if(this.closed||this.joining||this.paths.has(path)||!this.included(path)||!validVaultPath(path)||this.localLimit(file)||this.app.vault.getFileByPath(path)!==file)return;
@@ -446,11 +457,23 @@ export class VaultSession extends Component {
         this.load();
         const vault=this.app.vault;
         for(const kind of ['create','modify','delete'] as const){
-            const listener=(file:TAbstractFile)=>{const path=file.path;if(file instanceof TFile && this.included(path))this.event(()=>this.observe(file,path,kind))};
+            const listener=(file:TAbstractFile)=>{
+                const path=file.path;
+                if(file instanceof TFile){
+                    if(kind==='delete')this.inventory.remove(path,file);
+                    else this.inventory.add(file);
+                }else if(file instanceof TFolder){
+                    if(kind==='delete')this.inventory.removeTree(path);
+                    else if(kind==='create'&&this.included(path))this.event(()=>this.refreshFolder(path));
+                }
+                if(file instanceof TFile && this.included(path))this.event(()=>this.observe(file,path,kind));
+            };
             this.registerEvent(kind==='create'?vault.on('create',listener):kind==='modify'?vault.on('modify',listener):vault.on('delete',listener));
         }
         this.registerEvent(vault.on('rename',(file,from)=>{
             const to=file.path;
+            if(file instanceof TFolder)this.inventory.renameTree(from,to);
+            else if(file instanceof TFile)this.inventory.rename(from,to);
             this.event(async()=>{
                 for(const [path,loc] of [...this.paths]){
                     if(path!==from && (!(file instanceof TFolder)||!path.startsWith(from+'/')))continue;
@@ -463,18 +486,34 @@ export class VaultSession extends Component {
                     await this.client.flush(loc.item);
                 }
                 if(file instanceof TFile)await this.enroll(file);
+                // Tracked children have their paths now; only then discover children
+                // a folder move brought in without individual file events.
+                if(file instanceof TFolder&&this.included(to))await this.refreshFolder(to);
             });
         }));
-        const enrollFiles=async()=>{
-            for(const file of vault.getFiles()){
+        // The walk runs alongside the connection and openKnown(); enrollment
+        // waits for a complete snapshot instead of delaying the socket. A failed
+        // walk is rethrown after openKnown so the normal startup retry remains.
+        const inventoryOutcome=this.inventory.refresh().then(()=>({ok:true} as const),(error:unknown)=>{
+            const failure=error instanceof Error?error:new Error('Vault discovery failed');
+            if(!(error instanceof Error))(failure as Error&{cause?:unknown}).cause=error;
+            return {ok:false,error:failure} as const;
+        });
+        let enrolling:Promise<void>|undefined;
+        const enrollFiles=()=>enrolling??=(async()=>{
+            for(const file of this.inventory.files()){
                 try{await this.enroll(file)}catch(error){this.ui.problem(undefined,error)}
             }
+        })();
+        const enrollAfterDiscovery=async()=>{
+            const outcome=await inventoryOutcome;
+            if(outcome.ok)await enrollFiles();
         };
         this.joining=!(await this.client.itemIds()).length;
         if(this.joining)this.client.afterCatchUp=async()=>{
             if(this.closed)return;
             this.client.afterCatchUp=undefined;this.joining=false;
-            await enrollFiles();
+            await enrollAfterDiscovery();
         };
         // The connection opens while local reconciliation still runs: incoming
         // frames buffer durably in the inbox, and every per-item step on both
@@ -482,6 +521,8 @@ export class VaultSession extends Component {
         // serialize(item) chains, so the overlap stays ordered per item.
         if(online&&!this.closed)this.client.connect();
         await this.client.openKnown();
+        const discovery=await inventoryOutcome;
+        if(!discovery.ok)throw discovery.error;
         if(!this.joining)await enrollFiles();
         while(this.buffered?.length)await this.buffered.shift()!();
         this.buffered=undefined;

@@ -13,6 +13,7 @@ import type { ClientDatabase } from "./engine/client/database";
 import type { State } from "./engine/item";
 import type { Opened, Value } from "./engine/client/seal";
 import { fetchRecords } from "./engine/client/membership";
+import { discoverVaultFiles } from "./adapter/inventory";
 
 export interface DevicesHost {
 	app: App;
@@ -161,7 +162,11 @@ export class RecoverModal extends Modal {
 export async function exportRemovedNotes(app: App, keys: VaultKeys, db: ClientDatabase,
 		write: (path: string, text: string) => Promise<void>) {
 	if (!keys.state.removed) throw Error("This device is still a member.");
-	const remaining = new Map(app.vault.getMarkdownFiles().map(file => [file.path, file]));
+	// Preserve getMarkdownFiles()'s set: every loaded Markdown note, including
+	// notes a custom config folder might expose to the vault index.
+	const remaining = new Map((await discoverVaultFiles(app.vault, {
+		file: (path) => path.toLowerCase().endsWith(".md"),
+	})).map(file => [file.path, file]));
 	const editors = app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view).filter((view): view is MarkdownView => view instanceof MarkdownView);
 	const prefix = "item/" + JSON.stringify([hex(keys.vaultId)]).slice(0, -1) + ",";
 	for (const key of await db.keys(prefix)) {

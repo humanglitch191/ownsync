@@ -52,9 +52,21 @@ const renamed: State<Opened, Value> = { base: { ...opened("r5", "old base"), pat
 
 function fakeApp(disk: ReadonlyMap<string, string>, editors: readonly { path: string | undefined; text: string }[]): App {
 	const views = editors.map(editor => new MarkdownView(editor.path === undefined ? undefined : { path: editor.path }, { getValue: () => editor.text }));
+	const files = new Map([...disk.keys()].map(path => [path, { path }]));
 	return {
 		vault: {
-			getMarkdownFiles: () => [...disk.keys()].map(path => ({ path })),
+			configDir: ".obsidian",
+			adapter: {
+				list: async (dir: string) => {
+					const prefix = dir.replace(/^\/+|\/+$/g, "");
+					const direct = (path: string) => prefix
+						? path.startsWith(prefix + "/") && !path.slice(prefix.length + 1).includes("/")
+						: !path.includes("/");
+					return { files: [...disk.keys()].filter(direct), folders: [] };
+				},
+			},
+			getFileByPath: (path: string) => files.get(path) ?? null,
+			getFolderByPath: () => null,
 			read: async (file: { path: string }) => disk.get(file.path)!,
 		},
 		workspace: { getLeavesOfType: () => views.map(view => ({ view })) },

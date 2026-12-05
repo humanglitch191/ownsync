@@ -2,6 +2,7 @@ import {validVaultPath} from '../engine/client/seal';
 import {FileSystemAdapter, MarkdownView, Platform, requestUrl, type App} from 'obsidian';
 import {concat,hex} from '../../../protocol/ownsync';
 import {visiblePath} from '../core/table/path';
+import {discoverVaultFiles} from '../adapter/inventory';
 import type {ClientDatabase} from '../engine/client/database';
 import type {ItemSeal} from '../engine/client/seal';
 import type {VaultKeys} from '../keys';
@@ -67,7 +68,7 @@ export async function move(app:App, pluginDir:string, host:string, vaultId:strin
     const source:MoveHost['source']=(status,chunk)=>({
         phone:!desktop,leftInPlace:p=>left.add(p),factory:indexedDB,vaultId,snapshotJsonLimit:codec.allowance.bytes,historyId:historyId(),naming:{vault:keys.vaultId,first:keys.keyFor(0)!},
         files:{stat,readBinary:async p=>{if(!included(p))throw Error('Expected a visible vault file.');if(((await stat(p))?.size??Infinity)>codec.allowance.bytes)throw Error('File changed before reading '+p);return readFile(p)},
-            list:async()=>vault.getFiles().filter(f=>included(f.path)).map(f=>({path:f.path,size:f.stat.size,mtime:f.stat.mtime}))},
+            list:async()=>(await discoverVaultFiles(vault,included)).map(f=>({path:f.path,size:f.stat.size,mtime:f.stat.mtime}))},
         editors:()=>app.workspace.getLeavesOfType('markdown').flatMap(leaf=>{
             const v=leaf.view;
             if(!(v instanceof MarkdownView && v.editor && v.file && included(v.file.path)))return [];

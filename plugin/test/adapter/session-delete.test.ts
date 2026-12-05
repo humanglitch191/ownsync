@@ -16,11 +16,11 @@ function fixture(outcome:'trashed'|'refused'|'error'='trashed'){
     const files=[file], calls:TFile[]=[];
     const session:InstanceType<typeof VaultSession>=Object.assign(Object.create(VaultSession.prototype),{
         paths:new Map([[path,loc]]),byItem:new Map([[loc.item,path]]),byDisk:new Map(),budget:new OpenBudget(1024),
+        inventory:{files:()=>files},
         app:{
             vault:{
                 configDir:'.obsidian',
                 getFileByPath:(requested:string)=>requested===file.path?file:null,
-                getFiles:()=>files,
                 adapter:{stat:async()=>present?{type:'file',size:disk.length}:null},
             },
             workspace:{getLeavesOfType:()=>[],rootSplit:{doc:{querySelectorAll:()=>[]}},iterateAllLeaves:()=>{}},

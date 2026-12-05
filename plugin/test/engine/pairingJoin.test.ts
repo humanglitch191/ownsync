@@ -242,9 +242,9 @@ test('offline restore survives startup with an owner pending '+ownerChange,async
 
 test('unsupported attachment names are omitted from Status when attachments are off',()=>{
     const {host}=fixture('note',encode('note'));
-    host['app'].vault.getFiles=()=>[
+    Object.assign(host,{inventory:{files:()=>[
         {path:'What?.md',extension:'md'}, {path:'What?.bin',extension:'bin'}
-    ] as TFile[];
+    ] as TFile[]}});
     Object.assign(host,{limits:{attachments:false,maxBytes:4096}});
     assert.deepEqual(host.localWaiting().map(row=>row.name),['What?.md']);
 });
