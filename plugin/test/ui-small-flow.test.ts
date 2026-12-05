@@ -11,7 +11,7 @@ function rig(offers: Unsaved[]) {
 	const calls: string[] = [], told: string[] = [], answers: { resolve(r: Result): void; reject(e: unknown): void }[] = [];
 	const act = (name: string) => (o: Unsaved) => { calls.push(name + " " + o.session + ":" + o.change); return new Promise<Result>((resolve, reject) => answers.push({ resolve, reject })); };
 	const state = { offers };
-	const flow = new Flow(unsavedList({ offers: () => state.offers, restore: act("restore"), copy: act("copy"), discard: act("discard") }), m => told.push(m));
+	const flow = new Flow(unsavedList({ offers: () => state.offers, restore: act("restore"), discard: act("discard") }), m => told.push(m));
 	let draws = 0;
 	flow.redraw = () => { draws++; };
 	const ready = flow.refresh();
@@ -24,8 +24,8 @@ const tick = () => new Promise(r => setImmediate(r));
 test("an action runs on exactly what was shown, once, and claims nothing before the answer", async () => {
 	const r = rig([note(1), note(2)]);
 	await r.ready;
-	void r.press(2, [r.flow.items[0]!]);
-	void r.press(2, [r.flow.items[1]!]);
+	void r.press(1, [r.flow.items[0]!]);
+	void r.press(1, [r.flow.items[1]!]);
 	await tick();
 	assert.deepEqual(r.calls, ["restore s1:1"]);
 	assert.equal(r.flow.message, "");
@@ -41,21 +41,21 @@ test("an action runs on exactly what was shown, once, and claims nothing before 
 test("discarding asks first; cancel, a change in between, and another item run nothing", async () => {
 	const r = rig([note(1), note(2)]);
 	await r.ready;
-	await r.press(1, [r.flow.items[0]!]);
+	await r.press(0, [r.flow.items[0]!]);
 	assert.ok(r.flow.asking);
 	assert.deepEqual(r.calls, []);
-	await r.press(1, [r.flow.items[1]!]);
+	await r.press(0, [r.flow.items[1]!]);
 	assert.equal(r.flow.asking?.items[0]?.session, "s2");
 	assert.deepEqual(r.calls, []);
 	r.flow.cancel();
 	assert.equal(r.flow.asking, undefined);
-	await r.press(1, [r.flow.items[0]!]);
+	await r.press(0, [r.flow.items[0]!]);
 	r.state.offers = [note(1, 2), note(2)];
 	await r.flow.refresh();
 	assert.equal(r.flow.asking, undefined);
 	assert.equal(r.flow.message, CHANGED);
 	assert.deepEqual(r.calls, []);
-	await r.press(1, [r.flow.items[0]!]);
+	await r.press(0, [r.flow.items[0]!]);
 	await confirm(r.flow);
 	await tick();
 	assert.deepEqual(r.calls, ["discard s1:2"]);
@@ -74,7 +74,7 @@ test("every other answer is told truthfully from RESULTS and errors never leak",
 	] as const) {
 		const r = rig([note(1)]);
 		await r.ready;
-		void r.press(2, r.flow.items);
+		void r.press(1, r.flow.items);
 		await tick();
 		r.answers[0]!.resolve(answer as Result);
 		await tick();
@@ -83,13 +83,13 @@ test("every other answer is told truthfully from RESULTS and errors never leak",
 	}
 	const r = rig([note(1)]);
 	await r.ready;
-	void r.press(2, r.flow.items);
+	void r.press(1, r.flow.items);
 	await tick();
 	r.answers[0]!.reject(new Error("secret path"));
 	await tick();
 	assert.equal(r.flow.message, UNKNOWN);
-	r.flow.list.each[2]!.run = () => { throw new Error("at once"); };
-	await r.press(2, r.flow.items);
+	r.flow.list.each[1]!.run = () => { throw new Error("at once"); };
+	await r.press(1, r.flow.items);
 	assert.equal(r.flow.message, UNKNOWN);
 	assert.equal(r.flow.busy, false);
 });
@@ -97,10 +97,10 @@ test("every other answer is told truthfully from RESULTS and errors never leak",
 test("a window closed while an action runs: the result is told, a reopened window is still locked, and no-window press asks nothing", async () => {
 	const r = rig([note(1)]);
 	await r.ready;
-	void r.press(2, r.flow.items);
+	void r.press(1, r.flow.items);
 	await tick();
 	r.flow.close();
-	await r.press(1, [note(1)]);
+	await r.press(0, [note(1)]);
 	assert.equal(r.flow.asking, undefined);
 	const before = r.draws();
 	let redraws = 0;
@@ -109,7 +109,7 @@ test("a window closed while an action runs: the result is told, a reopened windo
 	await r.press(0, [note(1)]);
 	assert.deepEqual(r.calls, ["restore s1:1"]);
 	r.flow.close();
-	await r.press(1, [note(1)]);
+	await r.press(0, [note(1)]);
 	assert.equal(r.flow.asking, undefined);
 	r.answers[0]!.resolve("done");
 	await tick();
@@ -117,7 +117,7 @@ test("a window closed while an action runs: the result is told, a reopened windo
 	assert.match(r.told[0]!, /^Restored\./);
 	assert.equal(r.draws(), before);
 	assert.equal(redraws, 0);
-	await r.press(1, [note(1)]);
+	await r.press(0, [note(1)]);
 	assert.equal(r.flow.asking, undefined);
 });
 
@@ -150,7 +150,7 @@ test("missing files: nothing is deleted without the number being confirmed, agai
 test("failed load uses LOAD_FAILED and never overwrites a restore result", async () => {
 	let failLoad = true;
 	const flow = new Flow<Unsaved>({
-		...unsavedList({ offers: () => [note(1)], restore: async () => { failLoad = true; return "done"; }, copy: async () => "done", discard: async () => "done" }),
+		...unsavedList({ offers: () => [note(1)], restore: async () => { failLoad = true; return "done"; }, discard: async () => "done" }),
 		load: async () => { if (failLoad) throw new Error("boom"); return [note(1)]; },
 	}, () => {});
 	flow.redraw = () => {};
@@ -160,20 +160,21 @@ test("failed load uses LOAD_FAILED and never overwrites a restore result", async
 	failLoad = false;
 	await flow.refresh();
 	assert.equal(flow.loadFailed, false);
-	await flow.press(flow.list.each[2]!, flow.items);
+	await flow.press(flow.list.each[1]!, flow.items);
 	assert.equal(flow.message, "Restored. The text before it stays in History.");
 	assert.equal(flow.loadFailed, true);
 });
 
-test("unsaved: damaged offers hide Restore and missing edits are shown via preview", async () => {
+test("unsaved: damaged offers hide Restore and all available typing is selectable", async () => {
 	const offers: Unsaved[] = [
-		note(1, 1, { missing: "+ added line" }),
+		note(1, 1, { text: "+ added line" }),
 		note(2, 1, { damaged: true, text: "surviving fragment" }),
 	];
-	const list = unsavedList({ offers: () => offers, restore: async () => "done", copy: async () => "done", discard: async () => "done" });
+	const list = unsavedList({ offers: () => offers, restore: async () => "done", discard: async () => "done" });
 	assert.equal(await list.preview?.(offers[0]!), "+ added line");
 	assert.equal(await list.preview?.(offers[1]!), "surviving fragment");
-	const restore = list.each[2]!;
+	assert.equal(list.selectablePreview, true);
+	const restore = list.each[1]!;
 	assert.equal(restore.when?.([offers[0]!]), true);
 	assert.equal(restore.when?.([offers[1]!]), false);
 	assert.match(list.detail(offers[1]!), /Damaged copy/);
@@ -190,7 +191,7 @@ test("successful retry clears load text while preserving an earlier action resul
 	await r.flow.refresh();
 	assert.equal(r.flow.message, "");
 
-	const action = r.press(2, r.flow.items);
+	const action = r.press(1, r.flow.items);
 	await tick();
 	r.answers[0]!.resolve("done");
 	await action;

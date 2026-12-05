@@ -3,6 +3,7 @@
 // choosing between two competing device lists.
 
 import { type App, MarkdownView, Modal, Platform, Setting } from "obsidian";
+import { selectableText } from "./ui/selectableText";
 import { say } from "./notice";
 import { decodeRecoveryCode, hex, openRecoveryPrivate, randomBytes } from "../../protocol/ownsync";
 import { type KeyState, type Recovery, type VaultKeys, newRecovery, shortId, vaultIdOf } from "./keys";
@@ -56,15 +57,9 @@ function showRecoveryKit(app: App, why: string, host: string, vaultId: string, c
 		let answer: boolean | "skip" = false, saved = false;
 		modal.titleEl.setText("Your recovery kit");
 		modal.contentEl.createEl("p", { text: `${why} If you lose every device, this kit is the only way back into the vault. It won't be shown again.` });
-		const text = modal.contentEl.createEl("textarea");
-		text.value = kit;
-		text.readOnly = true;
-		text.rows = 7;
+		selectableText(modal.contentEl, "Recovery kit", kit, 7);
 		new Setting(modal.contentEl).setName("I have saved this kit somewhere safe").addToggle((t) => t.onChange((v) => { saved = v; done.disabled = !v; }));
 		const buttons = modal.contentEl.createDiv({ cls: "modal-button-container" });
-		buttons.createEl("button", { text: "Copy" }).addEventListener("click", () => {
-			void navigator.clipboard.writeText(kit).then(() => say("Recovery kit copied."), () => say("Failed to copy the recovery kit.", 6000));
-		});
 		// Outside the vault on purpose: the vault syncs, and the recovery code must not.
 		if (!Platform.isMobile) buttons.createEl("button", { text: "Save as file" }).addEventListener("click", () => {
 			const url = URL.createObjectURL(new Blob([kit], { type: "text/plain" }));

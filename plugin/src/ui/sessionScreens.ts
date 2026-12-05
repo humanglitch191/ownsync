@@ -90,10 +90,6 @@ export class SessionScreens {
                 return rows;
             },
             text:async k=>show((await s.recoverQuarantined(k.item,k.seq)).content),
-            copy:async k=>{
-                const content=(await s.recoverQuarantined(k.item,k.seq)).content;
-                return typeof content==='string'?content:undefined;
-            },
             drop:async k=>{
                 if(!this.current())return 'changed';
                 await s.dropQuarantined(k.item,k.seq);
@@ -113,7 +109,7 @@ export class SessionScreens {
         this.modal('typing',()=>{
             const list=unsavedList({offers:()=>[],restore:async row=>{
                 const v=seen.get(row);return this.current()&&v&&await s.restoreTyping(v)?'done':'changed';
-            },copy:async row=>{await navigator.clipboard.writeText(row.text);return 'done'},discard:async row=>{
+            },discard:async row=>{
                 const v=seen.get(row);if(!this.current()||!v)return 'changed';await s.discardTyping(v.offer);return 'done';
             }});
             list.load=async()=>{

@@ -8,14 +8,12 @@ export interface Unsaved {
 	path: string | null;
 	saved: string;
 	text: string;
-	missing?: string;
 	damaged?: boolean;
 }
 
 interface UnsavedHost {
 	offers(): readonly Unsaved[];
 	restore(offer: Unsaved): Promise<Result>;
-	copy(offer: Unsaved): Promise<Result>;
 	discard(offer: Unsaved): Promise<Result>;
 }
 
@@ -23,14 +21,14 @@ export const unsavedList = (host: UnsavedHost): List<Unsaved> => ({
 	title: "Unsaved typing",
 	empty: "No unsaved typing.",
 	load: async () => host.offers(),
-	key: o => JSON.stringify([o.session, o.change, o.name, o.path, o.saved, o.text, o.missing ?? "", !!o.damaged]),
+	key: o => JSON.stringify([o.session, o.change, o.name, o.path, o.saved, o.text, !!o.damaged]),
 	name: o => o.name,
 	detail: o => (o.damaged
 		? "Damaged copy. Copy what you need, then discard."
 		: (o.path ?? "Note no longer exists. Restoring makes a new note.")) + " · " + o.saved,
-	preview: async o => o.missing ?? o.text,
+	preview: async o => o.text,
+	selectablePreview: true,
 	each: [
-		{ label: () => "Copy", run: ([o]) => host.copy(o!), done: "Copied." },
 		{
 			label: () => "Discard",
 			ask: () => "Discard this unsaved typing? This can't be undone.",

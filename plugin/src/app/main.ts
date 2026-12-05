@@ -11,6 +11,7 @@ import {type KeyPorts,type KeyState,VaultKeys,shortId,vaultIdOf} from '../keys';
 import {noteUrl,parseOpenLink,parseSetupLink,trimHost} from '../links';
 import {handlePairLink,showPairingCode,type PairingPreferences} from '../pairing';
 import {SetupModal,openDashboard} from '../setup';
+import {selectableText} from '../ui/selectableText';
 import {ListModal} from '../ui/listModal';
 import {Flow} from '../ui/flow';
 import {deletedList,historyList} from '../ui/recovery';
@@ -153,7 +154,7 @@ export default class OwnsyncPlugin extends Plugin {
         this.flow=new StatusFlow({
             open:target=>this.openList(target),
             retryNow:async()=>{if(this.session)this.session.client.connect();else await this.restart()},
-            copyDetails:()=>navigator.clipboard.writeText(this.diagnostics()),
+            showDetails:()=>this.showDiagnostics(),
             fetch:async id=>{await this.session?.client.retryItem(id);return 'done'}
         },s=>say(s),Platform.isPhone);
         this.flow.mountBar(this.addStatusBarItem(),show);
@@ -174,19 +175,19 @@ export default class OwnsyncPlugin extends Plugin {
         this.addCommand({id:'missing-files',name:'Gone from this device',callback:()=>this.screens?.openMissing()});
         this.addCommand({id:'show-status',name:'Show sync status',callback:()=>this.hasKey()?this.openStatus():say('Ownsync: not set up')});
         this.addCommand({id:'review-clashes',name:'Review clashes',callback:()=>this.screens?.openClashes()});
-		this.addCommand({ id: "copy-diagnostics", name: "Copy diagnostics", callback: () => this.showDiagnostics() });
+		this.addCommand({ id: "copy-diagnostics", name: "Show diagnostics", callback: () => this.showDiagnostics() });
 		// Paired from a link opened elsewhere (a QR code, the browser): the Set up screen has nothing left to do.
 		this.registerObsidianProtocolHandler("ownsync-pair", (params) => void handlePairLink(this, params).then((ok) => { if (ok) this.setup?.close(); }));
 		// Any web page can open this link: it only ever opens a note of this vault.
 		this.registerObsidianProtocolHandler("ownsync-open", (params) => void this.openNoteLink(params));
-		this.addCommand({ id: "copy-url", name: "Copy URL", checkCallback: (checking) => {
+		this.addCommand({ id: "copy-url", name: "Show note link", checkCallback: (checking) => {
 			const file = this.app.workspace.getActiveFile(), id = file && this.noteAt(file.path);
-			return !!id && (checking || this.copyUrl(id), true);
+			return !!id && (checking || this.showNoteLink(id), true);
 		} });
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
 			if(file instanceof TFile)menu.addItem(i=>i.setTitle("Show history").onClick(()=>this.openHistory(file.path)));
 			const id = this.noteAt(file.path);
-			if (id) menu.addItem((item) => item.setTitle("Copy URL").setIcon("link").onClick(() => this.copyUrl(id)));
+			if (id) menu.addItem((item) => item.setTitle("Show note link").setIcon("link").onClick(() => this.showNoteLink(id)));
 		}));
 		this.registerObsidianProtocolHandler("ownsync-setup", (params) => {
 			if (this.hasKey()) return void say("This vault already syncs with Ownsync, so the setup link was ignored.", 8000);
@@ -406,9 +407,13 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	/** A note's web link, for anyone who syncs this vault. */
-	private copyUrl(noteId: string): void {
+	private showNoteLink(noteId: string): void {
 		const url = noteUrl(this.settings.host, this.settings.vaultId, noteId);
-		void navigator.clipboard.writeText(url).then(() => say("Link copied. It opens this note for anyone in this vault."), () => say("Failed to copy the link.", 6000));
+		const modal = new Modal(this.app);
+		modal.titleEl.setText("Note link");
+		modal.contentEl.createEl("p", { text: "This link opens the note for anyone in this vault." });
+		selectableText(modal.contentEl, "Note link", url, 3);
+		modal.open();
 	}
 
 	private async openNoteLink(params: Record<string, string>): Promise<void> {
@@ -969,7 +974,6 @@ export default class OwnsyncPlugin extends Plugin {
 
 	/** What a bug report may carry: no vault ID, server, device IDs, keys, or note names. */
 	diagnostics(): string {
-		const { vault } = this.app, notes = vault.getMarkdownFiles().length;
 		const os = deviceOS() || "other";
 		const devices = this.session?.keys.state.head?.members.filter(member => !this.leftDevices.has(shortId(member.id))).length;
 		return [
@@ -978,7 +982,7 @@ export default class OwnsyncPlugin extends Plugin {
 			`Platform: ${Platform.isMobile ? "mobile" : "desktop"}, ${os}`,
 			`Status: ${this.statusText}`,
 			`Attachments: ${this.settings.attachments ? "on" : "off"}`,
-			`Notes: ${notes}, attachments: ${vault.getFiles().length - notes}${devices ? `, devices: ${devices}` : ""}`,
+			...(devices === undefined ? [] : [`Devices: ${devices}`]),
 			`Recent problems (details removed): ${this.problems.length ? "" : "none"}`,
 			...this.problems.slice(-5).map((p) => `- ${redactProblem(p)}`),
 		].join("\n");
@@ -989,14 +993,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const modal = new Modal(this.app);
 		modal.titleEl.setText("Diagnostics");
 		modal.contentEl.createEl("p", { text: "Nothing here names your vault, Worker, devices or notes. Read it, then copy it into your report." });
-		const text = modal.contentEl.createEl("textarea");
-		text.value = report;
-		text.readOnly = true;
-		text.rows = 10;
-		const buttons = modal.contentEl.createDiv({ cls: "modal-button-container" });
-		buttons.createEl("button", { text: "Copy", cls: "mod-cta" }).addEventListener("click", () => {
-			void navigator.clipboard.writeText(report).then(() => say("Diagnostics copied."), () => say("Failed to copy the diagnostics.", 6000));
-		});
+		selectableText(modal.contentEl, "Diagnostics report", report, 10);
 		modal.open();
 	}
 

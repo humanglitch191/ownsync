@@ -24,6 +24,7 @@ export interface List<T> {
 	name(item: T): string;
 	detail(item: T): string;
 	preview?(item: T): Promise<string | undefined>;
+	selectablePreview?: boolean;
 	open?: { label: string; list(item: T): List<unknown> };
 	back?: () => List<unknown>;
 	each: readonly Action<T>[];

@@ -133,7 +133,7 @@ type PanelPlugin={flow:FlowShape;session:unknown;status:string;attachments:boole
 function panelOver(v:VaultClient,paths:Map<string,string>){
     const plugin=new Ownsync({} as never,{} as never) as unknown as PanelPlugin;
     plugin.status='synced';
-    const flow=new StatusFlow({open(){},retryNow:async()=>true,copyDetails:async()=>true,
+    const flow=new StatusFlow({open(){},retryNow:async()=>true,showDetails(){},
         fetch:async()=>'done' as import("../src/ui/flow").Result},()=>{});
     flow.redraw=()=>{}; // the open panel
     const updates:SyncStatusState[]=[];

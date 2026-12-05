@@ -114,7 +114,7 @@ function visible(value: boolean | (() => boolean) | undefined) {
 const thisDevice = ["This device", "Device name", "Sync attachments"];
 const advanced = ["Advanced", "Largest attachment (MB)"];
 const connected = ["Add a device", "Dashboard", "History", "Recently deleted and snapshots", "Snapshots and history backup"];
-const vault = ["Add another vault", "Vault ID", "Copy diagnostics", "Leave or delete", "Leave this vault"];
+const vault = ["Add another vault", "Vault ID", "Diagnostics", "Leave or delete", "Leave this vault"];
 const setupRows = ["Set up Ownsync", "Recover a vault"];
 const devices = ["Laptop (01010101) (this device)", "Phone (02020202)", "03030303"];
 
@@ -254,4 +254,24 @@ test("cached declarative settings follow setup, session changes and membership",
 	hasRing = false;
 	await plugin["saveConnection"]("https://worker.example", "");
 	assert.deepEqual(rows().slice(0, 2).map(row => row.name), setupRows);
+});
+
+test("diagnostics keeps known device totals and redacted problems without scanning the vault", () => {
+	const plugin = new Ownsync({} as never, {} as never);
+	const scan = () => assert.fail("Diagnostics must not enumerate vault files");
+	Object.assign(plugin, {
+		app: { vault: { getFiles: scan, getMarkdownFiles: scan } },
+		manifest: { version: "0.2.15" },
+		recentProblems: ["disk Private/Note.md: ENOENT 'Private/Note.md'"],
+	});
+	assert.doesNotMatch(plugin.diagnostics(), /^Devices:/m);
+	const here = new Uint8Array(16).fill(1), left = new Uint8Array(16).fill(2);
+	Object.assign(plugin, {
+		session: { keys: { state: { head: { members: [{ id: here }, { id: left }] } } } },
+		leftDevices: new Set([shortId(left)]),
+	});
+	const report = plugin.diagnostics();
+	assert.match(report, /^Devices: 1$/m);
+	assert.match(report, /disk: \(details withheld\)/);
+	assert.doesNotMatch(report, /Private|Note\.md|^Notes:|, attachments:|01010101|02020202/m);
 });

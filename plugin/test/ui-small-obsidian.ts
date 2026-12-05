@@ -5,6 +5,10 @@ export class FakeEl {
 	classes: string[] = [];
 	attrs: Record<string, string> = {};
 	text = "";
+	value = "";
+	readOnly = false;
+	selectionStart = 0;
+	selectionEnd = 0;
 	disabled = false;
 	focused = false;
 	onclick?: (e?: { detail?: number }) => void;
@@ -50,6 +54,7 @@ export class FakeEl {
 		this.parent = undefined;
 	}
 	focus() { this.focused = true; FakeEl.active = this; }
+	select() { this.selectionStart = 0; this.selectionEnd = this.value.length; }
 	setAttribute(k: string, v: string) { this.attrs[k] = v; }
 	addEventListener(type: string, fn: () => void) {
 		if (type === "click") this.onclick = fn;

@@ -94,7 +94,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 				this.row("Add another vault", "Sync a different Obsidian vault through the same Worker. Your dashboard walks you through it.",
 					setting => { setting.addButton(b => b.setButtonText("Connect another vault").onClick(() => openDashboard(plugin, "connect"))); }, hasKey),
 				this.row("Vault ID", this.vaultIdDescription(), () => {}, hasKey),
-				this.row("Copy diagnostics", "A short report for a bug report. It names no vault, Worker, device or note, and you read it before copying.",
+				this.row("Diagnostics", "A short report for a bug report. It names no vault, Worker, device or note, and you read it before copying.",
 					setting => { setting.addButton(b => b.setButtonText("Show").onClick(() => plugin.showDiagnostics())); }, hasKey),
 			] },
 			{ type: "group", heading: "Leave or delete", visible: hasKey, items: [

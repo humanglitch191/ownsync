@@ -31,7 +31,6 @@ export interface Kept { item: string; seq: number; name: string }
 export interface KeptHost {
 	kept(): Promise<readonly Kept[]>;
 	text(delivery: Kept): Promise<string | undefined>;
-	copy(delivery: Kept): Promise<string | undefined>;
 	drop(delivery: Kept): Promise<Result>;
 }
 const keptShown = (host: KeptHost, kept: Kept): List<Kept> => ({
@@ -42,16 +41,8 @@ const keptShown = (host: KeptHost, kept: Kept): List<Kept> => ({
 	name: row => row.name,
 	detail: () => "This delivery could not be applied. Showing it does not apply it.",
 	preview: async row => host.text(row),
-	each: [{
-		label: () => "Copy",
-		run: async ([row]) => {
-			const text = await host.copy(row!);
-			if (text === undefined) return "failed";
-			await navigator.clipboard.writeText(text);
-			return "done";
-		},
-		done: "Copied.",
-	}],
+	selectablePreview: true,
+	each: [],
 	back: () => keptList(host),
 });
 export const keptList = (host: KeptHost): List<Kept> => ({

@@ -1,5 +1,6 @@
 import { Modal, Setting, requireApiVersion, type App, type ButtonComponent } from "obsidian";
 import { LOAD_FAILED, OFFLINE, isOfflineError, shown, type Action, type Flow, type List } from "./flow";
+import { selectableText } from "./selectableText";
 export { shown };
 
 export function destructiveButton(button: ButtonComponent): ButtonComponent {
@@ -115,17 +116,25 @@ export class ListModal<T> extends Modal {
 				for (const action of list.each) actionButton(setting, flow, action, [item]);
 				if (list.preview) {
 					const d = bodyEl.createEl("details");
-					d.createEl("summary", { text: "Show the text" });
-					const pre = d.createEl("pre", { cls: "ownsync-shown", attr: { dir: "auto" } });
+					d.createEl("summary", { text: list.selectablePreview ? "Show text to copy" : "Show the text" });
+					const preview = list.selectablePreview
+						? d.createDiv()
+						: d.createEl("pre", { cls: "ownsync-shown", attr: { dir: "auto" } });
+					let load = 0;
 					d.addEventListener("toggle", () => {
-						if (!(d).open) return;
-						pre.setText("Loading…");
+						const request = ++load;
+						preview.empty();
+						if (!d.open) return;
+						preview.setText("Loading…");
 						void list.preview!(item).then(
-							txt => { if ((d).open) pre.setText(txt ?? "No text preview."); },
+							txt => {
+								if (!d.open || request !== load) return;
+								preview.empty();
+								if (list.selectablePreview && txt !== undefined) selectableText(preview, shown(list.name(item)), txt);
+								else preview.setText(txt ?? "No text preview.");
+							},
 							e => {
-								if ((d).open) {
-									pre.setText(isOfflineError(e) ? OFFLINE : LOAD_FAILED);
-								}
+								if (d.open && request === load) preview.setText(isOfflineError(e) ? OFFLINE : LOAD_FAILED);
 							},
 						);
 					});

@@ -4,6 +4,7 @@
 // sees the code. The new device then adds itself to the membership log (keys.ts).
 
 import { type App, Modal, Setting, requestUrl } from "obsidian";
+import { selectableText } from "./ui/selectableText";
 import { say } from "./notice";
 import { hex, openFromPairing, pairingRoom, randomBytes, sealForPairing, unhex, unpackPairing } from "../../protocol/ownsync";
 import type { VaultKeys } from "./keys";
@@ -181,17 +182,18 @@ class PairDeviceModal extends Modal {
 		const qr = el.createDiv({ cls: "ownsync-qr" });
 		const canvas = qr.createEl("canvas");
 		canvas.setAttr("aria-label", "One-time pairing code");
-		const QRCode = await import("qrcode");
-		void QRCode.toCanvas(canvas, pairPage(this.link), { width: 220, margin: 2 }).catch(() => canvas.replaceWith(createEl("p", { text: "Could not draw the QR code; use the link instead." })));
-		const copy = el.createDiv({ cls: "ownsync-center" }).createEl("button", { text: "Copy link", cls: "mod-cta" });
-		copy.addEventListener("click", () => {
-			void navigator.clipboard.writeText(this.link).then(() => {
-				copy.setText("Copied");
-			}, () => say("Failed to copy the pairing link.", 6000));
-		});
+		const link = this.link;
+		el.createEl("p", { text: "Pairing link" });
+		selectableText(el, "Pairing link", link, 3);
 		this.newCodeButton(el);
 		el.createEl("p", { cls: "ownsync-quiet", text: "Ownsync not on the new device yet? Scanning shows how to install it." });
 		el.createEl("p", { cls: "ownsync-quiet", text: "Anyone who uses this code before your device does gets your notes. Don't share or screenshot it." });
+		try {
+			const QRCode = await import("qrcode");
+			await QRCode.toCanvas(canvas, pairPage(link), { width: 220, margin: 2 });
+		} catch {
+			canvas.replaceWith(createEl("p", { text: "Could not draw the QR code; use the link instead." }));
+		}
 	}
 
 	private newCodeButton(el: HTMLElement) {

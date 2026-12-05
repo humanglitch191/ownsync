@@ -209,3 +209,10 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
     border: 0;
     box-shadow: none;
 }
+
+textarea.ownsync-selectable-text {
+	width: 100%;
+	-webkit-user-select: text;
+	user-select: text;
+	-webkit-touch-callout: default;
+}

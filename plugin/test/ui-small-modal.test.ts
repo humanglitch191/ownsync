@@ -23,8 +23,7 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 			name: "<b>\u202E\u061CEvil</b>",
 			path: "Folder/\u202BNote.md",
 			saved: "today",
-			text: "full",
-			missing: "<script>x</script>",
+			text: "<script>x</script>\n",
 		},
 		{
 			session: "s2", change: 1,
@@ -34,7 +33,6 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 	const flow = new Flow(unsavedList({
 		offers: () => offers,
 		restore: () => new Promise<Result>(r => { finish = r; }),
-		copy: async () => "done",
 		discard: async () => "done",
 	}), () => {});
 
@@ -46,8 +44,8 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 	assert.ok(statusEl);
 	const buttons = () => content.all().filter(e => e.tag === "button");
 
-	// Row 1 has Copy, Discard, Restore; Row 2 (damaged) has only Copy, Discard.
-	assert.deepEqual(buttons().map(b => b.text), ["Copy", "Discard", "Restore", "Copy", "Discard"]);
+	// Row 1 can be restored or discarded; row 2 can only be discarded.
+	assert.deepEqual(buttons().map(b => b.text), ["Discard", "Restore", "Discard"]);
 	// Untrusted text kept as text only, BiDi stripped on name/detail, preserved on lazy preview.
 	const names = content.all().filter(e => e.classes.includes("setting-item-name")).map(e => e.text);
 	assert.equal(names[0], "<b>Evil</b>");
@@ -56,15 +54,25 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 	const details = content.all().filter(e => e.tag === "details");
 	for (const d of details) { d.open = true; d.ontoggle!(); }
 	await tick();
-	const preEls = content.all().filter(e => e.tag === "pre");
-	assert.ok(preEls.every(p => p.classes.includes("ownsync-shown")));
-	assert.deepEqual(preEls.map(e => e.text), ["<script>x</script>", "damaged <raw>"]);
+	const fields = content.all().filter(e => e.tag === "textarea");
+	assert.ok(fields.every(field => field.readOnly));
+	assert.deepEqual(fields.map(field => field.value), ["<script>x</script>\n", "damaged <raw>"]);
+	assert.equal(fields[0]!.attrs["aria-label"], "<b>Evil</b>");
+	const select = buttons().find(b => b.text === "Select text")!;
+	select.onclick!();
+	assert.equal(FakeEl.active, fields[0]);
+	assert.equal(fields[0]!.selectionStart, 0);
+	assert.equal(fields[0]!.selectionEnd, fields[0]!.value.length);
+	assert.equal(flow.busy, false);
+	assert.equal(flow.asking, undefined);
+	assert.equal(flow.message, "");
+	assert.deepEqual(flow.items, offers);
 
 	// Double-click (detail > 1) is ignored; keyboard Enter (detail === 0) opens confirm and keeps focus on Cancel.
-	buttons()[1]!.focus();
-	buttons()[1]!.onclick!({ detail: 2 });
+	buttons()[0]!.focus();
+	buttons()[0]!.onclick!({ detail: 2 });
 	assert.equal(flow.asking, undefined);
-	buttons()[1]!.onclick!({ detail: 0 });
+	buttons()[0]!.onclick!({ detail: 0 });
 	await tick();
 	const confirmButtons = buttons();
 	assert.deepEqual(confirmButtons.map(b => b.text), ["Cancel", "Discard"]);
@@ -78,8 +86,8 @@ test("ListModal: buttons disabled while busy, confirm focused on Cancel, text on
 	assert.equal(content.children[1]!.attrs.tabindex, "-1");
 
 	// Clicking Restore puts modal in busy state with every button disabled and bodyEl focused.
-	buttons()[2]!.focus();
-	buttons()[2]!.onclick!();
+	buttons()[1]!.focus();
+	buttons()[1]!.onclick!();
 	assert.strictEqual(FakeEl.active, content.children[1]);
 	assert.equal(flow.busy, true);
 	assert.ok(buttons().length > 0);

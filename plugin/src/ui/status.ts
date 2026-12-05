@@ -64,7 +64,7 @@ export interface SyncStatusState {
 interface StatusCallbacks {
 	open: (what: OpenTarget) => void;
 	retryNow: () => Promise<unknown>;
-	copyDetails: () => Promise<unknown>;
+	showDetails: () => void;
 	fetch: (id: string) => Promise<Result>;
 	onOpenPanel?: () => void;
 }
@@ -476,9 +476,9 @@ export class StatusModal extends Modal {
 			}
 			head.addButton(b => b.setButtonText("Review clashes").onClick(() => flow.callbacks.open("clashes")));
 			head.addButton(b => b
-				.setButtonText("Copy details")
+				.setButtonText("Show diagnostics")
 				.setDisabled(flow.busy)
-				.onClick(() => void flow.run(flow.callbacks.copyDetails, "Details copied.", "Couldn't copy details right now.")));
+				.onClick(() => flow.callbacks.showDetails()));
 			if (summary.actionLinks.length) {
 				new Setting(bodyEl).setName("Needs your attention").setHeading();
 				for (const l of summary.actionLinks) {

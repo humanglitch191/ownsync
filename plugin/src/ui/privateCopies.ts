@@ -37,11 +37,8 @@ export function reviewPrivateCopies(app:App,rows:PrivateCopy[],leaving:boolean,p
         title:'Private copies on this device',empty:'No private copies on this device.',load:async()=>rows,
         key:r=>JSON.stringify([r.name,r.text,r.detail]),name:r=>r.name,detail:r=>r.detail??'On this device',
         preview:async r=>r.text,
-        each:[{label:()=>'Copy',when:([r])=>r?.text!==undefined,run:async([r])=>{
-            if(r?.text===undefined)return 'failed';
-            await navigator.clipboard.writeText(r.text);
-            return 'done';
-        },done:'Copied.'}]
+        selectablePreview:true,
+        each:[]
     };
     const modal=new ListModal(app,new Flow(list,say));
     return choice(modal,signal,false,finish=>{

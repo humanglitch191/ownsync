@@ -191,7 +191,9 @@ test('Leave reviews readable and damaged kept deliveries before erasing either',
                     assert.match(list.name(rows[0]!), /Kept delivery/);
                     assert.equal(await list.preview!(rows[0]!), 'private kept text');
                     assert.match(list.detail(rows[1]!), /could not be recovered/i);
-                    assert.equal(list.each[0]?.when?.([rows[1]!]), false);
+                    assert.equal(list.selectablePreview, true);
+                    assert.deepEqual(list.each, []);
+                    assert.equal(await list.preview!(rows[1]!), undefined);
                 } finally {
                     modal.buttons.get(button)!.onclick();
                 }

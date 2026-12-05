@@ -40,7 +40,7 @@ Removing a device changes the key and token used for new sync. The removed devic
 
 ## Pairing, local data and Leave
 
-The phone pairing page comes from your Worker. A code sits after the `#` in the address, which browsers never send to a server. Still, a Worker operator who changes that page could capture a pairing code as you use it. **Copy link** can open the pairing flow directly in Obsidian and skips the page. Keep pairing links and recovery codes private.
+The phone pairing page comes from your Worker. A code sits after the `#` in the address, which browsers never send to a server. Still, a Worker operator who changes that page could capture a pairing code as you use it. You can copy the direct pairing link yourself and open it in Obsidian to skip the page. Keep pairing links and recovery codes private.
 
 The vault key lives in Obsidian's secret storage (Obsidian 1.11.4 or later), never in the vault folder, so it doesn't end up in iCloud, Dropbox or git with your notes. A device that already syncs ignores pairing and setup links, so a link from a web page can't move it elsewhere.
 
@@ -60,8 +60,8 @@ On Leave, Ownsync forgets the installed keys and can retain a limited authentica
 - **Updates:** your Worker runs code I publish. Its updater installs only releases signed with my own release key, which never leaves my laptop, and only 3 days after it first sees one. You can turn it off ([updating](updating.md)).
 - **Plugin updates** come from Obsidian, which downloads them from this project's GitHub releases without checking a signature. So the plugin is only as safe as my GitHub account. Each release carries a build attestation, so you can check its files were built by GitHub from the signed release tag: `gh attestation verify main.js -R humanglitch191/ownsync`.
 - **Network:** the plugin connects only to your Worker.
-- **Your vault:** the plugin lists and reads visible vault files and writes changes from your other devices. Sync excludes hidden paths and Obsidian’s settings folder.
-- **Clipboard:** written only when you press a Copy button (a pairing link, a code, diagnostics); never read.
+- **Your vault.** The plugin lists files to find existing notes and attachments, including ones added while Ownsync was off. Migration and recovery exports also check files for data to preserve. Sync excludes hidden paths and Obsidian’s settings folder.
+- **Clipboard.** Ownsync displays selectable text. Copy and paste use your device’s normal controls.
 - **No telemetry, no ads, no payments.** Open source, MIT.
 
 [Design and known limits](DESIGN.md) · [Protocol](PROTOCOL.md)

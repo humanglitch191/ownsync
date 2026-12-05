@@ -87,7 +87,7 @@ test("unknown connection state or unknown waiting reason never reads as Synced",
 test("fetch only treats 'done' as Downloaded and uses RESULTS", async () => {
 	let nextRes: unknown = undefined;
 	const sf = new StatusFlow({
-		open() {}, retryNow: async () => true, copyDetails: async () => true, fetch: async () => nextRes as Result,
+		open() {}, retryNow: async () => true, showDetails() {}, fetch: async () => nextRes as Result,
 	}, () => {});
 	for (const [res, msg] of [
 		[undefined, UNKNOWN],
@@ -104,14 +104,14 @@ test("fetch only treats 'done' as Downloaded and uses RESULTS", async () => {
 	}
 });
 
-test("StatusModal and status bar: one action at a time, Download, Try now, Copy details, pagination, persistent statusEl, BiDi", async () => {
+test("StatusModal and status bar: one action at a time, Download, Try now, Show diagnostics, pagination, persistent statusEl, BiDi", async () => {
 	let finishFetch!: (r: Result) => void;
 	const calls: string[] = [];
 	const told: string[] = [];
 	const flow = new StatusFlow({
 		open: t => calls.push("open:" + t),
 		retryNow: async () => { calls.push("retry"); return true; },
-		copyDetails: async () => { calls.push("copy"); return true; },
+		showDetails: () => { calls.push("diagnostics"); },
 		fetch: id => { calls.push("fetch:" + id); return new Promise<Result>(r => { finishFetch = r; }); },
 		onOpenPanel: () => calls.push("panel"),
 	}, m => told.push(m));
@@ -149,7 +149,7 @@ test("StatusModal and status bar: one action at a time, Download, Try now, Copy 
 
 	buttons().find(b => b.text === "Try now")!.onclick!();
 	await tick();
-	buttons().find(b => b.text === "Copy details")!.onclick!();
+	buttons().find(b => b.text === "Show diagnostics")!.onclick!();
 	await tick();
 	buttons().find(b => b.text === "Review clashes")!.onclick!();
 
@@ -157,12 +157,12 @@ test("StatusModal and status bar: one action at a time, Download, Try now, Copy 
 	dl.onclick!();
 	void flow.run(flow.callbacks.retryNow, "ok", "fail");
 	assert.equal(flow.busy, true);
-	assert.ok(buttons().filter(b => ["Try now", "Copy details", "Download"].includes(b.text)).every(b => b.disabled));
+	assert.ok(buttons().filter(b => ["Try now", "Show diagnostics", "Download"].includes(b.text)).every(b => b.disabled));
 	assert.strictEqual(content.all().find(e => e.attrs.role === "status"), statusEl);
 	await tick();
 	modal.close();
 	finishFetch("failed");
 	await tick();
 	assert.deepEqual(told, [FAILED]);
-	assert.deepEqual(calls, ["panel", "retry", "copy", "open:clashes", "fetch:w0"]);
+	assert.deepEqual(calls, ["panel", "retry", "diagnostics", "open:clashes", "fetch:w0"]);
 });
