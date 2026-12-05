@@ -7,7 +7,7 @@ import { hex } from '../../protocol/ownsync';
 import { IdbStore } from '../src/idbStore';
 import { ClientDatabase } from "../src/engine/client/database";
 import { ItemSeal, OpenBudget, type Opened } from "../src/engine/client/seal";
-import { VaultKeys, vaultIdOf } from '../src/keys';
+import { VaultKeys } from '../src/keys';
 
 const stub = fileURLToPath(new URL('./leave-obsidian.cjs', import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { obsidian: stub, 'ownsync:move-reader': stub }, tryNative: false });
@@ -25,9 +25,8 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
     const db = new IDBFactory();
     const prepared = await VaultKeys.prepare(vaultId, new Map([[0, new Uint8Array(32).fill(7)]]), {});
     const prefix = engine + ':' + hex(prepared.state.me.id);
-    const snapshot = 'ownsync-snapshot-day-' + hex(await vaultIdOf(vaultId)) + '-' + hex(prepared.state.me.id);
     const secrets = new Map<string, unknown>([[ringId, prepared.ring], ['ownsync-owner-code', 'owner']]);
-    const local = new Map<string, unknown>([[snapshot, 'today'], [dismissal, true]]);
+    const local = new Map<string, unknown>([[dismissal, true]]);
     let interrupted = false;
     function boundary(name: string) {
         if (name === cut && !interrupted) {
@@ -39,7 +38,6 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
     db.deleteDatabase = name => { boundary(name.replace(prefix, 'replica')); return erase(name); };
     Object.assign(globalThis, {
         indexedDB: db, IDBKeyRange, OWNSYNC_OPEN_BYTES: 100000,
-        window: { localStorage: { removeItem(key: string) { boundary('snapshot marker'); local.delete(key); } } },
     });
     const plugin = new Ownsync({} as never, {} as never);
     plugin.settings = { ...plugin.settings, host, vaultId, createdHere: vaultId };
@@ -71,7 +69,7 @@ async function fixture(cut?: string, kind: 'matching' | 'other' | 'unfinished' =
 }
 
 test('Leave finishes after interruption at each persistent cleanup boundary', async t => {
-    for (const cut of ['proof', legacy, 'replica-typing', 'replica', 'snapshot marker', 'ring', engine, 'owner', 'dismissal', 'settings']) {
+    for (const cut of ['proof', legacy, 'replica-typing', 'replica', 'ring', engine, 'owner', 'dismissal', 'settings']) {
         await t.test(cut, async () => {
             const { plugin, db, secrets, local } = await fixture(cut);
             await assert.rejects(plugin.leave(), error => error instanceof Error && error.message === 'Interrupted at ' + cut);
@@ -96,12 +94,12 @@ test('Leave still refuses a released identity without an engine identity', async
     assert.ok(secrets.get(ringId));
     assert.equal(secrets.get('ownsync-owner-code'), 'owner');
     assert.equal(plugin.settings.vaultId, vaultId);
-    assert.equal(local.size, 2);
+    assert.equal(local.size, 1);
     assert.deepEqual((await db.databases()).map(entry => entry.name), [legacy, 'ownsync-history-installation']);
 });
 
 test('Leave with a different released identity resumes after every erase', async t => {
-    for (const cut of ['replica-typing', 'replica', 'snapshot marker', 'ring', engine, 'owner', 'dismissal', 'settings']) {
+    for (const cut of ['replica-typing', 'replica', 'ring', engine, 'owner', 'dismissal', 'settings']) {
         await t.test(cut, async () => {
             const { plugin, db, secrets, local, other } = await fixture(cut, 'other');
             assert.equal(await plugin.legacyLeave(vaultId), 'other');
@@ -133,7 +131,7 @@ test('a noncanonical saved vault ID cannot select the canonical ring or change a
     await assert.rejects(plugin.leave(), /Invalid saved vault ID/);
     assert.equal(plugin.settings.vaultId, vaultId.toUpperCase());
     assert.deepEqual([...secrets], before);
-    assert.equal(local.size, 2);
+    assert.equal(local.size, 1);
     assert.deepEqual(await db.databases(), databases);
 });
 

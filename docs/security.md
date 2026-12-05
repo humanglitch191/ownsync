@@ -46,7 +46,11 @@ The vault key lives in Obsidian's secret storage (Obsidian 1.11.4 or later), nev
 
 Ownsync reads its Worker address from its settings file in the vault's plugin folder. Don't apply settings from anyone else to Ownsync (some plugins can import settings for other plugins), and check the Worker address in Settings → Ownsync.
 
-Your local vault files are readable. The local database can hold opened versions, pending edits, typing copies and staged bytes. Verified move backups can contain readable files and other private recovery data. Keep them somewhere you trust.
+Your local vault files are readable. The local database can hold opened versions, pending edits, typing copies and staged bytes. On desktop, Ownsync checks the components of a vault file’s path for links and special files. Before replacing a closed note it compares the disk text with Obsidian’s copy. On drives that supply a usable file identity, it compares and updates existing attachments through the same open file handle.
+
+When moving a 0.2.6 vault on desktop, you choose a backup folder outside the vault. Ownsync checks the destination and its free space, creates a backup there, then reads back the inventory and verifies file hashes. When you resume, it can reopen the original backup and replace its own incomplete or superseded copies. The backup can include readable notes, attachments, unsaved edits, deleted text and available history. Vault files above the device’s opening allowance stay in the vault and are listed in the inventory. On mobile the move uses a hidden folder inside the vault. Verified backups survive Leave. Keep them somewhere private.
+
+On a removed desktop device, **Save unsent notes** also uses an outside folder you select. Ownsync writes plain Markdown recovery files there and checks their contents before reporting success.
 
 On Leave, Ownsync forgets the installed keys and can retain a limited authentication proof in secret storage until it reconnects (so it can mark that installation as having left). Leave does not rotate the vault key. Remove the device from another device if you need to revoke access. See [Updating](updating.md#leave-before-or-after-the-move) for the old data that Leave can erase.
 
@@ -56,7 +60,7 @@ On Leave, Ownsync forgets the installed keys and can retain a limited authentica
 - **Updates:** your Worker runs code I publish. Its updater installs only releases signed with my own release key, which never leaves my laptop, and only 3 days after it first sees one. You can turn it off ([updating](updating.md)).
 - **Plugin updates** come from Obsidian, which downloads them from this project's GitHub releases without checking a signature. So the plugin is only as safe as my GitHub account. Each release carries a build attestation, so you can check its files were built by GitHub from the signed release tag: `gh attestation verify main.js -R humanglitch191/ownsync`.
 - **Network:** the plugin connects only to your Worker.
-- **Your vault:** to sync it, the plugin lists and reads every file in it (except Obsidian's settings folder), and writes what arrives from your other devices.
+- **Your vault:** the plugin lists and reads visible vault files and writes changes from your other devices. Sync excludes hidden paths and Obsidian’s settings folder.
 - **Clipboard:** written only when you press a Copy button (a pairing link, a code, diagnostics); never read.
 - **No telemetry, no ads, no payments.** Open source, MIT.
 

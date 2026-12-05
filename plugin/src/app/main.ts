@@ -232,38 +232,53 @@ export default class OwnsyncPlugin extends Plugin {
     }
     private screens?:SessionScreens;
     private banners?:ClashBanners;
-    private taking?:Promise<void>;
+    private snapshotSchedule?: {session:Session; completedDay?:number; taking?:Promise<void>};
     private snapshotDue(){
         const s=this.session;
-        if(!s||this.status!=='synced'||!this.snapshotsOn()||this.taking)return;
-        const day=dayOf(Date.now()),key='ownsync-snapshot-day-'+hex(s.keys.vaultId)+'-'+hex(s.keys.me.id);
-        if(Number(window.localStorage.getItem(key))>=day)return;
-        this.taking=(async()=>{
+        if(!s||this.status!=='synced'||!this.snapshotsOn())return;
+        const day=dayOf(Date.now());
+        const schedule=this.snapshotSchedule?.session===s
+            ? this.snapshotSchedule
+            : (this.snapshotSchedule={session:s});
+        if(schedule.taking||schedule.completedDay===day)return;
+        const active=()=>this.session===s&&this.status==='synced'&&this.snapshotsOn();
+        const complete=async()=>{
+            if(this.session!==s)return;
+            await s.client.snapshotDayDone(day);
+            schedule.completedDay=day;
+        };
+        // Install the guard before the client can reenter through a change notification.
+        schedule.taking=Promise.resolve().then(async()=>{
+            if(!active())return;
             await s.client.settled();
-            if(this.session!==s || this.status!=='synced')return;
-            // A previous full pass recorded the day as done, here or on another device: no listing needed.
-            if(await s.client.snapshotDayCached(day)){window.localStorage.setItem(key,String(day));return}
+            if(!active())return;
+            // A previous session may have completed the day for this device.
+            if(await s.client.snapshotDayCached(day)){schedule.completedDay=day;return}
+            if(!active())return;
             const snapshots=await s.client.snapshots(),refs:{item:string;rev:number}[]=[],names:string[]=[];
+            if(!active())return;
             if(!snapshots.some(m=>dayOf(m.at)===day)){
                 for(const item of (await s.ids()).sort()){
+                    if(!active())return;
                     const {state,missing}=await s.review(item);
                     if(missing||state.placement||state.intent&&!state.intent.installed||state.attempts?.length)return;
                     if(state.base.path&&!state.base.deleted&&state.base.rev){refs.push({item,rev:state.base.rev});names.push(state.base.path)}
                 }
-                if(!refs.length||this.session!==s)return;
+                if(!refs.length||!active())return;
                 try{await s.client.snapshotPut(refs,names)}
                 catch(e){
                     // The Worker already holds today's snapshot: the listing was stale, and the day is done either way.
                     if(!(e instanceof Error && e.message==="Worker refused: day"))throw e;
-                    window.localStorage.setItem(key,String(day));await s.client.snapshotDayDone(day);return
+                    await complete();return
                 }
             }
-            if(this.session!==s)return;
-            for(const m of snapshotsToPrune(snapshots.map(m=>({id:m.id,day:dayOf(m.at),size:0,complete:true})),day))
+            if(!active())return;
+            for(const m of snapshotsToPrune(snapshots.map(m=>({id:m.id,day:dayOf(m.at),size:0,complete:true})),day)){
+                if(!active())return;
                 await s.client.snapshotDelete(m.id);
-            window.localStorage.setItem(key,String(day));
-            await s.client.snapshotDayDone(day);
-        })().catch(e=>{if(this.session===s)this.problem('taking a snapshot',e)}).finally(()=>this.taking=undefined);
+            }
+            await complete();
+        }).catch(e=>{if(this.session===s)this.problem('taking a snapshot',e)}).finally(()=>schedule.taking=undefined);
     }
     openDeleted(){return this.screens?this.screens.recovery('deleted'):this.showLocalHistory()}
     openSnapshotsModal(){return this.screens?this.screens.recovery('snapshots'):say('Set up Ownsync to view vault snapshots.')}
@@ -437,6 +452,7 @@ export default class OwnsyncPlugin extends Plugin {
 		this.sentNames = "";
 		this.namesRead = undefined;
 		this.session = session;
+		this.snapshotSchedule = undefined;
 		session?.keys.addEventListener("membership", this.refreshSettingsDefinitions);
 		this.refreshSettingsDefinitions();
 	}
@@ -803,8 +819,6 @@ export default class OwnsyncPlugin extends Plugin {
                 if(legacy==='other')say(OTHER_IDENTITY);
                 await IdbStore.erase(prefix+'-typing');
                 await IdbStore.erase(prefix);
-                // This key requires the device ID; clear it while the identity is still available.
-                window.localStorage.removeItem('ownsync-snapshot-day-'+hex(keys.vaultId)+'-'+hex(keys.me.id));
             }
             // Keep the engine identity until the ring is gone so a preserved legacy identity
             // cannot make an interrupted Leave look like a move that still has its key.

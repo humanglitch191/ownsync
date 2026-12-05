@@ -36,7 +36,8 @@ To add your phone, scan the QR code under Settings → Ownsync → Add a device.
 
 - Working with someone else? They can join your vault as a device. They then see and edit every note, and their edits show up live like yours.
 - It needs a free Cloudflare account, and the free plan is plenty for one person's notes. For more, Workers Paid is $5 a month. [Cost and limits](https://ownsync.dev/docs/cost-and-limits/).
-- The plugin only talks to your Worker. It reads every file in your vault to sync it, and uses the clipboard only when you press Copy. No telemetry, no ads.
+- The plugin connects to your Worker for setup, pairing and encrypted sync. It reads and writes visible vault files and skips hidden paths and Obsidian’s settings folder. It uses the clipboard only when you press Copy. No telemetry, no ads.
+- On desktop, Ownsync uses direct filesystem access to check file types and protect writes against a changed file. When you move a 0.2.6 vault or save unsent notes from a removed device, you choose a folder **outside the vault**. Ownsync writes and verifies readable recovery copies there and can reopen a backup to finish an interrupted move. Keep the copies somewhere private. On mobile, move backups stay in a hidden folder inside the vault.
 - Your Worker sees when your devices connect and how much is stored, never what you wrote. [What it can and can't see](https://ownsync.dev/docs/security/).
 - I built Ownsync with AI. The calls on what it should be, and how it keeps notes safe, were mine. [How it was built](https://ownsync.dev/docs/how-it-was-built/).
 

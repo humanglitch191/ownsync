@@ -1,5 +1,5 @@
 import esbuild from "esbuild";
-import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { builtinModules } from "node:module";
 
 // Obsidian provides these at runtime; bundling a second copy of CodeMirror breaks the editor.
@@ -14,17 +14,11 @@ const moveReader = {
     name: "move-reader",
     setup(build) {
         build.onResolve({filter: /^ownsync:move-reader$/}, () => ({path: "reader", namespace: "ownsync"}));
-        build.onLoad({filter: /^reader$/, namespace: "ownsync"}, async () => {
-            const reader = await esbuild.build({entryPoints:["src/import/obsidianMove.ts"], bundle:true,
-                format:"iife", globalName:"moveReader", target:"es2018", external, minify:true, write:false, metafile:true});
-            // The bundled IIFE is embedded as a JSON string and compiled by new Function on first call,
-            // so no device parses the legacy move reader at startup — only a legacy 0.2.6 vault entry does.
-            // The module's require is passed in as a parameter: the reader's CJS shim then resolves
-            // "obsidian" on every host, whether or not it exposes a global require.
-            return {contents:"export function loadMoveReader(){const src=" + JSON.stringify(reader.outputFiles[0].text)
-                + ";return new Function('require', src + ';return moveReader;')(require);}",
-                watchFiles:Object.keys(reader.metafile.inputs).map(p=>resolve(p))};
-        });
+        // esbuild tracks this dependency and emits a deferred initializer in the same CJS bundle.
+        build.onLoad({filter: /^reader$/, namespace: "ownsync"}, () => ({
+            contents: 'export function loadMoveReader() { return require("./src/import/obsidianMove.ts"); }',
+            resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+        }));
     }
 };
 const options = { plugins:[moveReader], entryPoints: ["src/app/main.ts"], define, outfile: "main.js", bundle: true, format: "cjs", target: "es2018", external, logLevel: "info", minify: true };
