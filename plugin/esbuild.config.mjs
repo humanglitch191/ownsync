@@ -1,4 +1,6 @@
 import esbuild from "esbuild";
+import { readFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { builtinModules } from "node:module";
 
@@ -19,6 +21,13 @@ const moveReader = {
             contents: 'export function loadMoveReader() { return require("./src/import/obsidianMove.ts"); }',
             resolveDir: fileURLToPath(new URL(".", import.meta.url)),
         }));
+        // Use lib0's in-memory storage for the legacy reader, even in a browser.
+        build.onLoad({filter: /[\\/]node_modules[\\/]lib0[\\/]storage\.js$/, namespace: "file"}, async ({path}) => {
+            const {code} = await esbuild.transform(await readFile(path, "utf8"), {
+                define: { localStorage: "undefined" },
+            });
+            return {contents: code, resolveDir: dirname(path), watchFiles: [path]};
+        });
     }
 };
 const options = { plugins:[moveReader], entryPoints: ["src/app/main.ts"], define, outfile: "main.js", bundle: true, format: "cjs", target: "es2018", external, logLevel: "info", minify: true };
