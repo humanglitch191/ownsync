@@ -67,7 +67,7 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
                 catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e}
             },
             mkdir:p=>fs.mkdir(p,{mode:0o700}),rename:(a,b)=>fs.rename(a,b),remove:p=>fs.rm(p,{recursive:true}),
-            directory:p=>desktopBackupDirectory(fs,path,p),output:(p,publish)=>output(p,publish,async()=>p),
+            directory:p=>desktopBackupDirectory(fs,path,p),output:(p,publish)=>output(p,publish,()=>fs.rm(p,{recursive:true})),
         },available),
         async begin(){
             const container=await fs.mkdtemp(path.join(outside,'Ownsync backup ')),root=path.join(container,'unverified');

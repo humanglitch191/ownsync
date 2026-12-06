@@ -194,6 +194,8 @@ test('one backup survives retries, a short replacement and both rename crash win
         return {...output,write:async(p,b)=>output.write(p,b.subarray(0,1))};
     }});
     assert.equal(failed.state,'not verified');assert.equal(await fs.readFile(path.join(first.location,'files/Plan.md'),'utf8'),'Plan');
+    assert.equal(failed.partial,undefined);
+    await assert.rejects(fs.stat(partial),{code:'ENOENT'});
     await fs.rename(first.location,previous);
     const resumed=await writeReturningBackup(source,await scope());assert.equal(resumed.state,'verified');
     assert.equal(await fs.readFile(path.join(first.location,'files/Plan.md'),'utf8'),'a newer edit');

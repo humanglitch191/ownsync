@@ -7,14 +7,15 @@ type Adapter=Pick<DataAdapter,'exists'|'mkdir'|'list'|'readBinary'|'write'|'writ
 const rootPattern=/^\.ownsync-backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-[a-f0-9]{64}(?:\/delta)?)?\/(verified|unverified)$/;
 const full=()=>Object.assign(Error('The backup could not be written on this device.'),{code:'ENOSPC'});
 
-function backupWriteError(relative:string,path:string,error:unknown){
+function backupError(action:string,error:unknown,...paths:string[]){
     const details=error && typeof error==='object'?error:{};
     if(('code' in details && (details.code==='ENOSPC' || details.code==='EDQUOT')) ||
         ('name' in details && details.name==='QuotaExceededError'))return full();
     const message='message' in details?String(details.message):String(error);
-    const detail=message.split(path).join(' ').split(relative).join(' ');
+    const detail=paths.reduce((text,path)=>text.split(path).join(' '),message);
     if(/\bENOSPC\b|\bEDQUOT\b|no space left on device|not enough space|disk quota exceeded|QuotaExceededError/i.test(detail))return full();
-    return Object.assign(Error('Could not write '+relative+' to the backup on this device: '+message),{cause:error});
+    const wrapped=Object.assign(Error(action+' on this device: '+message),{cause:error});
+    return /\bFILE_NOTCREATED\b|Unable to create directory/i.test(detail)?Object.assign(wrapped,{code:'EMAYBESPACE'}):wrapped;
 }
 
 export function mobileBackupDirectory(adapter:Adapter,root:string):BackupDirectory {
@@ -45,8 +46,12 @@ export function mobileBackupMessage(location:string){
 }
 export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):BackupDestination{
     const available=async()=>Number.MAX_SAFE_INTEGER;
-    function output(root:string,publish:()=>Promise<string>){
+    const mkdir=(p:string)=>adapter.mkdir(p).catch((error:unknown)=>{throw backupError('Could not create '+p+' for the backup',error,p)});
+    const rename=(a:string,b:string)=>adapter.rename(a,b).catch((error:unknown)=>{throw backupError('Could not rename '+a+' to '+b+' for the backup',error,a,b)});
+    const remove=(p:string)=>adapter.rmdir(p,true).catch((error:unknown)=>{throw backupError('Could not remove '+p+' for the backup',error,p)});
+    function output(root:string,publish:()=>Promise<string>,discardPath=root){
         const folders=new Set([root]);
+        let published=false;
         return {
             ...mobileBackupDirectory(adapter,root),location:root,
             async write(relative:string,bytes:Uint8Array){
@@ -73,28 +78,47 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                         if(saved.length!==bytes.length || !saved.every((byte,index)=>byte===bytes[index]))
                             throw Error('Saved contents do not match the original.');
                     }
-                }catch(error){throw backupWriteError(relative,target,error)}
+                }catch(error){throw backupError('Could not write '+relative+' to the backup',error,target,relative)}
             },
-            async publish(){const location=await publish();verified?.(location);return location},
-            discard:async()=>root,
+            async publish(){
+                const location=await publish();
+                published=true;
+                verified?.(location);
+                return location;
+            },
+            async discard(){
+                if(published)return;
+                try{await remove(discardPath)}catch{return root}
+            },
         };
     }
     return {
-        forMove:(key,delta)=>moveFolder(key,delta,'.ownsync-backup-',{
-            containers:async()=>(await adapter.list('/')).folders,
-            createContainer:async p=>{await adapter.mkdir(p);return p},exists:p=>adapter.exists(p),
-            mkdir:p=>adapter.mkdir(p),rename:(a,b)=>adapter.rename(a,b),remove:p=>adapter.rmdir(p,true),
-            directory:p=>mobileBackupDirectory(adapter,p),output,
-        },available),
+        async forMove(key,delta){
+            try{
+                return await moveFolder(key,delta,'.ownsync-backup-',{
+                    containers:async()=>(await adapter.list('/')).folders,
+                    createContainer:async p=>{await mkdir(p);return p},exists:p=>adapter.exists(p),
+                    mkdir,rename,remove,directory:p=>mobileBackupDirectory(adapter,p),output,
+                },available);
+            }catch(error){
+                if(!(error instanceof Error) || !('code' in error) ||
+                    (error.code!=='ENOSPC' && error.code!=='EMAYBESPACE'))throw error;
+                // Let the writer count the required bytes even if folder setup failed.
+                return {available,async begin(){throw error}};
+            }
+        },
         // DataAdapter has no capacity query. The writer counts the complete requirement on refusal.
         available,
         async begin(){
             const container='.ownsync-backup-'+new Date().toISOString().replace(/[:.]/g,'-');
             if(await adapter.exists(container))throw Error('A backup already exists at '+container+'.');
             const root=container+'/unverified',location=container+'/verified';
-            try{await adapter.mkdir(container)}catch(error){throw backupWriteError(container,container,error)}
-            try{await adapter.mkdir(root)}catch(error){throw backupWriteError('unverified',root,error)}
-            return output(root,async()=>{await adapter.rename(root,location);return location});
+            await mkdir(container);
+            try{await mkdir(root)}catch(error){
+                try{await remove(container)}catch{throw Object.assign(error as Error,{partial:container})}
+                throw error;
+            }
+            return output(root,async()=>{await rename(root,location);return location},container);
         },
     };
 }

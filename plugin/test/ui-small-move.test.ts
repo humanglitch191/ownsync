@@ -11,7 +11,7 @@ const {MoveHttpError}=jiti('../src/import/move.ts') as typeof import('../src/imp
 const {ListModal}=jiti('../src/ui/listModal.ts') as typeof import('../src/ui/listModal');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
-test('Move displays typed refusals and keeps local backup and retry independent',async t=>{
+test('Move displays typed refusals and clears stale results when either action starts',async t=>{
     let content:FakeEl|undefined;
     const open=ListModal.prototype.onOpen;
     t.mock.method(ListModal.prototype,'onOpen',function(this:InstanceType<typeof ListModal>){
@@ -21,6 +21,8 @@ test('Move displays typed refusals and keeps local backup and retry independent'
     const signal=new AbortController();
     t.after(()=>signal.abort());
     let attempts=0,backups=0,completed=false;
+    let resumeBackup!:()=>void;
+    const blockedBackup=new Promise<void>(resolve=>{resumeBackup=resolve});
     const result=moveScreen({} as never,'Move explanation.',async folder=>{
         assert.equal(folder,null);
         if(++attempts===1)throw new MoveHttpError(401,'Unauthorized');
@@ -28,7 +30,10 @@ test('Move displays typed refusals and keeps local backup and retry independent'
         return 'Vault moved.';
     },signal.signal,async folder=>{
         assert.equal(folder,null);
-        if(++backups===1)throw Error('Backup folder is full.');
+        if(++backups===1){
+            await blockedBackup;
+            throw Error('Backup folder is full.');
+        }
         return 'Local backup saved.';
     });
     void result.then(()=>{completed=true});
@@ -43,14 +48,18 @@ test('Move displays typed refusals and keeps local backup and retry independent'
 
     await press('Move this vault');
     assert.match(detail()!,/HTTP 401.*Ownsync setup in place.*Back up local work.*Retry Move.*still listed there/);
+    const base='Move explanation. Changes made on this device will sync after the move.';
     await press('Back up local work');
-    assert.match(detail()!,/HTTP 401.*Backup folder is full/);
+    assert.equal(detail(),base);
+    resumeBackup();
+    await tick();
+    assert.equal(detail(),base+' Backup folder is full.');
     await press('Back up local work');
-    assert.match(detail()!,/HTTP 401.*Local backup saved/);
+    assert.equal(detail(),base+' Local backup saved.');
     assert.equal(completed,false);
     assert.equal(attempts,1);
     await press('Move this vault');
-    assert.equal(detail(),'Move already in progress. Local backup saved.');
+    assert.equal(detail(),'Move already in progress.');
     await press('Move this vault');
     assert.equal(await result,true);
 });

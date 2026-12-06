@@ -94,6 +94,10 @@ function outOfSpace(error: unknown) {
         'name' in error && error.name === 'QuotaExceededError');
 }
 
+function possiblyOutOfSpace(error: unknown) {
+    return !!error && typeof error === 'object' && 'code' in error && error.code === 'EMAYBESPACE';
+}
+
 export async function writeBackup(capture: (includeWorker: boolean) => AsyncIterable<BackupFile>, destination: BackupDestination, scope: Scope = 'full'): Promise<BackupResult> {
     let output: Awaited<ReturnType<BackupDestination['begin']>> | undefined;
     let required: number | undefined;
@@ -103,7 +107,8 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
         const existing=destination.existing;
         const previous=existing && await openBackup(existing.directory);
         const deferred:RecordInfo[]=[];
-        let noRoom = false, written = 0;
+        let spaceFailure: Error | undefined;
+        let written = 0;
         async function begin(){
             if(!output){
                 output=await destination.begin();
@@ -111,19 +116,24 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
             }
             return output;
         }
+        async function write(path: string, bytes: Uint8Array) {
+            try { await (await begin()).write(path, bytes); }
+            catch (error) {
+                const possible = possiblyOutOfSpace(error);
+                if (!possible && !outOfSpace(error)) throw error;
+                if (error instanceof Error) spaceFailure = error;
+                else {
+                    const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error);
+                    spaceFailure = Object.assign(Error(message), { code: possible ? 'EMAYBESPACE' : 'ENOSPC', cause: error });
+                }
+            }
+        }
         const expected = await scan(() => capture(true), async (file, row) => {
             written += row.size;
             if(previous && !output && previous.inventory[file.source]?.get(row.path)===row.hash){
                 deferred.push(row);return;
             }
-            if (written > available) noRoom = true;
-            if (noRoom) return;
-            try {
-                await (await begin()).write(row.path, file.bytes);
-            } catch (error) {
-                if (!outOfSpace(error)) throw error;
-                noRoom = true;
-            }
+            if (!spaceFailure && written <= available) await write(row.path, file.bytes);
         });
         // A mover retry after journal clearance can request a private-only backup.
         // Carry forward the already verified Worker history and attachment bodies.
@@ -132,21 +142,22 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
                 const source=row.path.split('/')[0] as Source;
                 if(expected.inventory[source].has(row.path))continue;
                 add(expected.inventory,expected.files,row);written+=row.size;
-                if(output && !noRoom)await output.write(row.path,await previous.read(row.path));
+                if(output && !spaceFailure && written<=available)await write(row.path,await previous.read(row.path));
             }
         }
         const backupScope = previous?.scope === 'full' ? 'full' : scope;
-        const unchanged=previous && existing && !output && !noRoom && previous.scope===backupScope &&
+        const unchanged=previous && existing && !output && !spaceFailure && written<=available && previous.scope===backupScope &&
             previous.files.length===expected.files.length;
         const listing = encode.encode(JSON.stringify({ format: 'ownsync-0.2.6', scope: backupScope, files: expected.files }));
         required = written + listing.length;
-        // Finish counting after an ENOSPC without retaining or reading the remote files again.
+        // Finish counting after a storage error without retaining or reading the remote files again.
         if(unchanged){
             const current=await scan(()=>capture(false));
             if(checkCollection(expected.local,current.inventory,0,0).state!=='verified')throw Error('Backup inventory changed during verification');
             return {state:'verified',location:existing.location,required};
         }
-        if (noRoom || required > available) throw Object.assign(Error('Backup destination is full'), { code: 'ENOSPC' });
+        if (spaceFailure) throw spaceFailure;
+        if (required > available) throw Object.assign(Error('Backup destination is full'), { code: 'ENOSPC' });
         output = await begin();
         await output.write(manifest, listing);
         const reopened = await openBackup(output);
@@ -156,13 +167,19 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
             await digest(await output.read(manifest)) !== await digest(listing)) throw Error('Backup inventory changed during verification');
         return { state: 'verified', location: await output.publish(), required };
     } catch (error) {
-        let partial: string | undefined;
+        let partial = error && typeof error === 'object' && 'partial' in error && typeof error.partial === 'string'
+            ? error.partial : undefined;
         if (output) try { partial = (await output.discard()) || undefined; } catch { partial = output.location }
         const noRoom = outOfSpace(error);
         const needsAnotherDevice = noRoom && scope === 'full';
         let reason = error instanceof Error ? error.message : String(error);
-        if (noRoom) {
-            const size = required === undefined ? undefined : (required / 1_000_000).toFixed(1) + ' MB (' + required + ' bytes)';
+        const size = required === undefined ? undefined : (required / 1_000_000).toFixed(1) + ' MB (' + required + ' bytes)';
+        if (possiblyOutOfSpace(error)) {
+            if (!/[.!?]$/.test(reason)) reason += '.';
+            reason += ' This can mean the device is low on storage' + (size ? ': the backup needs about ' + size : '') +
+                '. Free up space and try again. If it still fails, report this message.';
+            if (scope === 'full') reason += ' You can also start the move from a computer.';
+        } else if (noRoom) {
             if (scope === 'returning device') {
                 reason = 'This device ran out of space for the backup. Free up ' + (size ? 'about ' + size : 'space') +
                     ' on this device and try again. Your unsent edits are only on this device, so keep it.';

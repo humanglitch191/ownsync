@@ -36,7 +36,7 @@ async function setup(t:TestContext){
         write:(p:string,text:string)=>fs.writeFile(absolute(p),text),
         writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(absolute(p),new Uint8Array(bytes)),
         rename:(from:string,to:string)=>fs.rename(absolute(from),absolute(to)),
-        rmdir:(p:string)=>fs.rmdir(absolute(p)),
+        rmdir:(p:string,recursive?:boolean)=>fs.rm(absolute(p),{recursive}),
     };
     const capture=(bytes:Uint8Array)=>async function*():AsyncIterable<BackupFile>{
         yield {source:'files',path:'Notes/Plan.md',bytes};
@@ -196,4 +196,90 @@ test('mobile backup writes an empty file as text and verifies it',async t=>{
     assert.deepEqual(writes,[result.location.replace(/\/verified$/,'/unverified')+'/'+file]);
     const backup=await openBackup(mobileBackupDirectory(adapter,result.location));
     assert.equal((await backup.read(file)).length,0);
+});
+
+for(const scope of ['returning device','full'] as const){
+    test('mobile FILE_NOTCREATED reports possible storage pressure for '+scope,async t=>{
+        const {adapter}=await setup(t);
+        let writes=0;
+        adapter.writeBinary=async()=>{writes++;throw Error('FILE_NOTCREATED')};
+        const result=await writeBackup(async function*(){
+            yield {source:'files',path:'Attachments/Photo.png',bytes:content};
+            yield {source:'files',path:'Later.bin',bytes:new Uint8Array(3_000_000)};
+        },mobileBackup(adapter),scope);
+        assert.equal(result.state,'not verified');
+        assert.ok(result.required && result.required>3_000_000);
+        assert.equal(writes,1);
+        assert.equal(result.needsAnotherDevice,false);
+        assert.equal(result.reason,'Could not write files/Attachments/Photo.png to the backup on this device: FILE_NOTCREATED.'+
+            ' This can mean the device is low on storage: the backup needs about 3.0 MB ('+result.required+' bytes).'+
+            ' Free up space and try again. If it still fails, report this message.'+
+            (scope==='full'?' You can also start the move from a computer.':''));
+        assert.equal(result.partial,undefined);
+        assert.deepEqual((await adapter.list('/')).folders,[]);
+    });
+}
+
+for(const phase of ['container','delta','unverified'] as const){
+    test('mobile Move counts the backup after mkdir fails for '+phase,async t=>{
+        const {adapter,capture}=await setup(t);
+        const mkdir=adapter.mkdir;
+        let failedFolder='';
+        adapter.mkdir=async p=>{
+            if(phase==='container' || p.endsWith('/'+phase)){
+                failedFolder=p;
+                throw Error('Unable to create directory, unknown reason');
+            }
+            await mkdir(p);
+        };
+        const destination=await mobileBackup(adapter).forMove!('c'.repeat(64),phase==='delta');
+        const result=await writeBackup(capture(content),destination,'full');
+        assert.equal(result.state,'not verified');
+        assert.ok(failedFolder && result.required && result.required>content.length);
+        assert.equal(result.needsAnotherDevice,false);
+        assert.equal(result.reason,'Could not create '+failedFolder+' for the backup on this device: Unable to create directory, unknown reason.'+
+            ' This can mean the device is low on storage: the backup needs about 0.0 MB ('+result.required+' bytes).'+
+            ' Free up space and try again. If it still fails, report this message. You can also start the move from a computer.');
+    });
+}
+
+test('local backup removes its container if unverified mkdir fails',async t=>{
+    const {adapter,run}=await setup(t);
+    const mkdir=adapter.mkdir;
+    adapter.mkdir=async p=>{
+        if(p.endsWith('/unverified'))throw Error('Unable to create directory, unknown reason');
+        await mkdir(p);
+    };
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(result.partial,undefined);
+    assert.deepEqual((await adapter.list('/')).folders,[]);
+});
+
+test('discarding a populated mobile Move output leaves verified and previous intact',async t=>{
+    const {adapter}=await setup(t);
+    const destination=await mobileBackup(adapter).forMove!('d'.repeat(64),true);
+    const output=await destination.begin();
+    const root=path.posix.dirname(output.location);
+    for(const name of ['verified','previous']){
+        await adapter.mkdir(root+'/'+name);
+        await adapter.write(root+'/'+name+'/kept.md',name);
+    }
+    await output.write(file,content);
+    assert.equal(await output.discard(),undefined);
+    assert.equal(await adapter.exists(output.location),false);
+    for(const name of ['verified','previous']){
+        assert.equal(new TextDecoder().decode(await adapter.readBinary(root+'/'+name+'/kept.md')),name);
+    }
+});
+
+test('failed mobile cleanup reports the unverified location and preserves the write error',async t=>{
+    const {adapter,run}=await setup(t);
+    adapter.writeBinary=async()=>{throw Error('FILE_NOTCREATED')};
+    adapter.rmdir=async()=>{throw Error('Permission denied')};
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.match(result.reason,/FILE_NOTCREATED\. This can mean the device is low on storage/);
+    assert.ok(result.partial && result.partial.endsWith('/unverified'));
+    assert.ok(await adapter.exists(result.partial));
 });

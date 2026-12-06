@@ -85,7 +85,7 @@ async function setup(t:TestContext, vaultId:string, incomplete=false){
         write:(p:string,text:string)=>fs.writeFile(path.join(root,p),text),
         writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(path.join(root,p),new Uint8Array(bytes)),
         rename:(from:string,to:string)=>fs.rename(path.join(root,from),path.join(root,to)),
-        rmdir:(p:string)=>fs.rmdir(path.join(root,p)),
+        rmdir:(p:string,recursive?:boolean)=>fs.rm(path.join(root,p),{recursive}),
     };
     const files=new Map(await Promise.all(['Plan.md','Big.bin'].map(async p=>[p,{path:p,stat:await adapter.stat(p)}] as const)));
     const view=new obsidian.MarkdownView(files.get('Plan.md'),{lineCount:()=>1,getLine:()=>'unsaved',getValue:()=>'unsaved'});
@@ -151,9 +151,6 @@ test('cancelling during the source verification pass prevents publication',async
     }),{name:'AbortError'});
     assert.equal(scratchReads,2);
     const containers=(await adapter.list('/')).folders.filter(p=>p.startsWith('.ownsync-backup-'));
-    assert.equal(containers.length,1);
-    const [container]=containers;
-    assert.ok(container);
-    assert.deepEqual((await adapter.list(container)).folders,[container+'/unverified']);
+    assert.deepEqual(containers,[]);
     assert.ok(!notices.some(message=>message.includes('Your verified backup')));
 });
