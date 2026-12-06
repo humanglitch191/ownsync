@@ -36,11 +36,12 @@ export class LocalItem<B extends Header, C> {
     /** Open with the actual disk contents before scheduling any sync passes.
      * The host serializes its disk observations and supplies the same sample
      * generation it would use for an ordinary guarded projection. */
-    static async open<B extends Header,C>(db: ClientDatabase, parts: Parts<B,C>, disk: C | undefined, join?:()=>{base:B;disk:C}|undefined) {
+    // observedPath: the path `disk` was read from. Without it no empty file is taken as our own failed write.
+    static async open<B extends Header,C>(db: ClientDatabase, parts: Parts<B,C>, disk: C | undefined, join?:()=>{base:B;disk:C}|undefined, observedPath?: string | null) {
         const item = new LocalItem(db,parts);
         const observation = structuredClone(disk);
         let adopted:{base:B;disk:C}|undefined;
-        await item.turn(core=>core.startup(adopted?.disk??observation),true,()=> (adopted=join?.())?.base);
+        await item.turn(core=>adopted ? core.startup(adopted.disk,undefined) : core.startup(observation,observedPath),true,()=> (adopted=join?.())?.base);
         return item;
     }
 

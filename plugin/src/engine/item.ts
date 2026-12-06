@@ -92,16 +92,17 @@ export function storedPath<B extends Header,C>(state:State<B,C>):string|null {
     if(state.intent && !state.intent.installed)return state.previousPath??null;
     return state.base.deleted?null:state.base.path;
 }
-// The one test for the record that an empty file is our own failed write. It names the exact
-// item lifetime, pending operation and path, and holds only while the saved state still has that
-// pending write and no local placement (rename, move, delete or revival). It returns the path it
-// covers, or undefined. Startup and the host's reopen both decide by it, never by the raw field.
-export function emptiedWrite<B extends Header,C>(s: Readonly<State<B,C>>): string | undefined {
+// The one test for "the empty file read at observedPath is our own failed write". The record names
+// the exact item lifetime, pending operation and path. It holds only while the saved state still
+// has that pending write and no local placement (rename, move, delete or revival), and only for
+// bytes read from that very path. Startup and the host's reopen both decide by it, never by the
+// raw field, and always with the path the judged bytes came from.
+export function emptiedWrite<B extends Header,C>(s: Readonly<State<B,C>>, observedPath: string | null | undefined): boolean {
     const q = s.intent, e = q?.emptied;
-    if (!q || !e || typeof e !== 'object' || q.installed || q.base.deleted || s.base.deleted || s.placement) return;
-    if (e.item !== s.base.item || e.incarnation !== s.base.incarnation || e.op !== s.base.op || e.op !== q.base.op ||
-        q.base.item !== s.base.item || q.base.incarnation !== s.base.incarnation || e.path !== q.base.path) return;
-    return e.path;
+    if (typeof observedPath !== 'string' || !q || !e || typeof e !== 'object' || q.installed || q.base.deleted || s.base.deleted || s.placement)
+        return false;
+    return e.item === s.base.item && e.incarnation === s.base.incarnation && e.op === s.base.op && e.op === q.base.op &&
+        q.base.item === s.base.item && q.base.incarnation === s.base.incarnation && e.path === q.base.path && e.path === observedPath;
 }
 export interface Store<B extends Header, C> {
     read(): Readonly<State<B, C>>;
@@ -175,7 +176,8 @@ export class Item<B extends Header, C> {
         this.session.generation = generation;
         s.mine = value;
     }
-    startup(file: C | undefined) {
+    // observedPath: the path `file` was read from. Without it, no empty file is ever taken as our own failed write.
+    startup(file: C | undefined, observedPath?: string | null) {
         const sample = this.adapter.sample();
         this.store.transaction(s => {
             const base = this.link.open(s.base), disk = s.disk ?? base, mine = s.mine ?? base;
@@ -217,9 +219,12 @@ export class Item<B extends Header, C> {
             // recorded that its own read-back saw that, is the empty file its failure. Any other
             // empty file may be an edit and is kept below like one.
             const q = s.intent, empty = this.adapter.empty;
-            const failedWrite = !!q && emptiedWrite(s) !== undefined && empty !== undefined &&
+            const failedWrite = !!q && emptiedWrite(s, observedPath) && empty !== undefined &&
                 this.equal(file, empty) && !this.equal(q.target, empty);
-            if (!failedWrite && !this.equal(file, disk) && !this.equal(file, mine)) {
+            // While a record exists, the recorded disk value may describe the failed write's file, not
+            // this one. Unless this observation is that write's own path, judge it against `mine` only.
+            const diskApplies = q?.emptied === undefined || failedWrite;
+            if (!failedWrite && (!diskApplies || !this.equal(file, disk)) && !this.equal(file, mine)) {
                 if (s.dirty) s.pins.push(this.draft(s, file));
                 else target = file;
             }
@@ -247,7 +252,7 @@ export class Item<B extends Header, C> {
         const sample=this.adapter.sample();
         // An editor is open on a file whose disk changed: never our failed write.
         this.store.transaction(s=>{this.forgetEmptied(s);this.remember(s,this.current(s,sample))});
-        this.startup(value);
+        this.startup(value, undefined); // outsideSave has ended any record already.
     }
     diskSaved(value: C, savedGeneration?: number) {
         const sample = this.adapter.sample();

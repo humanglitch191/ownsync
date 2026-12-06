@@ -158,3 +158,36 @@ test('an observed rename, an independent empty file at the old name and a restar
     assert.equal(h.disk.get(h.path)!.byteLength,0);
     assert.equal(h.writes(),0);
 });
+for(const kind of ['note','attachment'] as const)
+test('a failed write recorded at the new name never discards an empty edit read from the old name ('+kind+')',async t=>{
+    const {LocalItem}=jiti('../../src/engine/client/localItem.ts') as typeof import('../../src/engine/client/localItem.ts');
+    const {ClientDatabase}=jiti('../../src/engine/client/database.ts') as typeof import('../../src/engine/client/database.ts');
+    type B=import('../../src/engine/item.ts').Header&{content:string;last?:Record<string,string>};
+    const h=fixture(kind,0),old=kind==='note'?'Old.md':'Old.png';
+    const initialBase:B={vault:'vault',item:'remote',incarnation:'inc',kind,version:1,epoch:0,rev:1,op:'first',path:old,deleted:false,content:'old'};
+    let disk='old',fail=true;
+    const parts={device:'phone',initialBase,merge:(_b:string,m:string)=>({value:m,hunks:[]}),
+        link:{epoch:()=>0,canWrite:()=>true,supports:()=>true,last:(b:B)=>b.last??{},open:(b:B)=>b.content,
+            seal:(head:import('../../src/engine/item.ts').Header,content:string|null,last:Record<string,string>)=>({...head,content:content??'',last})},
+        adapter:{sample:()=>({value:disk,generation:0,diskGeneration:0}),empty:'',alternatePath:()=>'alt',prepare(){},
+            install:(q:{target:string})=>{if(fail){disk='';return 'blocked' as const}disk=q.target;return 'installed' as const}}};
+    const db=new ClientDatabase(crypto.randomUUID());t.after(()=>db.close());
+    let item=await LocalItem.open(db,parts as never,disk,undefined,old);
+    await item.pull({...initialBase,op:'peer',rev:2,path:h.path,content:'incoming text'} as never); // A peer renames Old to New.
+    await item.dispatch(); // Our write at New read back empty every time; the host records it.
+    await item.emptied((await item.state()).intent!);
+    // Crash. New is absent; the user saved an empty file at Old.
+    h.disk.delete(h.path);h.disk.set(old,new ArrayBuffer(0));disk='';
+    const stored=await item.state();
+    const head={...stored.base,content:kind==='note'?'incoming text':h.q.target};
+    const attached=await h.session['attach'](head as never,stored as never);
+    assert.equal(attached.path,old,'reopen falls back to the old name');
+    assert.equal(attached.observedPath,old);
+    item=await LocalItem.open(db,parts as never,attached.disk===undefined?undefined:'',undefined,attached.observedPath);
+    const reopened=await item.state();
+    assert.ok(reopened.pins.some(p=>(p as B).content==='')||reopened.mine===''||reopened.intent?.target==='','the empty edit is kept');
+    fail=false;
+    await item.dispatch();await item.finish();await item.freeze();
+    const put=await item.enqueue();
+    assert.ok(put && ((put.head as B).content==='' || put.keep.some(v=>(v as B).content==='')),'the empty edit goes out, never discarded');
+});

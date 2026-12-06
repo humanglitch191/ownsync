@@ -36,7 +36,7 @@ export interface VaultAdapter {
     committed?(item:string,error?:unknown):void;
     presented?(item:string,local:Local):Promise<void>;
     readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
-    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; observedPath?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
     presenceDetails?(item:string):{name:string;position?:unknown};
@@ -282,7 +282,7 @@ export class VaultClient {
                 this.codec.checkOpened(h);
                 const disk=parts.join();
                 if(disk!==undefined)return {base:h,disk};
-            }).catch(error=>{parts.unbind?.();throw error});
+            },parts.observedPath).catch(error=>{parts.unbind?.();throw error});
             if(parts.path!==undefined)attached?.(parts.path);
             if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
             return local;

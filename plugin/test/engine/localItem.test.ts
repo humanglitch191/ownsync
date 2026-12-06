@@ -581,7 +581,9 @@ function emptyHost(kind:'note'|'attachment'){
     const parts={device:'A',initialBase,link,adapter,merge:kind==='note'?markdownStrategy:keepBoth<string>};
     const db=new ClientDatabase(crypto.randomUUID()),key='item/'+JSON.stringify(['vault','id',initialBase.incarnation]);
     return {io,db,initialBase,writes:()=>writes,disk:()=>disk,save:(value:string)=>{disk=value},type:(value:string)=>{editor=value},
-        open:()=>{editor=undefined;return LocalItem.open(db,parts,disk)},
+        // The host reads the item's file at 'p' unless a test says it read another path.
+        open:()=>{editor=undefined;return LocalItem.open(db,parts,disk,undefined,'p')},
+        openFrom:(observedPath:string|null|undefined)=>{editor=undefined;return LocalItem.open(db,parts,disk,undefined,observedPath)},
         clean:()=>db.update<State<B,string>,void>(key,old=>{const {dirty:_,...rest}=old!;return {put:rest,result:undefined}})};
 }
 const kept=(s:State<B,string>)=>s.pins.some(p=>p.text==='')||s.mine===''||s.intent?.target==='';
@@ -599,7 +601,7 @@ for(const kind of ['note','attachment'] as const)for(const row of ['dirty','clea
         assert.deepEqual(reopened.pins,[]);
         assert.equal(reopened.intent?.target,'Tue at ten.');
         assert.equal(reopened.intent?.sample.value,'');
-        assert.equal(emptiedWrite(reopened),'p'); // The record stays with this operation until install.
+        assert.equal(emptiedWrite(reopened,'p'),true); // The record stays with this operation until install.
         await item.freeze();
         assert.equal(await item.enqueue(),undefined);
         h.io.silentEmpty=false;
@@ -632,7 +634,7 @@ test('an empty-write record from a superseded projection does not cover a later 
     const failed=(await item.state()).intent!;
     await item.pull({...h.initialBase,op:'peer2',rev:3,text:'Wed at ten.'});
     await item.emptied(failed); // A stale report names a projection that no longer exists.
-    assert.equal(emptiedWrite(await item.state()),undefined);
+    assert.equal(emptiedWrite(await item.state(),'p'),false);
     item=await h.open();
     assert.ok((await item.state()).pins.some(p=>p.text===''));
 });
@@ -661,7 +663,7 @@ test('a recorded empty write survives two consecutive restarts before its instal
     for(const restart of [1,2]){
         item=await h.open(); // Each crash comes before any dispatch.
         const state=await item.state();
-        assert.equal(emptiedWrite(state),'p','restart '+restart+' keeps the record that binds the path');
+        assert.equal(emptiedWrite(state,'p'),true,'restart '+restart+' keeps the record that binds the path');
         assert.deepEqual(state.pins,[]);
     }
     h.io.silentEmpty=false;
@@ -679,7 +681,7 @@ test('a non-empty file at reopen ends an empty-write record and is kept as an ed
     h.save('Typed after the failure.');
     item=await h.open();
     const state=await item.state();
-    assert.equal(emptiedWrite(state),undefined);
+    assert.equal(emptiedWrite(state,'p'),false);
     assert.ok(state.pins.some(p=>p.text==='Typed after the failure.'));
     h.save('');item=await h.open(); // A later empty file has no record and is kept too.
     assert.ok((await item.state()).pins.some(p=>p.text===''));
@@ -692,12 +694,12 @@ test('a deliberate empty '+kind+' after an observed recovery ('+seen+') is kept 
     await item.dispatch();
     await item.emptied((await item.state()).intent!);
     item=await h.open(); // The reopen after the recorded failure.
-    assert.equal(emptiedWrite(await item.state()),'p');
+    assert.equal(emptiedWrite(await item.state(),'p'),true);
     h.save('Tue at ten.'); // The file recovers, and Ownsync observes it.
     await item[seen]('Tue at ten.');
     const observed=await item.state();
     assert.equal(observed.disk??observed.base.text,'Tue at ten.');
-    assert.equal(emptiedWrite(observed),undefined,'a non-empty observation ends the record');
+    assert.equal(emptiedWrite(observed,'p'),false,'a non-empty observation ends the record');
     h.save(''); // A deliberate empty edit, then a restart before its save notification.
     item=await h.open();
     assert.ok(kept(await item.state()),'the empty edit is kept as a copy or as the local text');
@@ -715,7 +717,7 @@ async function marked(kind:'note'|'attachment'){
     await item.dispatch();
     await item.emptied((await item.state()).intent!);
     item=await h.open(); // The reopen after the recorded failure.
-    assert.equal(emptiedWrite(await item.state()),'p');
+    assert.equal(emptiedWrite(await item.state(),'p'),true);
     return {h,item};
 }
 type Marked=Awaited<ReturnType<typeof marked>>;
@@ -743,7 +745,7 @@ test('the empty-write record ends on: '+event+' ('+kind+')',async t=>{
     const m=await marked(kind);t.after(()=>m.h.db.close());
     const item=(await act(m))||m.item;
     const state=await item.state();
-    assert.equal(emptiedWrite(state),undefined);
+    assert.equal(emptiedWrite(state,'p'),false);
     assert.equal(state.intent?.emptied,undefined,'the raw record is gone too');
 });
 for(const kind of ['note','attachment'] as const)
@@ -752,16 +754,29 @@ test('the empty-write record survives only evidence that changes nothing ('+kind
     await item.diskSaved(''); // A late notification of our own empty write.
     h.io.result='blocked';await item.dispatch(); // A write that did not run.
     await item.retry(); // A resend without a new place.
-    assert.equal(emptiedWrite(await item.state()),'p');
+    assert.equal(emptiedWrite(await item.state(),'p'),true);
 });
 test('the empty-write record names one item lifetime, operation and path',()=>{
     const intent={sample:{value:'',generation:0,diskGeneration:0},target:'x',installed:false,
         base:{vault:'v',item:'i',incarnation:'n',kind:'note',version:1,epoch:1,rev:2,op:'o',path:'p',deleted:false}};
     const state={base:intent.base,pins:[],writer:'w',intent:{...intent,emptied:{item:'i',incarnation:'n',op:'o',path:'p'}}};
-    assert.equal(emptiedWrite(state),'p');
+    assert.equal(emptiedWrite(state,'p'),true);
     for(const wrong of [{item:'j'},{incarnation:'m'},{op:'q'},{path:'r'}])
-        assert.equal(emptiedWrite({...state,intent:{...state.intent,emptied:{...state.intent.emptied,...wrong}}}),undefined);
-    assert.equal(emptiedWrite({...state,intent:{...state.intent,emptied:'p' as never}}),undefined); // An older string record.
-    assert.equal(emptiedWrite({...state,placement:{id:'x',path:'renamed',deleted:false,shown:''}}),undefined);
-    assert.equal(emptiedWrite({...state,intent:{...state.intent,installed:true}}),undefined);
+        assert.equal(emptiedWrite({...state,intent:{...state.intent,emptied:{...state.intent.emptied,...wrong}}},'p'),false);
+    assert.equal(emptiedWrite({...state,intent:{...state.intent,emptied:'p' as never}},'p'),false); // An older string record.
+    assert.equal(emptiedWrite({...state,placement:{id:'x',path:'renamed',deleted:false,shown:''}},'p'),false);
+    assert.equal(emptiedWrite({...state,intent:{...state.intent,installed:true}},'p'),false);
+});
+for(const kind of ['note','attachment'] as const)
+test('an empty file read from any path but the recorded one is never taken as our failed write ('+kind+')',async t=>{
+    for(const observed of ['elsewhere',null,undefined]){
+        const {h}=await marked(kind);
+        const item=await h.openFrom(observed); // The disk is empty, but the bytes came from another path.
+        const state=await item.state();
+        assert.equal(emptiedWrite(state,'p'),false,'the record ends when another path supplied the bytes');
+        assert.ok(kept(state),'the empty edit is kept as a copy or as the local text ('+observed+')');
+        await h.db.close();
+    }
+    const {h}=await marked(kind);t.after(()=>h.db.close());
+    assert.equal(emptiedWrite(await (await h.openFrom('p')).state(),'p'),true); // The recorded path still holds.
 });

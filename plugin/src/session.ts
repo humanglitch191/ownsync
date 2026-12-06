@@ -260,7 +260,7 @@ export class VaultSession extends Component {
             // A destination holding the target (an install before its report) or, under this projection's
             // record of its own empty read-back, an empty file. Either way only if no other item claims
             // the path, open or durable. Otherwise it stays occupied.
-            if(dest!==undefined && (equal(dest,q.target) || emptiedWrite(stored)===q.base.path && equal(dest,this.empty(h.kind))) &&
+            if(dest!==undefined && (equal(dest,q.target) || emptiedWrite(stored,q.base.path) && equal(dest,this.empty(h.kind))) &&
                 (!holder || holder.item===h.item && holder.inc===h.incarnation) &&
                 !await this.client.pathClaimed(q.base.path,h.item,h.incarnation))
                 path=q.base.path;
@@ -286,7 +286,8 @@ export class VaultSession extends Component {
         const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
             conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal,this.empty(h.kind));
         const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
-        return {disk,path:loc.path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
+        // The path the disk value was read from, so startup judges an empty file against that path only.
+        return {disk,path:loc.path,observedPath:disk===undefined?undefined:path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
             typeof b==='string'&&typeof m==='string'&&typeof r==='string'?markdownStrategy(b,m,r):keepBoth(b,m,r)};
     }
     private async write(loc:Location,q:Projection<Opened,Value>):Promise<Install>{
