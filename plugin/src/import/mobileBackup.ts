@@ -6,6 +6,7 @@ import type {BackupDestination,BackupDirectory} from './writer';
 type Adapter=Pick<DataAdapter,'exists'|'mkdir'|'list'|'readBinary'|'write'|'writeBinary'|'stat'|'rename'|'rmdir'>;
 const rootPattern=/^\.ownsync-backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-[a-f0-9]{64}(?:\/delta)?)?\/(verified|unverified)$/;
 const full=()=>Object.assign(Error('The backup could not be written on this device.'),{code:'ENOSPC'});
+const maxWriteAttempts=3;
 
 function backupError(action:string,error:unknown,...paths:string[]){
     const details=error && typeof error==='object'?error:{};
@@ -15,7 +16,8 @@ function backupError(action:string,error:unknown,...paths:string[]){
     const detail=paths.reduce((text,path)=>text.split(path).join(' '),message);
     if(/\bENOSPC\b|\bEDQUOT\b|no space left on device|not enough space|disk quota exceeded|QuotaExceededError/i.test(detail))return full();
     const wrapped=Object.assign(Error(action+' on this device: '+message),{cause:error});
-    return /\bFILE_NOTCREATED\b|Unable to create directory/i.test(detail)?Object.assign(wrapped,{code:'EMAYBESPACE'}):wrapped;
+    const possible=('code' in details && details.code==='EMAYBESPACE') || /\bFILE_NOTCREATED\b|Unable to create directory/i.test(detail);
+    return possible?Object.assign(wrapped,{code:'EMAYBESPACE'}):wrapped;
 }
 
 export function mobileBackupDirectory(adapter:Adapter,root:string):BackupDirectory {
@@ -72,14 +74,20 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                     }
                     const file=root+'/'+relative;
                     target=file;
-                    if(bytes.length===0)await adapter.write(file,'');
-                    else await adapter.writeBinary(file,Uint8Array.from(bytes).buffer);
-                    if((await adapter.stat(file))?.size!==bytes.length){
+                    const payload=bytes.length?Uint8Array.from(bytes).buffer:undefined;
+                    let savedLength=0;
+                    // Android can report a successful write that leaves an empty file.
+                    for(let attempt=0;attempt<maxWriteAttempts;attempt++){
+                        if(payload)await adapter.writeBinary(file,payload);
+                        else await adapter.write(file,'');
+                        if((await adapter.stat(file))?.size===bytes.length)return;
                         const saved=new Uint8Array(await adapter.readBinary(file));
-                        if(saved.length<bytes.length)throw full();
-                        if(saved.length!==bytes.length || !saved.every((byte,index)=>byte===bytes[index]))
-                            throw Error('Saved contents do not match the original.');
+                        savedLength=saved.length;
+                        if(savedLength===bytes.length && saved.every((byte,index)=>byte===bytes[index]))return;
                     }
+                    const mismatch=savedLength===bytes.length?'the saved file contents do not match':
+                        'the saved file has '+savedLength+' of '+bytes.length+' bytes';
+                    throw Object.assign(Error(mismatch+' after '+maxWriteAttempts+' attempts'),{code:'EMAYBESPACE'});
                 }catch(error){throw backupError('Could not write '+relative+' to the backup',error,target,relative)}
             },
             async publish(){

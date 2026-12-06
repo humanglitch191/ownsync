@@ -158,13 +158,68 @@ test('mobile backup verifies correct bytes even when stat reports the wrong size
     assert.equal(result.state,'verified',JSON.stringify(result));
 });
 
-test('mobile backup treats a short reread as a space error',async t=>{
+test('mobile backup retries binary writes that silently produce an empty file',async t=>{
+    const {adapter}=await setup(t);
+    const writeBinary=adapter.writeBinary,write=adapter.write;
+    const writes=new Map<string,number>();
+    const record=(p:string)=>{
+        const count=(writes.get(p)??0)+1;
+        writes.set(p,count);
+        return count;
+    };
+    adapter.writeBinary=(p,bytes)=>writeBinary(p,record(p)===1?new ArrayBuffer(0):bytes);
+    adapter.write=(p,text)=>write(p,record(p)===1?'':text);
+    const result=await writeBackup(async function*(){
+        yield {source:'files',path:'Notes/Plan.md',bytes:content};
+        yield {source:'files',path:'Empty.md',bytes:new Uint8Array()};
+    },mobileBackup(adapter),'returning device');
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    const count=(name:string)=>[...writes].find(([p])=>p.endsWith('/'+name))?.[1];
+    assert.equal(count(file),2);
+    assert.equal(count('inventory.json'),2);
+    assert.equal(count('files/Empty.md'),1);
+    const backup=await openBackup(mobileBackupDirectory(adapter,result.location));
+    assert.deepEqual(await backup.read(file),content);
+    assert.equal((await backup.read('files/Empty.md')).length,0);
+});
+
+test('mobile backup retries a text write that leaves unintended bytes in an empty file',async t=>{
+    const {adapter,run}=await setup(t);
+    const write=adapter.write;
+    let attempts=0;
+    adapter.write=(p,text)=>write(p,++attempts===1?'unexpected':text);
+    const result=await run('returning device',new Uint8Array());
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    assert.equal(attempts,2);
+});
+
+test('mobile backup reports possible storage pressure when a file stays empty after three writes',async t=>{
     const {adapter,run}=await setup(t);
     const writeBinary=adapter.writeBinary;
-    adapter.writeBinary=(p,bytes)=>writeBinary(p,bytes.slice(1));
+    let attempts=0;
+    adapter.writeBinary=(p)=>{attempts++;return writeBinary(p,new ArrayBuffer(0))};
+    const result=await run();
+    assert.equal(attempts,3);
+    assert.equal(result.state,'not verified');
+    assert.equal(result.reason,'Could not write files/Notes/Plan.md to the backup on this device: the saved file has 0 of 11 bytes after 3 attempts.'+
+        ' This can mean the device is low on storage: the backup needs about 189 bytes.'+
+        ' Free up space and try again. If it still fails, report this message.');
+    assert.equal(result.needsAnotherDevice,false);
+    assert.doesNotMatch(result.reason,/ran out of space/);
+});
+
+test('the final mobile backup check rejects a file truncated after its write check',async t=>{
+    const {adapter,run}=await setup(t);
+    const writeBinary=adapter.writeBinary;
+    adapter.writeBinary=async(p,bytes)=>{
+        if(p.endsWith('/inventory.json'))await adapter.write(p.slice(0,-'inventory.json'.length)+file,'');
+        await writeBinary(p,bytes);
+    };
     const result=await run();
     assert.equal(result.state,'not verified');
-    assert.match(result.reason,/^This device ran out of space for the backup\./);
+    assert.equal(result.reason,'Damaged backup file '+file);
+    assert.equal(result.needsAnotherDevice,false);
+    assert.deepEqual((await adapter.list('/')).folders,[]);
 });
 
 test('mobile backup reports corrupt reread bytes as a write failure',async t=>{
@@ -178,7 +233,7 @@ test('mobile backup reports corrupt reread bytes as a write failure',async t=>{
     adapter.writeBinary=(p,bytes)=>writeBinary(p,p.endsWith('/'+file)?new ArrayBuffer(bytes.byteLength):bytes);
     const result=await run();
     assert.equal(result.state,'not verified');
-    assert.equal(result.reason,'Could not write files/Notes/Plan.md to the backup on this device: Saved contents do not match the original.');
+    assert.match(result.reason,/^Could not write files\/Notes\/Plan\.md to the backup on this device: the saved file contents do not match after 3 attempts\. This can mean the device is low on storage/);
     assert.equal(result.needsAnotherDevice,false);
 });
 
