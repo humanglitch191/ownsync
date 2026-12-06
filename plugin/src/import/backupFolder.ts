@@ -1,3 +1,4 @@
+import {hex,sha256} from '../../../protocol/ownsync';
 import {openBackup,type BackupDestination,type BackupDirectory} from './writer';
 
 type Output=Awaited<ReturnType<BackupDestination['begin']>>;
@@ -9,13 +10,16 @@ interface FolderPort {
     rename(from:string,to:string):Promise<unknown>;
     remove(path:string):Promise<unknown>;
     directory(path:string):BackupDirectory;
-    output(path:string,publish:()=>Promise<string>):Output;
+    output(path:string,publish:(manifest:()=>Uint8Array|undefined)=>Promise<string>):Output;
 }
 
-// A rename can complete and still report failure. A backup that now validates under its final name is published.
-export async function publishedAfterFailure(exists:()=>Promise<boolean>,directory:BackupDirectory){
+// A rename can complete and still report failure. The final folder counts as published only if it
+// validates and its manifest is byte-identical to the one this attempt wrote and verified.
+export async function publishedAfterFailure(exists:()=>Promise<boolean>,directory:BackupDirectory,written:Uint8Array|undefined){
     try{
-        if(!await exists())return false;
+        if(!written || !await exists())return false;
+        const digest=async(bytes:Uint8Array)=>hex(await sha256(bytes));
+        if(await digest(await directory.read('inventory.json'))!==await digest(written))return false;
         await openBackup(directory);
         return true;
     }catch{return false}
@@ -49,7 +53,7 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
     const existing=await port.exists(verified)?{directory:port.directory(verified),location:verified}:undefined;
     return {available,existing,async begin(){
         await port.mkdir(pending);
-        return port.output(pending,async()=>{
+        return port.output(pending,async manifest=>{
             if(existing){
                 if(previousLeft){
                     await port.remove(previous);
@@ -58,7 +62,7 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
                 await port.rename(verified,previous);
             }
             try{await port.rename(pending,verified)}catch(error){
-                if(!existing || !await publishedAfterFailure(()=>port.exists(verified),port.directory(verified)))throw error;
+                if(!await publishedAfterFailure(()=>port.exists(verified),port.directory(verified),manifest()))throw error;
             }
             if(existing)try{await port.remove(previous)}catch{
                 // The verified backup is already published. Setup on the next retry can remove previous.

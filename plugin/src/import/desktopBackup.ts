@@ -44,7 +44,8 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
         const {bavail,bsize}=await fs.statfs(outside);
         return Math.min(Number.MAX_SAFE_INTEGER,bavail*bsize);
     };
-    function output(root:string,publish:()=>Promise<string>,discard:()=>Promise<void|string>){
+    function output(root:string,publish:(manifest:()=>Uint8Array|undefined)=>Promise<string>,discard:()=>Promise<void|string>){
+        let manifest:Uint8Array|undefined;
         return {
             ...desktopBackupDirectory(fs, path, root),
             location: root,
@@ -54,8 +55,9 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
                 const handle = await fs.open(file, 'wx', 0o600);
                 try { await handle.writeFile(bytes); await handle.sync(); }
                 finally { await handle.close(); }
+                if (relative === 'inventory.json') manifest = bytes.slice();
             },
-            publish,discard,
+            publish: () => publish(() => manifest), discard,
         };
     }
     return {available,
@@ -71,11 +73,15 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
         },available),
         async begin(){
             const container=await fs.mkdtemp(path.join(outside,'Ownsync backup ')),root=path.join(container,'unverified');
-            await fs.mkdir(root,{mode:0o700});
-            return output(root,async()=>{
+            try{await fs.mkdir(root,{mode:0o700})}catch(error){
+                // Remove the container only while it is empty and this attempt created it.
+                try{if(!(await fs.readdir(container)).length)await fs.rmdir(container)}catch{/* keep the original error */}
+                throw error;
+            }
+            return output(root,async manifest=>{
                 const final=path.join(container,'verified');
                 try{await fs.rename(root,final)}catch(error){
-                    if(!await publishedAfterFailure(()=>fs.lstat(final).then(s=>s.isDirectory(),()=>false),desktopBackupDirectory(fs,path,final)))throw error;
+                    if(!await publishedAfterFailure(()=>fs.lstat(final).then(s=>s.isDirectory(),()=>false),desktopBackupDirectory(fs,path,final),manifest()))throw error;
                 }
                 return final;
             },async()=>{

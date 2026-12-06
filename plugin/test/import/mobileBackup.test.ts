@@ -469,3 +469,94 @@ test('a persistent refusal to remove previous does not block a Move retry',async
     assert.deepEqual(await (await openBackup(mobileBackupDirectory(adapter,retry.location))).read(file),replacement);
     assert.equal(await adapter.exists(previous),true);
 });
+
+async function copyTree(adapter:Awaited<ReturnType<typeof setup>>['adapter'],from:string,to:string){
+    await adapter.mkdir(to);
+    const entries=await adapter.list(from);
+    for(const entry of entries.files)await adapter.writeBinary(to+entry.slice(from.length),await adapter.readBinary(entry));
+    for(const entry of entries.folders)await copyTree(adapter,entry,to+entry.slice(from.length));
+}
+
+test('an ambiguous standalone publish that left an unrelated valid backup is a failure and keeps it',async t=>{
+    const {adapter,run,capture}=await setup(t);
+    const old=await run('returning device',new Uint8Array([1]));
+    assert.equal(old.state,'verified');
+    const rename=adapter.rename;
+    adapter.rename=async(from,to)=>{
+        await copyTree(adapter,old.location,to);
+        await rename(from,from+'-moved');
+        throw Error('native acknowledgement lost');
+    };
+    const result=await writeBackup(capture(new Uint8Array([2])),mobileBackup(adapter),'returning device');
+    assert.equal(result.state,'not verified',JSON.stringify(result));
+    const folders=(await adapter.list('/')).folders;
+    const kept=await Promise.all(folders.map(async f=>(await adapter.exists(f+'/verified'))?new Uint8Array(await adapter.readBinary(f+'/verified/'+file))[0]:undefined));
+    assert.ok(kept.includes(1));
+    assert.ok(!kept.includes(2));
+});
+
+test('an ambiguous first keyed publish that completed counts as published and verified',async t=>{
+    const {adapter,capture}=await setup(t);
+    const rename=adapter.rename;
+    adapter.rename=async(from,to)=>{
+        await rename(from,to);
+        throw Error('native acknowledgement lost');
+    };
+    const result=await writeBackup(capture(new Uint8Array([2])),await mobileBackup(adapter).forMove!('8'.repeat(64),false),'returning device');
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    assert.deepEqual(await (await openBackup(mobileBackupDirectory(adapter,result.location))).read(file),new Uint8Array([2]));
+});
+
+test('an ambiguous keyed publish that left an unrelated valid backup fails and keeps both folders',async t=>{
+    const {adapter,capture}=await setup(t);
+    const destination=mobileBackup(adapter);
+    const first=await writeBackup(capture(new Uint8Array([1])),await destination.forMove!('7'.repeat(64),false),'returning device');
+    assert.equal(first.state,'verified');
+    const rename=adapter.rename;
+    const root=path.posix.dirname(first.location);
+    adapter.rename=async(from,to)=>{
+        if(to===first.location){
+            // The replacement's final rename: put the old content back under the final name, then reject.
+            await copyTree(adapter,root+'/previous',to);
+            throw Error('native acknowledgement lost');
+        }
+        await rename(from,to);
+    };
+    const second=await writeBackup(capture(new Uint8Array([2])),await destination.forMove!('7'.repeat(64),false),'returning device');
+    assert.equal(second.state,'not verified',JSON.stringify(second));
+    assert.deepEqual(await (await openBackup(mobileBackupDirectory(adapter,first.location))).read(file),new Uint8Array([1]));
+    assert.equal(await adapter.exists(root+'/previous'),true);
+});
+
+test('a failure to create unverified never removes a sibling in a non-empty container',async t=>{
+    const {adapter,run}=await setup(t);
+    const mkdir=adapter.mkdir;
+    let kept='';
+    adapter.mkdir=async p=>{
+        if(p.endsWith('/unverified')){
+            const container=path.posix.dirname(p);
+            await mkdir(container+'/verified');
+            kept=container+'/verified/kept.md';
+            await adapter.write(kept,'kept');
+            throw Error('Unable to create directory, unknown reason');
+        }
+        await mkdir(p);
+    };
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(new TextDecoder().decode(await adapter.readBinary(kept)),'kept');
+});
+
+test('mobile container removal looks first because the host rmdir is recursive',async t=>{
+    const {adapter,run}=await setup(t);
+    const rmdir=adapter.rmdir,calls:Array<[string,boolean|undefined]>=[];
+    const mkdir=adapter.mkdir;
+    adapter.mkdir=async p=>{
+        if(p.endsWith('/unverified'))throw Error('Unable to create directory, unknown reason');
+        await mkdir(p);
+    };
+    adapter.rmdir=async(p,recursive)=>{calls.push([p,recursive]);await rmdir(p,recursive)};
+    await run();
+    assert.equal(calls.length,1);
+    assert.notEqual(calls[0]?.[1],true);
+});

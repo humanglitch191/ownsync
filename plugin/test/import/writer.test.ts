@@ -282,3 +282,30 @@ test('standalone desktop backup keeps verified when publish completes but its re
     assert.equal(result.state,'verified',JSON.stringify(result));
     await openBackup(desktopBackupDirectory(fs,path,result.location));
 });
+
+test('an ambiguous standalone desktop publish that left an unrelated valid backup fails and keeps it',async t=>{
+    const {source,vaultPath,temp}=await setup(t);
+    const old=await writeReturningBackup(source,await desktopBackup(fs,path,vaultPath,temp));
+    assert.equal(old.state,'verified');
+    await fs.writeFile(path.join(vaultPath,'Plan.md'),'new content');
+    const disk:typeof fs={...fs,async rename(from,to){
+        await fs.cp(old.location,String(to),{recursive:true});
+        throw Error('acknowledgement lost');
+    }};
+    const result=await writeReturningBackup(source,await desktopBackup(disk,path,vaultPath,temp));
+    assert.equal(result.state,'not verified',JSON.stringify(result));
+    const kept=await Promise.all((await fs.readdir(temp)).map(d=>fs.readFile(path.join(temp,d,'verified/files/Plan.md'),'utf8').catch(()=>undefined)));
+    assert.ok(kept.includes('Plan'));
+    assert.ok(!kept.includes('new content'));
+});
+
+test('an ambiguous first keyed desktop publish that completed counts as published',async t=>{
+    const {source,vaultPath,temp}=await setup(t);
+    const disk:typeof fs={...fs,async rename(from,to){
+        await fs.rename(from,to);
+        throw Error('acknowledgement lost');
+    }};
+    const destination=await desktopBackup(disk,path,vaultPath,temp);
+    const result=await writeReturningBackup(source,await destination.forMove!('c'.repeat(64),false));
+    assert.equal(result.state,'verified',JSON.stringify(result));
+});
