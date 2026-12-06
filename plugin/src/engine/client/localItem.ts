@@ -122,6 +122,7 @@ export class LocalItem<B extends Header, C> {
     prepare() { return this.turn(item => item.prepare()); }
     verify(q: NonNullable<State<B,C>["intent"]>) {return this.parts.adapter.verify?.(q)}
     emptied(q: NonNullable<State<B,C>["intent"]>) { const seen = structuredClone(q); return this.turn(item => item.emptied(seen)); }
+    unbound() { return this.turn(item => item.unbound()); }
     dispatch() { return this.turn(item => item.dispatch()); }
     finish() { return this.turn(item => item.finish()); }
     acknowledgeNotice(op: string) { return this.turn(item => item.acknowledgeNotice(op)); }

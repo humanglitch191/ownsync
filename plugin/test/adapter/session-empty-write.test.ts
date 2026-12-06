@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
@@ -71,7 +72,7 @@ for(const kind of ['note','attachment'] as const){
         assert.equal(h.writes(),4); // The create, then three verified overwrites.
         assert.equal(h.bytes().length,0);
         // vault.ts records the observed empty write on the projection before it reopens.
-        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:h.path}};
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:{item:'remote',incarnation:'inc',op:'peer',path:h.path}}};
         const parts=await h.session['attach'](h.q.base as never,stored as never);
         assert.equal(parts.path,h.path);
         assert.deepEqual(parts.adapter.empty,kind==='note'?'':emptyRef);
@@ -90,7 +91,7 @@ for(const kind of ['note','attachment'] as const){
         if(order==='owner opened first')
             h.session['move']({path:null,item:'local',inc:'i',kind,disk:undefined,generation:0,diskGeneration:0} as never,h.path);
         else h.claims.other=true; // Only its durable row names the path so far.
-        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:h.path}};
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:{item:'remote',incarnation:'inc',op:'peer',path:h.path}}};
         assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,null);
     });
     test('an interrupted '+kind+' rename keeps its present source, not an empty destination',async()=>{
@@ -127,4 +128,33 @@ test('an empty incoming '+kind+' does not adopt an equal empty file another item
     assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,null);
     h.claims.other=false; // Unclaimed, an install that landed before its report is still adopted.
     assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,h.path);
+});
+for(const kind of ['note','attachment'] as const)
+test('an observed rename, an independent empty file at the old name and a restart never overwrite that file ('+kind+')',async t=>{
+    const {LocalItem}=jiti('../../src/engine/client/localItem.ts') as typeof import('../../src/engine/client/localItem.ts');
+    const {ClientDatabase}=jiti('../../src/engine/client/database.ts') as typeof import('../../src/engine/client/database.ts');
+    type B=import('../../src/engine/item.ts').Header&{content:string;last?:Record<string,string>};
+    const h=fixture(kind,0),renamed=kind==='note'?'Renamed.md':'Renamed.png';
+    const initialBase:B={vault:'vault',item:'remote',incarnation:'inc',kind,version:1,epoch:0,rev:1,op:'first',path:h.path,deleted:false,content:'old'};
+    let disk='old';
+    const parts={device:'phone',initialBase,merge:(_b:string,m:string)=>({value:m,hunks:[]}),
+        link:{epoch:()=>0,canWrite:()=>true,supports:()=>true,last:(b:B)=>b.last??{},open:(b:B)=>b.content,
+            seal:(head:import('../../src/engine/item.ts').Header,content:string|null,last:Record<string,string>)=>({...head,content:content??'',last})},
+        adapter:{sample:()=>({value:disk,generation:0,diskGeneration:0}),empty:'',alternatePath:()=>renamed,prepare(){},
+            install:()=>{disk='';return 'blocked' as const}}};
+    const db=new ClientDatabase(crypto.randomUUID());t.after(()=>db.close());
+    let item=await LocalItem.open(db,parts as never,disk);
+    await item.pull({...initialBase,op:'peer',rev:2,content:'incoming text'} as never);
+    await item.dispatch(); // Our write read back empty every time; the host records it and reopens.
+    await item.emptied((await item.state()).intent!);
+    item=await LocalItem.open(db,parts as never,disk);
+    await item.retry({path:renamed,deleted:false}); // The rename listener's own transaction.
+    h.disk.set(renamed,new ArrayBuffer(0));
+    h.disk.set(h.path,new ArrayBuffer(0)); // A new, independent empty file takes the old name.
+    const stored=await item.state(); // Restart before that file is enrolled.
+    const head={...stored.base,content:kind==='note'?'incoming text':h.q.target};
+    const attached=await h.session['attach'](head as never,stored as never);
+    assert.equal(attached.path,renamed,'the saved move is respected');
+    assert.equal(h.disk.get(h.path)!.byteLength,0);
+    assert.equal(h.writes(),0);
 });

@@ -7,7 +7,7 @@ import {VaultClient,type VaultAdapter} from './engine/client/vault';
 import {publishInventory} from './engine/client/inventory';
 import {ClientDatabase} from './engine/client/database';
 import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type Attachment} from './engine/client/seal';
-import {storedPath,type Projection,type State} from './engine/item';
+import {emptiedWrite,storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
 import {VaultInventory,vaultPathIncluded} from './adapter/inventory';
@@ -260,7 +260,7 @@ export class VaultSession extends Component {
             // A destination holding the target (an install before its report) or, under this projection's
             // record of its own empty read-back, an empty file. Either way only if no other item claims
             // the path, open or durable. Otherwise it stays occupied.
-            if(dest!==undefined && (equal(dest,q.target) || q.emptied===q.base.path && equal(dest,this.empty(h.kind))) &&
+            if(dest!==undefined && (equal(dest,q.target) || emptiedWrite(stored)===q.base.path && equal(dest,this.empty(h.kind))) &&
                 (!holder || holder.item===h.item && holder.inc===h.incarnation) &&
                 !await this.client.pathClaimed(q.base.path,h.item,h.incarnation))
                 path=q.base.path;
@@ -449,6 +449,7 @@ export class VaultSession extends Component {
                 if(previous===undefined){
                     const intent=(await local.state()).intent;
                     if(intent && !intent.installed && intent.base.path===path && !equal(value,intent.target)){
+                        await local.unbound();
                         this.move(loc,null);
                         await this.enroll(file);
                         return;
