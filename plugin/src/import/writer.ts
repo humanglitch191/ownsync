@@ -134,11 +134,11 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
                 add(expected.inventory,expected.files,row);written+=row.size;
                 if(output && !noRoom)await output.write(row.path,await previous.read(row.path));
             }
-            scope='full';
         }
-        const unchanged=previous && existing && !output && !noRoom && previous.scope===scope &&
+        const backupScope = previous?.scope === 'full' ? 'full' : scope;
+        const unchanged=previous && existing && !output && !noRoom && previous.scope===backupScope &&
             previous.files.length===expected.files.length;
-        const listing = encode.encode(JSON.stringify({ format: 'ownsync-0.2.6', scope, files: expected.files }));
+        const listing = encode.encode(JSON.stringify({ format: 'ownsync-0.2.6', scope: backupScope, files: expected.files }));
         required = written + listing.length;
         // Finish counting after an ENOSPC without retaining or reading the remote files again.
         if(unchanged){
@@ -159,8 +159,17 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
         let partial: string | undefined;
         if (output) try { partial = (await output.discard()) || undefined; } catch { partial = output.location }
         const noRoom = outOfSpace(error);
-        const reason = noRoom && required !== undefined ? 'Backup needs ' + required + ' bytes. Start the move from another device.' :
-            error instanceof Error ? error.message : String(error);
-        return { state: 'not verified', reason, required, needsAnotherDevice: noRoom, ...(partial && { partial }) };
+        const needsAnotherDevice = noRoom && scope === 'full';
+        let reason = error instanceof Error ? error.message : String(error);
+        if (noRoom) {
+            const size = required === undefined ? undefined : (required / 1_000_000).toFixed(1) + ' MB (' + required + ' bytes)';
+            if (scope === 'returning device') {
+                reason = 'This device ran out of space for the backup. Free up ' + (size ? 'about ' + size : 'space') +
+                    ' on this device and try again. Your unsent edits are only on this device, so keep it.';
+            } else if (size) {
+                reason = 'Backup needs ' + size + '. Start the move from another device.';
+            }
+        }
+        return { state: 'not verified', reason, required, needsAnotherDevice, ...(partial && { partial }) };
     }
 }

@@ -3,9 +3,18 @@ import type {DataAdapter} from 'obsidian';
 import {visiblePath} from '../core/table/path';
 import type {BackupDestination,BackupDirectory} from './writer';
 
-type Adapter=Pick<DataAdapter,'exists'|'mkdir'|'list'|'readBinary'|'writeBinary'|'stat'|'rename'|'rmdir'>;
+type Adapter=Pick<DataAdapter,'exists'|'mkdir'|'list'|'readBinary'|'write'|'writeBinary'|'stat'|'rename'|'rmdir'>;
 const rootPattern=/^\.ownsync-backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-[a-f0-9]{64}(?:\/delta)?)?\/(verified|unverified)$/;
 const full=()=>Object.assign(Error('The backup could not be written on this device.'),{code:'ENOSPC'});
+
+function backupWriteError(relative:string,error:unknown){
+    const details=error && typeof error==='object'?error:{};
+    const message='message' in details?String(details.message):String(error);
+    if(('code' in details && (details.code==='ENOSPC' || details.code==='EDQUOT')) ||
+        ('name' in details && details.name==='QuotaExceededError') ||
+        /ENOSPC|no space left|not enough space|quota|disk full/i.test(message))return full();
+    return Object.assign(Error('Could not write '+relative+' to the backup on this device: '+message),{cause:error});
+}
 
 export function mobileBackupDirectory(adapter:Adapter,root:string):BackupDirectory {
     if(!rootPattern.test(root))throw Error('Invalid mobile backup folder.');
@@ -45,12 +54,23 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                 try{
                     for(const name of parts.slice(0,-1)){
                         dir+='/'+name;
-                        if(!folders.has(dir)){await adapter.mkdir(dir);folders.add(dir)}
+                        if(folders.has(dir))continue;
+                        try{await adapter.mkdir(dir)}catch(error){
+                            const existing=await adapter.stat(dir).catch(()=>null);
+                            if(existing?.type!=='folder')throw error;
+                        }
+                        folders.add(dir);
                     }
                     const file=root+'/'+relative;
-                    await adapter.writeBinary(file,Uint8Array.from(bytes).buffer);
-                    if((await adapter.stat(file))?.size!==bytes.length)throw full();
-                }catch{throw full()}
+                    if(bytes.length===0)await adapter.write(file,'');
+                    else await adapter.writeBinary(file,Uint8Array.from(bytes).buffer);
+                    if((await adapter.stat(file))?.size!==bytes.length){
+                        const saved=new Uint8Array(await adapter.readBinary(file));
+                        if(saved.length<bytes.length)throw full();
+                        if(saved.length!==bytes.length || !saved.every((byte,index)=>byte===bytes[index]))
+                            throw Error('Saved contents do not match the original.');
+                    }
+                }catch(error){throw backupWriteError(relative,error)}
             },
             async publish(){const location=await publish();verified?.(location);return location},
             discard:async()=>root,
@@ -69,7 +89,8 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             const container='.ownsync-backup-'+new Date().toISOString().replace(/[:.]/g,'-');
             if(await adapter.exists(container))throw Error('A backup already exists at '+container+'.');
             const root=container+'/unverified',location=container+'/verified';
-            try{await adapter.mkdir(container);await adapter.mkdir(root)}catch{throw full()}
+            try{await adapter.mkdir(container)}catch(error){throw backupWriteError(container,error)}
+            try{await adapter.mkdir(root)}catch(error){throw backupWriteError('unverified',error)}
             return output(root,async()=>{await adapter.rename(root,location);return location});
         },
     };

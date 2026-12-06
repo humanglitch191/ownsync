@@ -56,6 +56,7 @@ async function folders(t:TestContext) {
             return {files:names(false),folders:names(true)}},
         stat:async(p:string)=>{const s=await fs.stat(abs(p));return {type:'file' as const,size:s.size,mtime:s.mtimeMs,ctime:s.ctimeMs}},
         readBinary:async(p:string)=>{const b=await fs.readFile(abs(p));return Uint8Array.from(b).buffer},
+        write:(p:string,text:string)=>fs.writeFile(abs(p),text),
         writeBinary:async(p:string,b:ArrayBuffer)=>{assert.ok(b.byteLength<=allowance);await fs.writeFile(abs(p),new Uint8Array(b))},
         rename:(from:string,to:string)=>fs.rename(abs(from),abs(to)),rmdir:(p:string)=>fs.rmdir(abs(p))
     };

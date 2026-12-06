@@ -82,6 +82,7 @@ async function setup(t:TestContext, vaultId:string, incomplete=false){
             }
         },
         readBinary:async(p:string)=>Uint8Array.from(await fs.readFile(path.join(root,p))).buffer,
+        write:(p:string,text:string)=>fs.writeFile(path.join(root,p),text),
         writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(path.join(root,p),new Uint8Array(bytes)),
         rename:(from:string,to:string)=>fs.rename(path.join(root,from),path.join(root,to)),
         rmdir:(p:string)=>fs.rmdir(path.join(root,p)),

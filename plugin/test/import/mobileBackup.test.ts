@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test, {type TestContext} from 'node:test';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import {tmpdir} from 'node:os';
+import type {Stat} from 'obsidian';
+import {mobileBackup,mobileBackupDirectory} from '../../src/import/mobileBackup';
+import {openBackup,writeBackup,type BackupFile} from '../../src/import/writer';
+
+const file='files/Notes/Plan.md';
+const content=new TextEncoder().encode('unsent edit');
+
+async function setup(t:TestContext){
+    const root=await fs.mkdtemp(path.join(tmpdir(),'ownsync-mobile-backup-'));
+    t.after(()=>fs.rm(root,{recursive:true}));
+    const absolute=(p:string)=>path.join(root,p);
+    const adapter={
+        exists:async(p:string)=>fs.access(absolute(p)).then(()=>true,()=>false),
+        mkdir:(p:string)=>fs.mkdir(absolute(p)),
+        async list(p:string){
+            const entries=await fs.readdir(absolute(p),{withFileTypes:true});
+            const names=(folder:boolean)=>entries.filter(e=>e.isDirectory()===folder)
+                .map(e=>p==='/'?e.name:p+'/'+e.name);
+            return {files:names(false),folders:names(true)};
+        },
+        async stat(p:string):Promise<Stat|null>{
+            try{
+                const s=await fs.stat(absolute(p));
+                return {type:s.isDirectory()?'folder':'file',size:s.size,mtime:s.mtimeMs,ctime:s.ctimeMs};
+            }catch(error){
+                if((error as NodeJS.ErrnoException).code==='ENOENT')return null;
+                throw error;
+            }
+        },
+        readBinary:async(p:string)=>Uint8Array.from(await fs.readFile(absolute(p))).buffer,
+        write:(p:string,text:string)=>fs.writeFile(absolute(p),text),
+        writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(absolute(p),new Uint8Array(bytes)),
+        rename:(from:string,to:string)=>fs.rename(absolute(from),absolute(to)),
+        rmdir:(p:string)=>fs.rmdir(absolute(p)),
+    };
+    const capture=(bytes:Uint8Array)=>async function*():AsyncIterable<BackupFile>{
+        yield {source:'files',path:'Notes/Plan.md',bytes};
+    };
+    const run=(scope:'full'|'returning device'='returning device',bytes=content)=>writeBackup(capture(bytes),mobileBackup(adapter),scope);
+    return {adapter,run};
+}
+
+test('mobile backup reports a permission error with the relative path and preserves its cause',async t=>{
+    const {adapter,run}=await setup(t);
+    const failure=Error('EACCES: permission denied');
+    adapter.writeBinary=async()=>{throw failure};
+    const reason='Could not write files/Notes/Plan.md to the backup on this device: EACCES: permission denied';
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(result.reason,reason);
+    assert.equal(result.needsAnotherDevice,false);
+    const output=await (await mobileBackup(adapter).forMove!('a'.repeat(64),false)).begin();
+    await assert.rejects(output.write(file,content),{message:reason,cause:failure});
+});
+
+for(const scope of ['full','returning device'] as const){
+    test('mobile no-room advice matches the '+scope+' scope',async t=>{
+        const {adapter,run}=await setup(t);
+        adapter.writeBinary=async()=>{throw Error('No space left on device')};
+        const result=await run(scope);
+        assert.equal(result.state,'not verified');
+        assert.ok(result.required && result.required>content.length);
+        const size='0.0 MB ('+result.required+' bytes)';
+        assert.equal(result.needsAnotherDevice,scope==='full');
+        assert.equal(result.reason,scope==='full'?
+            'Backup needs '+size+'. Start the move from another device.':
+            'This device ran out of space for the backup. Free up about '+size+
+            ' on this device and try again. Your unsent edits are only on this device, so keep it.');
+    });
+}
+
+test('mobile backup also recognizes storage error codes and quota errors',async t=>{
+    const {adapter}=await setup(t);
+    const output=await mobileBackup(adapter).begin();
+    const errors=[{code:'ENOSPC'},{code:'EDQUOT'},{name:'QuotaExceededError'},
+        {message:'Not enough space'},{message:'Quota reached'},{message:'Disk full'}];
+    for(const error of errors){
+        adapter.writeBinary=async()=>{throw error};
+        await assert.rejects(output.write(file,content),{code:'ENOSPC'});
+    }
+});
+
+test('mobile backup tolerates a failed mkdir when the directory exists',async t=>{
+    const {adapter,run}=await setup(t);
+    const mkdir=adapter.mkdir;
+    adapter.mkdir=async p=>{
+        await mkdir(p);
+        if(p.endsWith('/files/Notes'))throw Error('Directory already exists');
+    };
+    const result=await run();
+    assert.equal(result.state,'verified',JSON.stringify(result));
+});
+
+test('mobile backup surfaces a mkdir failure when the directory is missing',async t=>{
+    const {adapter,run}=await setup(t);
+    const mkdir=adapter.mkdir;
+    adapter.mkdir=async p=>{
+        if(p.endsWith('/files/Notes'))throw Error('Cannot create directory');
+        await mkdir(p);
+    };
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(result.reason,'Could not write files/Notes/Plan.md to the backup on this device: Cannot create directory');
+    assert.equal(result.needsAnotherDevice,false);
+});
+
+test('mobile backup verifies correct bytes even when stat reports the wrong size',async t=>{
+    const {adapter,run}=await setup(t);
+    const stat=adapter.stat;
+    adapter.stat=async p=>{
+        const actual=await stat(p);
+        return actual && p.endsWith('/'+file)?{...actual,size:0}:actual;
+    };
+    const result=await run();
+    assert.equal(result.state,'verified',JSON.stringify(result));
+});
+
+test('mobile backup treats a short reread as a space error',async t=>{
+    const {adapter,run}=await setup(t);
+    const writeBinary=adapter.writeBinary;
+    adapter.writeBinary=(p,bytes)=>writeBinary(p,bytes.slice(1));
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.match(result.reason,/^This device ran out of space for the backup\./);
+});
+
+test('mobile backup reports corrupt reread bytes as a write failure',async t=>{
+    const {adapter,run}=await setup(t);
+    const stat=adapter.stat;
+    adapter.stat=async p=>{
+        const actual=await stat(p);
+        return actual && p.endsWith('/'+file)?{...actual,size:0}:actual;
+    };
+    const writeBinary=adapter.writeBinary;
+    adapter.writeBinary=(p,bytes)=>writeBinary(p,p.endsWith('/'+file)?new ArrayBuffer(bytes.byteLength):bytes);
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(result.reason,'Could not write files/Notes/Plan.md to the backup on this device: Saved contents do not match the original.');
+    assert.equal(result.needsAnotherDevice,false);
+});
+
+test('mobile backup writes an empty file as text and verifies it',async t=>{
+    const {adapter,run}=await setup(t);
+    const write=adapter.write,writeBinary=adapter.writeBinary;
+    const writes:string[]=[];
+    adapter.write=async(p,text)=>{
+        assert.equal(text,'');
+        writes.push(p);
+        await write(p,text);
+    };
+    adapter.writeBinary=async(p,bytes)=>{
+        assert.ok(bytes.byteLength>0);
+        await writeBinary(p,bytes);
+    };
+    const result=await run('returning device',new Uint8Array());
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    assert.deepEqual(writes,[result.location.replace(/\/verified$/,'/unverified')+'/'+file]);
+    const backup=await openBackup(mobileBackupDirectory(adapter,result.location));
+    assert.equal((await backup.read(file)).length,0);
+});
