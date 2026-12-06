@@ -682,3 +682,25 @@ test('a non-empty file at reopen ends an empty-write record and is kept as an ed
     h.save('');item=await h.open(); // A later empty file has no record and is kept too.
     assert.ok((await item.state()).pins.some(p=>p.text===''));
 });
+for(const kind of ['note','attachment'] as const)for(const seen of ['diskSaved','outsideSave'] as const)
+test('a deliberate empty '+kind+' after an observed recovery ('+seen+') is kept after a restart',async t=>{
+    const h=emptyHost(kind);t.after(()=>h.db.close());
+    let item=await h.open();
+    await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    await item.dispatch();
+    await item.emptied((await item.state()).intent!);
+    item=await h.open(); // The reopen after the recorded failure.
+    assert.equal((await item.state()).intent?.emptied,'p');
+    h.save('Tue at ten.'); // The file recovers, and Ownsync observes it.
+    await item[seen]('Tue at ten.');
+    const observed=await item.state();
+    assert.equal(observed.disk??observed.base.text,'Tue at ten.');
+    assert.equal(observed.intent?.emptied,undefined,'a non-empty observation ends the record');
+    h.save(''); // A deliberate empty edit, then a restart before its save notification.
+    item=await h.open();
+    assert.ok(kept(await item.state()),'the empty edit is kept as a copy or as the local text');
+    h.io.silentEmpty=false;
+    await item.dispatch();await item.finish();await item.freeze();
+    const put=await item.enqueue();
+    assert.ok(put && (put.head.text==='' || put.keep.some(v=>v.text==='')),'the empty edit is published, never overwritten');
+});

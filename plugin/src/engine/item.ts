@@ -241,6 +241,7 @@ export class Item<B extends Header, C> {
         this.store.transaction(s => {
             this.remember(s,this.current(s,sample));
             s.disk = value;
+            this.contradictEmptied(s, value);
             s.dirty = savedGeneration !== sample.generation || !this.equal(value,s.mine!) || !!s.intent && !s.intent.installed;
         });
     }
@@ -269,6 +270,7 @@ export class Item<B extends Header, C> {
         });
     }
     diskRemoved(at:Sample<C>){
+        this.store.transaction(s => this.contradictEmptied(s));
         this.retry({path:null,deleted:true},this.observation(at));
         if(this.store.read().placement?.deleted)this.session.absence='gone';
     }
@@ -495,6 +497,14 @@ export class Item<B extends Header, C> {
             this.adapter.prepare(q);
             return q;
         }
+    }
+    // Any accepted observation of the file other than empty (content, or its removal) ends the
+    // record that the empty file was our own failed write. A later empty file is then an edit.
+    // (outsideSave reaches startup, which carries the record only for an empty file.)
+    private contradictEmptied(s: State<B, C>, observed?: C) {
+        const empty = this.adapter.empty;
+        if (s.intent?.emptied !== undefined && (observed === undefined || empty === undefined || !this.equal(observed, empty)))
+            delete s.intent.emptied;
     }
     // Record, before the host reopens, that this projection's own write read back empty.
     emptied(q: Projection<B, C>) {
