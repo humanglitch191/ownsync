@@ -36,7 +36,7 @@ export interface VaultAdapter {
     committed?(item:string,error?:unknown):void;
     presented?(item:string,local:Local):Promise<void>;
     readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
-    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; observedPath?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
     presenceDetails?(item:string):{name:string;position?:unknown};
@@ -63,8 +63,6 @@ function liveActivity(value:unknown,session:string){
     const {from,to,insert}=frame;
     return offset(from) && offset(to) && from<=to && (insert===null || typeof insert==="string");
 }
-// Backoff for re-running an unfinished file write, after its first failure.
-const RECOVERY_MS=[10_000,60_000,180_000];
 const fresh = () => crypto.randomUUID().replace(/-/g,"");
 const equal = (a:Value,b:Value) => typeof a==="string" || typeof b==="string" ? a===b : a.hash===b.hash && a.size===b.size;
 const reason = (s:string) => {if(s!=="ok")throw Error("Worker refused: "+s)};
@@ -99,11 +97,6 @@ export class VaultClient {
     // that dispatched the put, even when a newer incarnation of the item opened since.
     private inflight = new Map<string,{op:string;key:string}>();
     private noRoom=new Set<string>();
-    // An unfinished file write waits for its own short backoff (at most RECOVERY_MS.length
-    // more passes), Try now or a reconnect. Disk events, including the late ones its own
-    // failed write produces, do not start another write batch meanwhile.
-    private unfinished=new Map<string,{attempts:number;timer?:number}>();
-    private recovering=new Set<string>();
     private failed = new Set<string>();
     private blocked = new Set<string>();
     private oversized=new Map<string,number>();
@@ -218,9 +211,8 @@ export class VaultClient {
     }
     emptyAttachment(){return this.link.open(this.initial("0".repeat(32),"0".repeat(32),"attachment")) as Attachment}
     async settled(){while(this.tasks.size)await Promise.all(this.tasks.values())}
-    connect(){this.connection.connect();this.retryUnfinished()}
+    connect(){this.connection.connect()}
     disconnect(){
-        for(const entry of this.unfinished.values())if(entry.timer!==undefined){window.clearTimeout(entry.timer);entry.timer=undefined}
         this.clearPresenceWake();this.recoveryAsked.clear();this.transportScope.abort();this.connection.disconnect();
     }
     private changeStatus(s:Status) {
@@ -282,7 +274,7 @@ export class VaultClient {
                 this.codec.checkOpened(h);
                 const disk=parts.join();
                 if(disk!==undefined)return {base:h,disk};
-            },parts.observedPath).catch(error=>{parts.unbind?.();throw error});
+            }).catch(error=>{parts.unbind?.();throw error});
             if(parts.path!==undefined)attached?.(parts.path);
             if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
             return local;
@@ -327,13 +319,6 @@ export class VaultClient {
         if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
     }
     async itemKind(item:string){return (await this.storedState(item))?.base.kind}
-    // Whether another durable item lifetime actively claims this path: its live place, or the
-    // destination of its pending projection. A tombstone's historical name claims nothing.
-    async pathClaimed(path:string,item:string,incarnation:string){
-        const rows=await this.db.entries<State<Opened,Value>>('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
-        return rows.some(s=>!(s.base.item===item && s.base.incarnation===incarnation) && (storedPath(s)===path ||
-            !!s.intent && !s.intent.installed && !s.intent.base.deleted && s.intent.base.path===path));
-    }
     // The session an item-id lookup resolves to: the caller's incarnation when it
     // knows one, else the incarnation opened last. Cannot misroute frames — those
     // always name their own head.
@@ -783,7 +768,7 @@ export class VaultClient {
         return (await this.localFor(item))?.missing?"missing on this device":"ready";
     }
     async retryItem(item:string){
-        this.noRoom.delete(item);this.clearUnfinished(item);
+        this.noRoom.delete(item);
         await this.db.update(this.prefix+"oversize/"+item,()=>({remove:true,result:undefined}));
         this.oversized.delete(item);this.fitItems.delete(item);this.failed.delete(item);this.adapter.itemStatus?.(item,"ready");
         this.inflight.delete(item);
@@ -999,40 +984,8 @@ export class VaultClient {
             }
         });
     }
-    private retryUnfinished(){
-        for(const [item,entry] of this.unfinished){
-            if(entry.timer!==undefined)window.clearTimeout(entry.timer);
-            entry.timer=undefined;entry.attempts=0;
-            this.recoverUnfinished(item).catch(e=>this.adapter.problem(item,e));
-        }
-    }
-    private scheduleRecovery(item:string){
-        const entry=this.unfinished.get(item)??{attempts:0};
-        this.unfinished.set(item,entry);
-        if(entry.timer!==undefined || entry.attempts>=RECOVERY_MS.length)return;
-        entry.timer=window.setTimeout(()=>{
-            entry.timer=undefined;
-            this.recoverUnfinished(item).catch(e=>this.adapter.problem(item,e));
-        },RECOVERY_MS[entry.attempts++]);
-    }
-    private clearUnfinished(item:string){
-        const entry=this.unfinished.get(item);
-        if(!entry)return;
-        if(entry.timer!==undefined)window.clearTimeout(entry.timer);
-        this.unfinished.delete(item);
-    }
-    private recoverUnfinished(item:string){
-        return this.serialize(item,async()=>{
-            if(!this.unfinished.has(item))return;
-            this.touchedItems.add(item);
-            this.recovering.add(item);
-            try{await this.drain(item);await this.publish(item)}
-            finally{this.recovering.delete(item)}
-        });
-    }
     private async publish(item:string,recheckUnchanged=true,key=this.current.get(item)):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
-        if(this.unfinished.has(item) && !this.recovering.has(item))return;
         const local=key===undefined?undefined:await this.sessions.get(key); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
         if(rev!==undefined && this.connection.canWrite(this.keys.epoch) && (this.status==="synced" || this.status==="daily limit")){
@@ -1054,10 +1007,7 @@ export class VaultClient {
         }
         const intent=await local.prepare();
         const checked=intent&&await local.verify(intent);
-        if(checked?.kind!=="unfinished")this.clearUnfinished(item);
         if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
-            if(checked.emptied && intent)await local.emptied(intent);
-            if(checked.kind==="unfinished")this.scheduleRecovery(item);
             this.sessions.delete(item+"/"+state.base.incarnation);
             if(checked.kind==="no-room")this.noRoom.add(item);
             await this.storedItem(item,'item/'+JSON.stringify([this.codec.vault,item,state.base.incarnation]));

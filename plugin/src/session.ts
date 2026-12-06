@@ -7,7 +7,7 @@ import {VaultClient,type VaultAdapter} from './engine/client/vault';
 import {publishInventory} from './engine/client/inventory';
 import {ClientDatabase} from './engine/client/database';
 import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type Attachment} from './engine/client/seal';
-import {emptiedWrite,storedPath,type Projection,type State} from './engine/item';
+import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
 import {VaultInventory,vaultPathIncluded} from './adapter/inventory';
@@ -191,7 +191,6 @@ export class VaultSession extends Component {
         loc.disk=disk;
         if(loc.path&&typeof disk==='object')this.byDisk.set(`${disk.hash}:${disk.size}`,loc.path);
     }
-    private empty(kind:string):Value{return kind==='note'?'':this.client.emptyAttachment()}
     private sample(loc:Location){
         const views=loc.path && loc.kind==='note'?noteEditors(this.app,loc.path):undefined;
         const cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
@@ -256,14 +255,8 @@ export class VaultSession extends Component {
         const q=stored?.intent;
         let path=stored?storedPath(stored):h.rev===0?h.path:null;
         if(stored && !stored.placement?.deleted && !stored.placement?.revival && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
-            const dest=await this.read(q.base.path,h.kind,owner,q.target),holder=this.paths.get(q.base.path);
-            // A destination holding the target (an install before its report) or, under this projection's
-            // record of its own empty read-back, an empty file. Either way only if no other item claims
-            // the path, open or durable. Otherwise it stays occupied.
-            if(dest!==undefined && (equal(dest,q.target) || emptiedWrite(stored,q.base.path) && equal(dest,this.empty(h.kind))) &&
-                (!holder || holder.item===h.item && holder.inc===h.incarnation) &&
-                !await this.client.pathClaimed(q.base.path,h.item,h.incarnation))
-                path=q.base.path;
+            const dest=await this.read(q.base.path,h.kind,owner,q.target);
+            if(dest!==undefined && equal(dest,q.target))path=q.base.path;
         }
         if(path && !this.included(path))throw Error('Unavailable vault path');
         const loc:Location={item:h.item,inc:h.incarnation,kind:h.kind,path:null,disk:undefined,generation:0,diskGeneration:0};
@@ -284,10 +277,9 @@ export class VaultSession extends Component {
         }:undefined;
         if(!bind)this.move(loc,path??null);
         const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
-            conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal,this.empty(h.kind));
+            conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal);
         const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
-        // The path the disk value was read from, so startup judges an empty file against that path only.
-        return {disk,path:loc.path,observedPath:disk===undefined?undefined:path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
+        return {disk,path:loc.path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
             typeof b==='string'&&typeof m==='string'&&typeof r==='string'?markdownStrategy(b,m,r):keepBoth(b,m,r)};
     }
     private async write(loc:Location,q:Projection<Opened,Value>):Promise<Install>{
@@ -323,7 +315,7 @@ export class VaultSession extends Component {
             this.move(loc,null);this.setDisk(loc,undefined);return {kind:'installed'};
         }
         if(!to)throw Error('Missing target path');
-        let file=vault.getFileByPath(to),created=false;
+        let file=vault.getFileByPath(to);
         if(!file){
             await this.parent(to);
             if(await vault.adapter.exists(to)||!same())return {kind:'changed'};
@@ -343,7 +335,6 @@ export class VaultSession extends Component {
                     });
                     if(!file)return {kind:'changed'};
                 }
-                created=true;
             }catch(error){
                 this.move(loc,previous);
                 if((error as NodeJS.ErrnoException)?.code==='EEXIST' || error instanceof Error && error.message==='File already exists.')
@@ -375,12 +366,11 @@ export class VaultSession extends Component {
                 }
                 return {kind:'installed'};
             }
-            // Verify a create like an overwrite of the empty file it began as.
-            result=await this.files.note(file,created?'':q.sample.value,q.target);
+            result=await this.files.note(file,q.sample.value,q.target);
         }else if(typeof q.target!=='string' && typeof q.sample.value!=='string'){
             result=await this.budget.delivery(async owner=>{
                 const a=q.sample.value as Attachment,b=q.target as Attachment;
-                const before=created?new Uint8Array(0):await this.client.codec.attachment(a,owner);this.budget.retain(owner,before.length);
+                const before=await this.client.codec.attachment(a,owner);this.budget.retain(owner,before.length);
                 const after=await this.client.codec.attachment(b,owner);this.budget.retain(owner,after.length);
                 const size=(await vault.adapter.stat(to))?.size??0;
                 this.budget.check(Math.max(size,after.length));
@@ -431,12 +421,8 @@ export class VaultSession extends Component {
         if(kind!=='delete'&&this.app.vault.getFileByPath(path)!==file)return;
         const loc=this.paths.get(path);
         if(!loc){if(kind!=='delete')await this.enroll(file);return}
-        let superseded=false;
         await this.client.serialize(loc.item,async()=>{
-            // A reopen (as after an unfinished write) or a move replaced this binding. Its own
-            // flow schedules any work, so our own write's late events cannot start another batch.
-            if(this.paths.get(path)!==loc){superseded=true;return}
-            if(this.closed||this.client.pausedForDisk(loc.item))return;
+            if(this.paths.get(path)!==loc||this.closed||this.client.pausedForDisk(loc.item))return;
             const local=await this.client.item(loc.item);
             const condition=await inspectPath(this.app.vault.adapter,path);
             if(condition==='missing' && kind==='delete'){
@@ -450,7 +436,6 @@ export class VaultSession extends Component {
                 if(previous===undefined){
                     const intent=(await local.state()).intent;
                     if(intent && !intent.installed && intent.base.path===path && !equal(value,intent.target)){
-                        await local.unbound();
                         this.move(loc,null);
                         await this.enroll(file);
                         return;
@@ -466,7 +451,7 @@ export class VaultSession extends Component {
                 }
             }else return;
         });
-        if(!superseded)await this.client.flush(loc.item);
+        await this.client.flush(loc.item);
     }
     async start(online=true){
         this.load();

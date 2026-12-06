@@ -43,9 +43,7 @@ export interface Projection<B extends Header, C> {
     base: B;
     installed: boolean;
     localRecovery?: true; // Repainting a known head after restart, without an incoming change.
-    emptied?: EmptiedWrite; // This projection's own write read back empty (Android). See emptiedWrite().
 }
-export interface EmptiedWrite { item: string; incarnation: string; op: string; path: string }
 type Last = Readonly<Record<string, string>>;
 type Location = Pick<Header,'path' | 'deleted'>;
 type Placement<C> = Location & {
@@ -92,18 +90,6 @@ export function storedPath<B extends Header,C>(state:State<B,C>):string|null {
     if(state.intent && !state.intent.installed)return state.previousPath??null;
     return state.base.deleted?null:state.base.path;
 }
-// The one test for "the empty file read at observedPath is our own failed write". The record names
-// the exact item lifetime, pending operation and path. It holds only while the saved state still
-// has that pending write and no local placement (rename, move, delete or revival), and only for
-// bytes read from that very path. Startup and the host's reopen both decide by it, never by the
-// raw field, and always with the path the judged bytes came from.
-export function emptiedWrite<B extends Header,C>(s: Readonly<State<B,C>>, observedPath: string | null | undefined): boolean {
-    const q = s.intent, e = q?.emptied;
-    if (typeof observedPath !== 'string' || !q || !e || typeof e !== 'object' || q.installed || q.base.deleted || s.base.deleted || s.placement)
-        return false;
-    return e.item === s.base.item && e.incarnation === s.base.incarnation && e.op === s.base.op && e.op === q.base.op &&
-        q.base.item === s.base.item && q.base.incarnation === s.base.incarnation && e.path === q.base.path && e.path === observedPath;
-}
 export interface Store<B extends Header, C> {
     read(): Readonly<State<B, C>>;
     transaction(change: (draft: State<B, C>) => void): void;
@@ -124,9 +110,8 @@ export interface Adapter<B extends Header, C> {
     sample(): Sample<C>;
     alternatePath(original: string | null, rejected: string | null): string;
     prepare(q: Projection<B, C>): void;
-    verify?(q: Projection<B,C>): Promise<{kind:string;emptied?:true}>;
+    verify?(q: Projection<B,C>): Promise<{kind:string}>;
     install(q: Projection<B, C>): 'installed' | 'changed' | 'blocked';
-    readonly empty?: C; // The value of an empty file on this host.
 }
 export type MergeStrategy<C> = (base: C, mine: C, theirs: C) => {
     value: C;
@@ -176,8 +161,7 @@ export class Item<B extends Header, C> {
         this.session.generation = generation;
         s.mine = value;
     }
-    // observedPath: the path `file` was read from. Without it, no empty file is ever taken as our own failed write.
-    startup(file: C | undefined, observedPath?: string | null) {
+    startup(file: C | undefined) {
         const sample = this.adapter.sample();
         this.store.transaction(s => {
             const base = this.link.open(s.base), disk = s.disk ?? base, mine = s.mine ?? base;
@@ -215,16 +199,7 @@ export class Item<B extends Header, C> {
             }
             if (!s.intent && this.equal(file,base) && this.equal(file,mine) && this.equal(sample.value,mine)) delete s.dirty;
             let target = mine;
-            // Android can report a write done and leave the file empty. Only when this projection
-            // recorded that its own read-back saw that, is the empty file its failure. Any other
-            // empty file may be an edit and is kept below like one.
-            const q = s.intent, empty = this.adapter.empty;
-            const failedWrite = !!q && emptiedWrite(s, observedPath) && empty !== undefined &&
-                this.equal(file, empty) && !this.equal(q.target, empty);
-            // While a record exists, the recorded disk value may describe the failed write's file, not
-            // this one. Unless this observation is that write's own path, judge it against `mine` only.
-            const diskApplies = q?.emptied === undefined || failedWrite;
-            if (!failedWrite && (!diskApplies || !this.equal(file, disk)) && !this.equal(file, mine)) {
+            if (!this.equal(file, disk) && !this.equal(file, mine)) {
                 if (s.dirty) s.pins.push(this.draft(s, file));
                 else target = file;
             }
@@ -235,9 +210,6 @@ export class Item<B extends Header, C> {
                 // accounts for typing since that read, against the sampled file.
                 const generation=this.equal(sample.value,file) ? sample.generation : -1;
                 this.project(s, {...sample, generation, value:file}, target, !s.intent || s.intent.installed || s.intent.localRecovery);
-                // The empty file is still this operation's own failure. Keep the record, and so the
-                // host's path binding, until install, a new projection or a non-empty file.
-                if (failedWrite && q && s.intent) s.intent.emptied = q.emptied;
             }
         });
     }
@@ -250,16 +222,14 @@ export class Item<B extends Header, C> {
     }
     outsideSave(value:C){
         const sample=this.adapter.sample();
-        // An editor is open on a file whose disk changed: never our failed write.
-        this.store.transaction(s=>{this.forgetEmptied(s);this.remember(s,this.current(s,sample))});
-        this.startup(value, undefined); // outsideSave has ended any record already.
+        this.store.transaction(s=>this.remember(s,this.current(s,sample)));
+        this.startup(value);
     }
     diskSaved(value: C, savedGeneration?: number) {
         const sample = this.adapter.sample();
         this.store.transaction(s => {
             this.remember(s,this.current(s,sample));
             s.disk = value;
-            this.contradictEmptied(s, value);
             s.dirty = savedGeneration !== sample.generation || !this.equal(value,s.mine!) || !!s.intent && !s.intent.installed;
         });
     }
@@ -282,14 +252,12 @@ export class Item<B extends Header, C> {
                 return;
             }
             if (place) {
-                this.forgetEmptied(s); // The item no longer holds the recorded path.
                 if (!place.deleted) delete this.session.absence;
                 s.placement = { ...(place.deleted ? {} : s.placement), ...place, ...observation, id: id() };
             }
         });
     }
     diskRemoved(at:Sample<C>){
-        this.store.transaction(s => this.contradictEmptied(s));
         this.retry({path:null,deleted:true},this.observation(at));
         if(this.store.read().placement?.deleted)this.session.absence='gone';
     }
@@ -315,7 +283,6 @@ export class Item<B extends Header, C> {
         return true;
     }
     private revive(s: State<B, C>, mine: C, deleted = s.base) {
-        this.forgetEmptied(s);
         const path = s.placement?.path ?? s.base.path ?? s.previousPath ?? this.adapter.alternatePath(null, null);
         s.placement = { path, deleted: false, shown: mine, id: id(), revival: true, fetchRevision: deleted.deleted && this.link.canFetchDeletedVersion && deleted.rev > 1 ? (deleted.deletedFrom ?? deleted.rev - 1) : undefined };
         return mine;
@@ -393,7 +360,6 @@ export class Item<B extends Header, C> {
                 hold: !!s.replacement, release: s.replacement?.release.slice() ?? [], chunks: Array.from(this.link.chunks?.(head) ?? []) };
             (s.attempts ??= []).push({ put, mine, replacement: s.replacement?.id, wish: s.placement?.id, sending: true });
             if (s.intent) {
-                if (!this.equal(s.intent.sample.value, sample.value) || !this.equal(s.intent.target, mine)) this.forgetEmptied(s);
                 s.intent.sample = sample;
                 s.intent.target = mine;
             }
@@ -424,7 +390,6 @@ export class Item<B extends Header, C> {
                 const path = s.placement?.revival || s.base.deleted || !s.base.path ?
                     this.adapter.alternatePath(s.previousPath ?? s.base.path, p.path) : s.base.path;
                 this.notify(s, 'name-taken', p.op, p.path);
-                this.forgetEmptied(s);
                 s.placement = { ...s.placement, id: id(), shown: attempt.mine, path, deleted: false };
             }
             else if (reply.reason === 'epoch' && p.epoch !== this.link.epoch()) attempt.sending = false;
@@ -519,26 +484,6 @@ export class Item<B extends Header, C> {
             this.adapter.prepare(q);
             return q;
         }
-    }
-    // Any accepted observation of the file other than empty (content, or its removal) ends the
-    // record that the empty file was our own failed write. A later empty file is then an edit.
-    // (outsideSave reaches startup, which carries the record only for an empty file.)
-    private contradictEmptied(s: State<B, C>, observed?: C) {
-        const empty = this.adapter.empty;
-        if (observed === undefined || empty === undefined || !this.equal(observed, empty)) this.forgetEmptied(s);
-    }
-    private forgetEmptied(s: State<B, C>) { if (s.intent?.emptied !== undefined) delete s.intent.emptied; }
-    // The host unbound this file from the item (it now belongs to another).
-    unbound() { this.store.transaction(s => this.forgetEmptied(s)); }
-    // Record, before the host reopens, that this projection's own write read back empty.
-    emptied(q: Projection<B, C>) {
-        this.store.transaction(s => {
-            const i = s.intent;
-            if (i && !i.installed && !i.base.deleted && !s.placement && q.base.path && i.base.op === s.base.op && i.base.op === q.base.op && i.base.path === q.base.path &&
-                i.sample.generation === q.sample.generation && i.sample.diskGeneration === q.sample.diskGeneration &&
-                this.equal(i.sample.value, q.sample.value) && this.equal(i.target, q.target))
-                i.emptied = {item: s.base.item, incarnation: s.base.incarnation, op: i.base.op, path: q.base.path};
-        });
     }
     dispatch() {
         const s = this.store.read(), q = s.intent;

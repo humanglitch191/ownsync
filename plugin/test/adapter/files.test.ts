@@ -21,12 +21,12 @@ const {Transaction}=jiti('@codemirror/state') as typeof import('@codemirror/stat
 const text=new TextEncoder(), decode=(b:ArrayBuffer)=>new TextDecoder().decode(b);
 const file={path:'p'} as TFile;
 function phone(){
-    let bytes:ArrayBuffer|undefined=text.encode('old').buffer,changes=0;
+    let bytes:ArrayBuffer|undefined=text.encode('old').buffer;
     const writes:string[]=[];
     const adapter={
-        stat:async (_p:string)=>bytes?{type:'file',size:bytes.byteLength,mtime:changes}:null,
+        stat:async (_p:string)=>bytes?{type:'file'}:null,
         readBinary:async (_p:string)=>{if(!bytes)throw Error('missing');return bytes.slice(0)},
-        writeBinary:async (_p:string,b:ArrayBuffer)=>{writes.push('write');bytes=b.slice(0);changes++}
+        writeBinary:async (_p:string,b:ArrayBuffer)=>{writes.push('write');bytes=b.slice(0)}
     };
     const workspace={rootSplit:{doc:{querySelectorAll:()=>[]}},activeEditor:null as {file:TFile}|null,getLeavesOfType:()=>[],iterateAllLeaves:(_visit:(leaf:unknown)=>void)=>{}};
     const vault={adapter,async process(f:TFile,cb:(s:string)=>string){
@@ -34,7 +34,7 @@ function phone(){
         await adapter.writeBinary(f.path,text.encode(value).buffer);return value;
     }};
     const app={workspace,vault} as unknown as App;
-    return {app,adapter,vault,workspace,writes,files:new Files(app),set:(b?:ArrayBuffer)=>{bytes=b;changes++}};
+    return {app,adapter,vault,workspace,writes,files:new Files(app),set:(b?:ArrayBuffer)=>{bytes=b}};
 }
 function desktop(p:ReturnType<typeof phone>,t:import('node:test').TestContext){
     Object.assign(globalThis, {window: {require: createRequire(import.meta.url)}});
@@ -395,81 +395,4 @@ test('a '+type+' pane still pointing to a closed note does not block its guarded
     });
     assert.equal((await p.files.note(file,'old','remote')).kind,'installed');
     assert.equal(decode(await p.adapter.readBinary(file.path)),'remote');
-});
-
-for(const kind of ['note','attachment'] as const)test('phone retries a silent empty '+kind+' overwrite',async()=>{
-    const p=phone(),write=p.adapter.writeBinary;
-    let calls=0;
-    p.adapter.writeBinary=async (path,bytes)=>write(path,++calls===1?new ArrayBuffer(0):bytes);
-    const result=kind==='note'?await p.files.note(file,'old','incoming'):
-        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
-    assert.equal(result.kind,'installed');
-    assert.equal(calls,2);
-    assert.equal(decode(await p.adapter.readBinary(file.path)),'incoming');
-});
-for(const kind of ['note','attachment'] as const)test('phone stops after three silent empty '+kind+' writes and reports the write unfinished',async()=>{
-    const p=phone(),write=p.adapter.writeBinary;
-    let calls=0;
-    p.adapter.writeBinary=async path=>{calls++;await write(path,new ArrayBuffer(0))};
-    const result=kind==='note'?await p.files.note(file,'old','incoming'):
-        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
-    assert.deepEqual(result,{kind:'unfinished',reopen:true,emptied:true,reason:kind==='note'?'Published note read back empty':'Published bytes read back empty'});
-    assert.equal(calls,3);
-    assert.equal((await p.adapter.readBinary(file.path)).byteLength,0);
-});
-for(const kind of ['note','attachment'] as const)test('phone never rewrites a non-empty '+kind+' read-back mismatch',async()=>{
-    const p=phone(),write=p.adapter.writeBinary;
-    let calls=0;
-    p.adapter.writeBinary=async path=>{calls++;await write(path,text.encode('someone else').buffer)};
-    const result=kind==='note'?await p.files.note(file,'old','incoming'):
-        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
-    assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);
-    assert.equal(calls,1);
-    assert.equal(decode(await p.adapter.readBinary(file.path)),'someone else');
-});
-test('phone leaves an emptied note unfinished, not changed, once it opens',async()=>{
-    const p=phone(),write=p.adapter.writeBinary;
-    let calls=0;
-    p.adapter.writeBinary=async (path,bytes)=>{if(++calls===1){await write(path,new ArrayBuffer(0));p.workspace.activeEditor={file}}else await write(path,bytes)};
-    assert.equal((await p.files.note(file,'old','incoming')).kind,'unfinished');
-    assert.equal(calls,1);
-});
-test('phone never rewrites an attachment edited after its empty read-back was taken',async()=>{
-    const p=phone(),write=p.adapter.writeBinary,read=p.adapter.readBinary;
-    let calls=0,reads=0;
-    p.adapter.writeBinary=async path=>{calls++;await write(path,new ArrayBuffer(0))};
-    // The first read after our write takes its empty snapshot, then an edit lands before it resolves.
-    p.adapter.readBinary=async path=>{const b=await read(path);if(calls&&++reads===1)p.set(text.encode('edit').buffer);return b};
-    const result=await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
-    assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);
-    assert.equal(calls,1);
-    assert.equal(decode(await read(file.path)),'edit');
-});
-test('phone never rewrites an attachment whose empty file changed while it was checked',async()=>{
-    const p=phone(),write=p.adapter.writeBinary,stat=p.adapter.stat;
-    let calls=0,stats=0;
-    p.adapter.writeBinary=async path=>{calls++;await write(path,new ArrayBuffer(0))};
-    // Someone saves an empty file again between the pre-rewrite stat and read: the mtime moves.
-    p.adapter.stat=async path=>{if(calls&&++stats===3)p.set(new ArrayBuffer(0));return stat(path)};
-    const result=await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
-    assert.equal(result.kind,'unfinished');assert.equal(calls,1);
-});
-// Desktop attachments write through a checked descriptor and have no rewrite path at all.
-test('desktop never retries an empty note read-back and never reports it emptied',async t=>{
-    const p=phone();desktop(p,t);p.set(text.encode('outside').buffer);
-    const write=p.adapter.writeBinary;let calls=0;
-    p.adapter.writeBinary=async path=>{calls++;await write(path,new ArrayBuffer(0))};
-    const result=await p.files.note(file,'outside','incoming');
-    assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);assert.equal(calls,1);
-});
-test('phone keeps a note saved between its empty read-back and the rewrite',async()=>{
-    const p=phone(),write=p.adapter.writeBinary,read=p.adapter.readBinary;
-    let calls=0,reads=0;
-    p.adapter.writeBinary=async (path,bytes)=>{calls++;await write(path,calls===1?new ArrayBuffer(0):bytes)};
-    // The read-back sees our empty file; a save lands before the rewrite's own process read.
-    p.adapter.readBinary=async path=>{if(calls===1&&++reads===2)p.set(text.encode('saved meanwhile').buffer);return read(path)};
-    const result=await p.files.note(file,'old','incoming');
-    assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);
-    assert.equal(calls,1);
-    assert.equal(decode(await read(file.path)),'saved meanwhile');
 });

@@ -36,12 +36,11 @@ export class LocalItem<B extends Header, C> {
     /** Open with the actual disk contents before scheduling any sync passes.
      * The host serializes its disk observations and supplies the same sample
      * generation it would use for an ordinary guarded projection. */
-    // observedPath: the path `disk` was read from. Without it no empty file is taken as our own failed write.
-    static async open<B extends Header,C>(db: ClientDatabase, parts: Parts<B,C>, disk: C | undefined, join?:()=>{base:B;disk:C}|undefined, observedPath?: string | null) {
+    static async open<B extends Header,C>(db: ClientDatabase, parts: Parts<B,C>, disk: C | undefined, join?:()=>{base:B;disk:C}|undefined) {
         const item = new LocalItem(db,parts);
         const observation = structuredClone(disk);
         let adopted:{base:B;disk:C}|undefined;
-        await item.turn(core=>adopted ? core.startup(adopted.disk,undefined) : core.startup(observation,observedPath),true,()=> (adopted=join?.())?.base);
+        await item.turn(core=>core.startup(adopted?.disk??observation),true,()=> (adopted=join?.())?.base);
         return item;
     }
 
@@ -122,8 +121,6 @@ export class LocalItem<B extends Header, C> {
     }
     prepare() { return this.turn(item => item.prepare()); }
     verify(q: NonNullable<State<B,C>["intent"]>) {return this.parts.adapter.verify?.(q)}
-    emptied(q: NonNullable<State<B,C>["intent"]>) { const seen = structuredClone(q); return this.turn(item => item.emptied(seen)); }
-    unbound() { return this.turn(item => item.unbound()); }
     dispatch() { return this.turn(item => item.dispatch()); }
     finish() { return this.turn(item => item.finish()); }
     acknowledgeNotice(op: string) { return this.turn(item => item.acknowledgeNotice(op)); }
