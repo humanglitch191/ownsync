@@ -42,7 +42,7 @@ async function setup(t:TestContext){
         yield {source:'files',path:'Notes/Plan.md',bytes};
     };
     const run=(scope:'full'|'returning device'='returning device',bytes=content)=>writeBackup(capture(bytes),mobileBackup(adapter),scope);
-    return {adapter,run};
+    return {adapter,run,capture};
 }
 
 test('mobile backup reports a permission error with the relative path and preserves its cause',async t=>{
@@ -58,10 +58,29 @@ test('mobile backup reports a permission error with the relative path and preser
     await assert.rejects(output.write(file,content),{message:reason,cause:failure});
 });
 
+for(const name of ['Quota report.md','Disk full notes.md','ENOSPC.md','disk quota exceeded.md']){
+    test('mobile backup ignores storage terms in the path: '+name,async t=>{
+        const {adapter}=await setup(t);
+        const relative='files/'+name;
+        let message='';
+        adapter.writeBinary=async p=>{
+            const reportedPath=name==='disk quota exceeded.md'?relative:'/storage/emulated/0/Vault/'+p;
+            message=reportedPath+': EACCES (Permission denied)';
+            throw Error(message);
+        };
+        const result=await writeBackup(async function*(){
+            yield {source:'files',path:name,bytes:content};
+        },mobileBackup(adapter),'returning device');
+        assert.equal(result.state,'not verified');
+        assert.equal(result.needsAnotherDevice,false);
+        assert.equal(result.reason,'Could not write '+relative+' to the backup on this device: '+message);
+    });
+}
+
 for(const scope of ['full','returning device'] as const){
     test('mobile no-room advice matches the '+scope+' scope',async t=>{
         const {adapter,run}=await setup(t);
-        adapter.writeBinary=async()=>{throw Error('No space left on device')};
+        adapter.writeBinary=async()=>{throw Error('write failed: ENOSPC (No space left on device)')};
         const result=await run(scope);
         assert.equal(result.state,'not verified');
         assert.ok(result.required && result.required>content.length);
@@ -78,11 +97,26 @@ test('mobile backup also recognizes storage error codes and quota errors',async 
     const {adapter}=await setup(t);
     const output=await mobileBackup(adapter).begin();
     const errors=[{code:'ENOSPC'},{code:'EDQUOT'},{name:'QuotaExceededError'},
-        {message:'Not enough space'},{message:'Quota reached'},{message:'Disk full'}];
+        {message:'Not enough space'},{message:'No space left on device'},{message:'write failed: EDQUOT'},
+        {message:'Disk quota exceeded'},{message:'write failed: QuotaExceededError'}];
     for(const error of errors){
         adapter.writeBinary=async()=>{throw error};
         await assert.rejects(output.write(file,content),{code:'ENOSPC'});
     }
+});
+
+test('a previous full mobile backup keeps returning-device space advice on retry',async t=>{
+    const {adapter,capture}=await setup(t);
+    const destination=mobileBackup(adapter);
+    const move=()=>destination.forMove!('b'.repeat(64),false);
+    const first=await writeBackup(capture(content),await move(),'full');
+    assert.equal(first.state,'verified',JSON.stringify(first));
+    adapter.writeBinary=async()=>{throw Error('write failed: ENOSPC')};
+    const retry=await writeBackup(capture(new Uint8Array([1])),await move(),'returning device');
+    assert.equal(retry.state,'not verified');
+    assert.equal(retry.needsAnotherDevice,false);
+    assert.match(retry.reason,/^This device ran out of space for the backup\./);
+    assert.doesNotMatch(retry.reason,/another device/);
 });
 
 test('mobile backup tolerates a failed mkdir when the directory exists',async t=>{

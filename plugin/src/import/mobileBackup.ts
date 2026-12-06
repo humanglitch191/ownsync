@@ -7,12 +7,13 @@ type Adapter=Pick<DataAdapter,'exists'|'mkdir'|'list'|'readBinary'|'write'|'writ
 const rootPattern=/^\.ownsync-backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-[a-f0-9]{64}(?:\/delta)?)?\/(verified|unverified)$/;
 const full=()=>Object.assign(Error('The backup could not be written on this device.'),{code:'ENOSPC'});
 
-function backupWriteError(relative:string,error:unknown){
+function backupWriteError(relative:string,path:string,error:unknown){
     const details=error && typeof error==='object'?error:{};
-    const message='message' in details?String(details.message):String(error);
     if(('code' in details && (details.code==='ENOSPC' || details.code==='EDQUOT')) ||
-        ('name' in details && details.name==='QuotaExceededError') ||
-        /ENOSPC|no space left|not enough space|quota|disk full/i.test(message))return full();
+        ('name' in details && details.name==='QuotaExceededError'))return full();
+    const message='message' in details?String(details.message):String(error);
+    const detail=message.split(path).join(' ').split(relative).join(' ');
+    if(/\bENOSPC\b|\bEDQUOT\b|no space left on device|not enough space|disk quota exceeded|QuotaExceededError/i.test(detail))return full();
     return Object.assign(Error('Could not write '+relative+' to the backup on this device: '+message),{cause:error});
 }
 
@@ -50,11 +51,12 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             ...mobileBackupDirectory(adapter,root),location:root,
             async write(relative:string,bytes:Uint8Array){
                 if(!visiblePath(relative))throw Error('Invalid mobile backup path.');
-                const parts=relative.split('/');let dir=root;
+                const parts=relative.split('/');let dir=root,target=root;
                 try{
                     for(const name of parts.slice(0,-1)){
                         dir+='/'+name;
                         if(folders.has(dir))continue;
+                        target=dir;
                         try{await adapter.mkdir(dir)}catch(error){
                             const existing=await adapter.stat(dir).catch(()=>null);
                             if(existing?.type!=='folder')throw error;
@@ -62,6 +64,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                         folders.add(dir);
                     }
                     const file=root+'/'+relative;
+                    target=file;
                     if(bytes.length===0)await adapter.write(file,'');
                     else await adapter.writeBinary(file,Uint8Array.from(bytes).buffer);
                     if((await adapter.stat(file))?.size!==bytes.length){
@@ -70,7 +73,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                         if(saved.length!==bytes.length || !saved.every((byte,index)=>byte===bytes[index]))
                             throw Error('Saved contents do not match the original.');
                     }
-                }catch(error){throw backupWriteError(relative,error)}
+                }catch(error){throw backupWriteError(relative,target,error)}
             },
             async publish(){const location=await publish();verified?.(location);return location},
             discard:async()=>root,
@@ -89,8 +92,8 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             const container='.ownsync-backup-'+new Date().toISOString().replace(/[:.]/g,'-');
             if(await adapter.exists(container))throw Error('A backup already exists at '+container+'.');
             const root=container+'/unverified',location=container+'/verified';
-            try{await adapter.mkdir(container)}catch(error){throw backupWriteError(container,error)}
-            try{await adapter.mkdir(root)}catch(error){throw backupWriteError('unverified',error)}
+            try{await adapter.mkdir(container)}catch(error){throw backupWriteError(container,container,error)}
+            try{await adapter.mkdir(root)}catch(error){throw backupWriteError('unverified',root,error)}
             return output(root,async()=>{await adapter.rename(root,location);return location});
         },
     };
