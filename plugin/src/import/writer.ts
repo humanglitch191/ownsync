@@ -18,6 +18,8 @@ export interface BackupDestination {
         write(path: string, bytes: Uint8Array): Promise<void>;
         publish(): Promise<string>;
         discard(): Promise<void | string>;
+        // Set after publish when this attempt's staging folder could not be removed.
+        leftover?(): string | undefined;
         location: string;
     }>;
 }
@@ -69,8 +71,9 @@ async function verify(directory: BackupDirectory, files: RecordInfo[]) {
 }
 
 /** Reopen a backup independently of the legacy store. Notes and attachments are ordinary files. */
-export async function openBackup(directory: BackupDirectory) {
-    const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await directory.read(manifest)));
+// A caller that already holds the manifest bytes passes them so the files are checked against exactly those rows.
+export async function openBackup(directory: BackupDirectory, manifestBytes?: Uint8Array) {
+    const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes ?? await directory.read(manifest)));
     if (!raw || typeof raw !== 'object' || !('format' in raw) || raw.format !== 'ownsync-0.2.6' ||
         !('scope' in raw) || (raw.scope !== 'full' && raw.scope !== 'returning device') ||
         !('files' in raw) || !Array.isArray(raw.files)) throw Error('Unsupported backup inventory');
@@ -85,7 +88,7 @@ export async function openBackup(directory: BackupDirectory) {
 }
 
 export type BackupResult =
-    | { state: 'verified'; location: string; required: number }
+    | { state: 'verified'; location: string; required: number; partial?: string }
     | { state: 'not verified'; reason: string; required?: number; needsAnotherDevice: boolean; partial?: string };
 
 function outOfSpace(error: unknown) {
@@ -165,11 +168,13 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
         if (checkCollection(expected.inventory, reopened.inventory, required, available).state !== 'verified' ||
             checkCollection(expected.local, current.inventory, required, available).state !== 'verified' ||
             await digest(await output.read(manifest)) !== await digest(listing)) throw Error('Backup inventory changed during verification');
-        return { state: 'verified', location: await output.publish(), required };
+        const location = await output.publish();
+        const leftover = output.leftover?.();
+        return { state: 'verified', location, required, ...(leftover && { partial: leftover }) };
     } catch (error) {
         let partial = error && typeof error === 'object' && 'partial' in error && typeof error.partial === 'string'
             ? error.partial : undefined;
-        if (output) try { partial = (await output.discard()) || undefined; } catch { partial = output.location }
+        if (output) try { partial = (await output.discard()) || partial; } catch { partial = output.location }
         const noRoom = outOfSpace(error);
         const needsAnotherDevice = noRoom && scope === 'full';
         let reason = error instanceof Error ? error.message : String(error);
@@ -188,6 +193,7 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
                 reason = 'Backup needs ' + size + '. Start the move from another device.';
             }
         }
+        if (partial) reason += ' An unconfirmed backup folder may remain at ' + partial + '.';
         return { state: 'not verified', reason, required, needsAnotherDevice, ...(partial && { partial }) };
     }
 }

@@ -89,7 +89,8 @@ export async function backupLocalWork(app:App, pluginDir:string, vaultId:string,
             signal.throwIfAborted();
             throw Error(result.reason);
         }
-        show('Your verified backup is in '+result.location+(phone?' inside this vault.':'.'));
+        show('Your verified backup is in '+result.location+(phone?' inside this vault.':'.')+
+            (result.partial?' An unconfirmed backup folder may remain at '+result.partial+'.':''));
         return result.location;
     }finally{showLeft()}
 }

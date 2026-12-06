@@ -1,5 +1,5 @@
 // The desktop caller supplies Obsidian's Node modules when it opens the import artifact.
-import {moveFolder,publishedAfterFailure} from './backupFolder';
+import {moveFolder,publishedAfterFailure,type Publish} from './backupFolder';
 import type { BackupDestination, BackupDirectory } from './writer';
 
 type FS = Pick<typeof import('fs/promises'), 'lstat' | 'mkdir' | 'mkdtemp' | 'readFile' | 'readdir' | 'realpath' | 'rename' | 'rm' | 'rmdir' | 'statfs' | 'open'>;
@@ -44,8 +44,8 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
         const {bavail,bsize}=await fs.statfs(outside);
         return Math.min(Number.MAX_SAFE_INTEGER,bavail*bsize);
     };
-    function output(root:string,publish:(manifest:()=>Uint8Array|undefined)=>Promise<string>,discard:()=>Promise<void|string>){
-        let manifest:Uint8Array|undefined;
+    function output(root:string,publish:Publish,discard:()=>Promise<void|string>){
+        let manifest:Uint8Array|undefined,left:string|undefined;
         return {
             ...desktopBackupDirectory(fs, path, root),
             location: root,
@@ -57,7 +57,7 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
                 finally { await handle.close(); }
                 if (relative === 'inventory.json') manifest = bytes.slice();
             },
-            publish: () => publish(() => manifest), discard,
+            publish: () => publish(() => manifest, p => { left = p }), leftover: () => left, discard,
         };
     }
     return {available,
@@ -78,10 +78,15 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
                 try{if(!(await fs.readdir(container)).length)await fs.rmdir(container)}catch{/* keep the original error */}
                 throw error;
             }
-            return output(root,async manifest=>{
+            return output(root,async(manifest,leftover)=>{
                 const final=path.join(container,'verified');
                 try{await fs.rename(root,final)}catch(error){
-                    if(!await publishedAfterFailure(()=>fs.lstat(final).then(s=>s.isDirectory(),()=>false),desktopBackupDirectory(fs,path,final),manifest()))throw error;
+                    const published=await publishedAfterFailure(()=>fs.lstat(final).then(s=>s.isDirectory(),()=>false),desktopBackupDirectory(fs,path,final),manifest());
+                    if(!published){
+                        if(published===undefined && error && typeof error==='object')Object.assign(error,{partial:final});
+                        throw error;
+                    }
+                    try{await fs.rm(root,{recursive:true,force:true})}catch{leftover(root)}
                 }
                 return final;
             },async()=>{

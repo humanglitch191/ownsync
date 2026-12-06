@@ -259,7 +259,7 @@ for(const fault of ['cleanup denied','already removed'] as const){
             }};
         }});
         assert.equal(failed.state,'not verified');
-        assert.equal(failed.reason,'Write failed');
+        assert.equal(failed.reason,'Write failed'+(fault==='cleanup denied'?' An unconfirmed backup folder may remain at '+pending+'.':''));
         if(fault==='cleanup denied'){
             assert.equal(failed.partial,pending);
             assert.ok((await fs.stat(pending)).isDirectory());
@@ -308,4 +308,17 @@ test('an ambiguous first keyed desktop publish that completed counts as publishe
     const destination=await desktopBackup(disk,path,vaultPath,temp);
     const result=await writeReturningBackup(source,await destination.forMove!('c'.repeat(64),false));
     assert.equal(result.state,'verified',JSON.stringify(result));
+});
+
+test('an identical desktop re-backup whose rename failed removes its staging folder',async t=>{
+    const {source,vaultPath,temp}=await setup(t);
+    const first=await writeReturningBackup(source,await desktopBackup(fs,path,vaultPath,temp));
+    assert.equal(first.state,'verified');
+    const disk:typeof fs={...fs,async rename(from,to){
+        await fs.cp(first.location,String(to),{recursive:true});
+        throw Error('acknowledgement lost');
+    }};
+    const result=await writeReturningBackup(source,await desktopBackup(disk,path,vaultPath,temp));
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    for(const d of await fs.readdir(temp))await assert.rejects(fs.stat(path.join(temp,d,'unverified')),{code:'ENOENT'});
 });

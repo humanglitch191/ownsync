@@ -1,4 +1,4 @@
-import {moveFolder,publishedAfterFailure} from './backupFolder';
+import {moveFolder,publishedAfterFailure,type Publish} from './backupFolder';
 import type {DataAdapter} from 'obsidian';
 import {visiblePath} from '../core/table/path';
 import type {BackupDestination,BackupDirectory} from './writer';
@@ -53,16 +53,11 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
     const mkdir=(p:string)=>adapter.mkdir(p).catch((error:unknown)=>{throw backupError('Could not create '+p+' for the backup',error,p)});
     const rename=(a:string,b:string)=>adapter.rename(a,b).catch((error:unknown)=>{throw backupError('Could not rename '+a+' to '+b+' for the backup',error,a,b)});
     const remove=(p:string)=>adapter.rmdir(p,true).catch((error:unknown)=>{throw backupError('Could not remove '+p+' for the backup',error,p)});
-    // Obsidian's rmdir is recursive whatever the flag says, so look first.
-    async function removeIfEmpty(p:string){
-        const left=await adapter.list(p);
-        if(!left.files.length && !left.folders.length)await adapter.rmdir(p,false);
-    }
-    function output(root:string,publish:(manifest:()=>Uint8Array|undefined)=>Promise<string>,parent?:string){
+    function output(root:string,publish:Publish){
         const folders=new Set([root]);
-        let published=false,manifest:Uint8Array|undefined;
+        let published=false,manifest:Uint8Array|undefined,left:string|undefined;
         return {
-            ...mobileBackupDirectory(adapter,root),location:root,
+            ...mobileBackupDirectory(adapter,root),location:root,leftover:()=>left,
             async write(relative:string,bytes:Uint8Array){
                 if(!visiblePath(relative))throw Error('Invalid mobile backup path.');
                 const parts=relative.split('/');let dir=root,target=root;
@@ -105,7 +100,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                 }
             },
             async publish(){
-                const location=await publish(()=>manifest);
+                const location=await publish(()=>manifest,p=>{left=p});
                 published=true;
                 verified?.(location);
                 return location;
@@ -115,11 +110,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                 try{await remove(root)}catch{
                     if(await exists(root).catch(()=>true))return root;
                 }
-                if(!parent)return;
-                // Only an empty container goes. A verified backup beside it must survive.
-                try{await removeIfEmpty(parent)}catch{
-                    if(await exists(parent).catch(()=>true))return parent;
-                }
+                // The container stays: Android's rmdir is recursive whatever the flag, so an empty parent is left alone.
             },
         };
     }
@@ -146,15 +137,21 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             const root=container+'/unverified',location=container+'/verified';
             await mkdir(container);
             try{await mkdir(root)}catch(error){
-                try{await removeIfEmpty(container)}catch{throw Object.assign(error as Error,{partial:container})}
+                // The failure may have been reported after the folder was created. Remove only our own staging folder.
+                try{if(await exists(root))await remove(root)}catch{throw Object.assign(error as Error,{partial:root})}
                 throw error;
             }
-            return output(root,async manifest=>{
+            return output(root,async(manifest,leftover)=>{
                 try{await rename(root,location)}catch(error){
-                    if(!await publishedAfterFailure(()=>adapter.exists(location),mobileBackupDirectory(adapter,location),manifest()))throw error;
+                    const published=await publishedAfterFailure(()=>adapter.exists(location),mobileBackupDirectory(adapter,location),manifest());
+                    if(!published){
+                        if(published===undefined && error && typeof error==='object')Object.assign(error,{partial:location});
+                        throw error;
+                    }
+                    try{if(await exists(root))await remove(root)}catch{leftover(root)}
                 }
                 return location;
-            },container);
+            });
         },
     };
 }

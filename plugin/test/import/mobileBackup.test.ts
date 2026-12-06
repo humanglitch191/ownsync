@@ -8,6 +8,12 @@ import {mobileBackup,mobileBackupDirectory} from '../../src/import/mobileBackup'
 import {openBackup,writeBackup,type BackupFile} from '../../src/import/writer';
 
 const file='files/Notes/Plan.md';
+// Android's rmdir is recursive, so an empty container is left in place. Nothing else may remain.
+async function assertOnlyEmptyContainers(adapter:{list(p:string):Promise<{files:string[];folders:string[]}>}){
+    const root=await adapter.list('/');
+    assert.deepEqual(root.files,[]);
+    for(const folder of root.folders)assert.deepEqual(await adapter.list(folder),{files:[],folders:[]});
+}
 const content=new TextEncoder().encode('unsent edit');
 
 async function setup(t:TestContext){
@@ -219,7 +225,7 @@ test('the final mobile backup check rejects a file truncated after its write che
     assert.equal(result.state,'not verified');
     assert.equal(result.reason,'Damaged backup file '+file);
     assert.equal(result.needsAnotherDevice,false);
-    assert.deepEqual((await adapter.list('/')).folders,[]);
+    await assertOnlyEmptyContainers(adapter);
 });
 
 test('mobile backup reports same-length corrupt reread bytes as a verification failure',async t=>{
@@ -276,7 +282,7 @@ for(const scope of ['returning device','full'] as const){
             ' Free up space and try again. If it still fails, report this message.'+
             (scope==='full'?' You can also start the move from a computer.':''));
         assert.equal(result.partial,undefined);
-        assert.deepEqual((await adapter.list('/')).folders,[]);
+        await assertOnlyEmptyContainers(adapter);
     });
 }
 
@@ -303,7 +309,7 @@ for(const phase of ['container','delta','unverified'] as const){
     });
 }
 
-test('local backup removes its container if unverified mkdir fails',async t=>{
+test('local backup leaves only an empty container if unverified mkdir fails',async t=>{
     const {adapter,run}=await setup(t);
     const mkdir=adapter.mkdir;
     adapter.mkdir=async p=>{
@@ -313,7 +319,7 @@ test('local backup removes its container if unverified mkdir fails',async t=>{
     const result=await run();
     assert.equal(result.state,'not verified');
     assert.equal(result.partial,undefined);
-    assert.deepEqual((await adapter.list('/')).folders,[]);
+    await assertOnlyEmptyContainers(adapter);
 });
 
 test('discarding a populated mobile Move output leaves verified and previous intact',async t=>{
@@ -440,7 +446,7 @@ test('standalone mobile discard removes unverified and an empty container but ne
     assert.equal(await adapter.exists(container+'/verified/kept.md'),true);
     const empty=await mobileBackup(adapter).begin();
     assert.equal(await empty.discard(),undefined);
-    assert.equal(await adapter.exists(path.posix.dirname(empty.location)),false);
+    assert.equal(await adapter.exists(path.posix.dirname(empty.location)),true);
 });
 
 test('a persistent refusal to remove previous does not block a Move retry',async t=>{
@@ -547,16 +553,114 @@ test('a failure to create unverified never removes a sibling in a non-empty cont
     assert.equal(new TextDecoder().decode(await adapter.readBinary(kept)),'kept');
 });
 
-test('mobile container removal looks first because the host rmdir is recursive',async t=>{
+test('mobile never removes a container folder',async t=>{
     const {adapter,run}=await setup(t);
-    const rmdir=adapter.rmdir,calls:Array<[string,boolean|undefined]>=[];
-    const mkdir=adapter.mkdir;
-    adapter.mkdir=async p=>{
-        if(p.endsWith('/unverified'))throw Error('Unable to create directory, unknown reason');
-        await mkdir(p);
-    };
-    adapter.rmdir=async(p,recursive)=>{calls.push([p,recursive]);await rmdir(p,recursive)};
+    const rmdir=adapter.rmdir,calls:string[]=[];
+    adapter.rmdir=async(p,recursive)=>{calls.push(p);await rmdir(p,recursive)};
+    const writeBinary=adapter.writeBinary;
+    adapter.writeBinary=async()=>{throw Error('FILE_NOTCREATED')};
     await run();
-    assert.equal(calls.length,1);
-    assert.notEqual(calls[0]?.[1],true);
+    adapter.writeBinary=writeBinary;
+    assert.ok(calls.length>0);
+    assert.ok(calls.every(p=>p.endsWith('/unverified')),calls.join(','));
+});
+
+test('the manifest is read once: a backup replaced after the comparison is not accepted',async t=>{
+    const {adapter,capture}=await setup(t);
+    const old=await writeBackup(capture(new Uint8Array([1])),mobileBackup(adapter),'returning device');
+    assert.equal(old.state,'verified');
+    const rename=adapter.rename;
+    let manifestReads=0;
+    const readBinary=adapter.readBinary;
+    adapter.rename=async(from,to)=>{
+        // The attempt's own backup lands under the final name, then the rename reports failure.
+        await rename(from,to);
+        throw Error('acknowledgement lost');
+    };
+    adapter.readBinary=async p=>{
+        if(p.endsWith('/verified/inventory.json') && ++manifestReads===2){
+            // A second read of the manifest would see a different, internally valid backup.
+            return readBinary(old.location+'/inventory.json');
+        }
+        return readBinary(p);
+    };
+    const result=await writeBackup(capture(new Uint8Array([2])),mobileBackup(adapter),'returning device');
+    assert.equal(manifestReads,1,'inventory.json is read once after the ambiguous rename');
+    assert.equal(result.state,'verified',JSON.stringify(result));
+});
+
+test('an unverified folder created before mkdir reported failure is removed, or reported when it cannot be',async t=>{
+    for(const denied of [false,true]){
+        const {adapter,run}=await setup(t);
+        const mkdir=adapter.mkdir,rmdir=adapter.rmdir;
+        adapter.mkdir=async p=>{
+            await mkdir(p);
+            if(p.endsWith('/unverified'))throw Error('Unable to create directory, unknown reason');
+        };
+        adapter.rmdir=async(p,recursive)=>{
+            if(denied && p.endsWith('/unverified'))throw Error('Permission denied');
+            await rmdir(p,recursive);
+        };
+        const result=await run();
+        assert.equal(result.state,'not verified');
+        if(denied){
+            assert.ok(result.partial?.endsWith('/unverified'),JSON.stringify(result));
+            assert.ok(result.reason.endsWith(' An unconfirmed backup folder may remain at '+result.partial+'.'));
+        }else{
+            assert.equal(result.partial,undefined);
+            await assertOnlyEmptyContainers(adapter);
+        }
+    }
+});
+
+test('a completed rename followed by a manifest read error reports the unconfirmed folder',async t=>{
+    const {adapter,run}=await setup(t);
+    const rename=adapter.rename,readBinary=adapter.readBinary;
+    let renamed=false;
+    adapter.rename=async(from,to)=>{
+        await rename(from,to);
+        renamed=true;
+        throw Error('acknowledgement lost');
+    };
+    adapter.readBinary=async p=>{
+        if(renamed && p.endsWith('/verified/inventory.json'))throw Error('transient read failure');
+        return readBinary(p);
+    };
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.ok(result.partial?.endsWith('/verified'),JSON.stringify(result));
+    assert.ok(result.reason.endsWith(' An unconfirmed backup folder may remain at '+result.partial+'.'));
+});
+
+test('an identical re-backup whose rename failed without moving removes its staging folder, or reports it',async t=>{
+    for(const denied of [false,true]){
+        const {adapter,capture}=await setup(t);
+        const first=await writeBackup(capture(content),mobileBackup(adapter),'returning device');
+        assert.equal(first.state,'verified');
+        const rename=adapter.rename,rmdir=adapter.rmdir;
+        adapter.rename=async(from,to)=>{
+            // The destination already holds an identical backup and the source stays in place.
+            await copyTree(adapter,first.location,to);
+            throw Error('acknowledgement lost');
+        };
+        adapter.rmdir=async(p,recursive)=>{
+            if(denied && p.endsWith('/unverified'))throw Error('Permission denied');
+            await rmdir(p,recursive);
+        };
+        void rename;
+        const result=await writeBackup(capture(content),mobileBackup(adapter),'returning device');
+        if(result.state!=='verified'){
+            // The copied manifest matches only if this attempt wrote identical bytes.
+            assert.fail(JSON.stringify(result));
+        }
+        const containers=(await adapter.list('/')).folders;
+        const staged=(await Promise.all(containers.map(async c=>(await adapter.exists(c+'/unverified'))?c+'/unverified':undefined))).filter(Boolean);
+        if(denied){
+            assert.equal(staged.length,1);
+            assert.equal(result.partial,staged[0]);
+        }else{
+            assert.equal(staged.length,0);
+            assert.equal(result.partial,undefined);
+        }
+    }
 });

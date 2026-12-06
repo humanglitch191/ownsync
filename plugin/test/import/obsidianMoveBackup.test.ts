@@ -151,6 +151,6 @@ test('cancelling during the source verification pass prevents publication',async
     }),{name:'AbortError'});
     assert.equal(scratchReads,2);
     const containers=(await adapter.list('/')).folders.filter(p=>p.startsWith('.ownsync-backup-'));
-    assert.deepEqual(containers,[]);
+    for(const container of containers)assert.deepEqual(await adapter.list(container),{files:[],folders:[]});
     assert.ok(!notices.some(message=>message.includes('Your verified backup')));
 });

@@ -2,6 +2,7 @@ import {hex,sha256} from '../../../protocol/ownsync';
 import {openBackup,type BackupDestination,type BackupDirectory} from './writer';
 
 type Output=Awaited<ReturnType<BackupDestination['begin']>>;
+export type Publish=(manifest:()=>Uint8Array|undefined,leftover:(path:string)=>void)=>Promise<string>;
 interface FolderPort {
     containers():Promise<string[]>;
     createContainer(name:string):Promise<string>;
@@ -10,19 +11,22 @@ interface FolderPort {
     rename(from:string,to:string):Promise<unknown>;
     remove(path:string):Promise<unknown>;
     directory(path:string):BackupDirectory;
-    output(path:string,publish:(manifest:()=>Uint8Array|undefined)=>Promise<string>):Output;
+    output(path:string,publish:Publish):Output;
 }
 
 // A rename can complete and still report failure. The final folder counts as published only if it
 // validates and its manifest is byte-identical to the one this attempt wrote and verified.
-export async function publishedAfterFailure(exists:()=>Promise<boolean>,directory:BackupDirectory,written:Uint8Array|undefined){
+// Returns undefined when a read error leaves the folder's state unconfirmed.
+export async function publishedAfterFailure(exists:()=>Promise<boolean>,directory:BackupDirectory,written:Uint8Array|undefined):Promise<boolean|undefined>{
     try{
         if(!written || !await exists())return false;
         const digest=async(bytes:Uint8Array)=>hex(await sha256(bytes));
-        if(await digest(await directory.read('inventory.json'))!==await digest(written))return false;
-        await openBackup(directory);
+        // One snapshot is compared and then used to check every file.
+        const snapshot=await directory.read('inventory.json');
+        if(await digest(snapshot)!==await digest(written))return false;
+        await openBackup(directory,snapshot);
         return true;
-    }catch{return false}
+    }catch{return undefined}
 }
 
 // The vault, member and move generation identify one private backup. 'previous'
@@ -53,7 +57,7 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
     const existing=await port.exists(verified)?{directory:port.directory(verified),location:verified}:undefined;
     return {available,existing,async begin(){
         await port.mkdir(pending);
-        return port.output(pending,async manifest=>{
+        return port.output(pending,async(manifest,leftover)=>{
             if(existing){
                 if(previousLeft){
                     await port.remove(previous);
@@ -62,7 +66,13 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
                 await port.rename(verified,previous);
             }
             try{await port.rename(pending,verified)}catch(error){
-                if(!await publishedAfterFailure(()=>port.exists(verified),port.directory(verified),manifest()))throw error;
+                const published=await publishedAfterFailure(()=>port.exists(verified),port.directory(verified),manifest());
+                if(!published){
+                    if(published===undefined && error && typeof error==='object')Object.assign(error,{partial:verified});
+                    throw error;
+                }
+                // The rename may have left this attempt's staging copy behind.
+                try{if(await port.exists(pending))await port.remove(pending)}catch{leftover(pending)}
             }
             if(existing)try{await port.remove(previous)}catch{
                 // The verified backup is already published. Setup on the next retry can remove previous.
