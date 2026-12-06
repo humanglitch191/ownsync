@@ -85,7 +85,7 @@ async function setup(t:TestContext, vaultId:string, incomplete=false){
         write:(p:string,text:string)=>fs.writeFile(path.join(root,p),text),
         writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(path.join(root,p),new Uint8Array(bytes)),
         rename:(from:string,to:string)=>fs.rename(path.join(root,from),path.join(root,to)),
-        rmdir:(p:string,recursive?:boolean)=>fs.rm(path.join(root,p),{recursive}),
+        rmdir:(p:string,recursive?:boolean)=>(recursive?fs.rm(path.join(root,p),{recursive:true}):fs.rmdir(path.join(root,p))),
     };
     const files=new Map(await Promise.all(['Plan.md','Big.bin'].map(async p=>[p,{path:p,stat:await adapter.stat(p)}] as const)));
     const view=new obsidian.MarkdownView(files.get('Plan.md'),{lineCount:()=>1,getLine:()=>'unsaved',getValue:()=>'unsaved'});

@@ -271,3 +271,14 @@ for(const fault of ['cleanup denied','already removed'] as const){
         assert.equal(decode(await backup.read('files/Plan.md')),'Plan');
     });
 }
+
+test('standalone desktop backup keeps verified when publish completes but its rename rejects',async t=>{
+    const {source,vaultPath,temp}=await setup(t);
+    const disk:typeof fs={...fs,async rename(from,to){
+        await fs.rename(from,to);
+        throw Error('acknowledgement lost');
+    }};
+    const result=await writeReturningBackup(source,await desktopBackup(disk,path,vaultPath,temp));
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    await openBackup(desktopBackupDirectory(fs,path,result.location));
+});

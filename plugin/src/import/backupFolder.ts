@@ -12,6 +12,15 @@ interface FolderPort {
     output(path:string,publish:()=>Promise<string>):Output;
 }
 
+// A rename can complete and still report failure. A backup that now validates under its final name is published.
+export async function publishedAfterFailure(exists:()=>Promise<boolean>,directory:BackupDirectory){
+    try{
+        if(!await exists())return false;
+        await openBackup(directory);
+        return true;
+    }catch{return false}
+}
+
 // The vault, member and move generation identify one private backup. 'previous'
 // bridges the two renames on filesystems that cannot replace a populated folder.
 export async function moveFolder(key:string,delta:boolean,prefix:string,port:FolderPort,available:BackupDestination['available']):Promise<BackupDestination>{
@@ -27,10 +36,12 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
     const root=delta?container+'/delta':container;
     if(delta && !await port.exists(root))await port.mkdir(root);
     const verified=root+'/verified',pending=root+'/unverified',previous=root+'/previous';
+    let previousLeft=false;
     if(await port.exists(previous)){
         if(await port.exists(verified)){
             await openBackup(port.directory(verified));
-            await port.remove(previous);
+            // A refusal here must not block reuse. Both folders stay until rotation can proceed.
+            try{await port.remove(previous)}catch{previousLeft=true}
         }
         else await port.rename(previous,verified);
     }
@@ -39,8 +50,16 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
     return {available,existing,async begin(){
         await port.mkdir(pending);
         return port.output(pending,async()=>{
-            if(existing)await port.rename(verified,previous);
-            await port.rename(pending,verified);
+            if(existing){
+                if(previousLeft){
+                    await port.remove(previous);
+                    previousLeft=false;
+                }
+                await port.rename(verified,previous);
+            }
+            try{await port.rename(pending,verified)}catch(error){
+                if(!existing || !await publishedAfterFailure(()=>port.exists(verified),port.directory(verified)))throw error;
+            }
             if(existing)try{await port.remove(previous)}catch{
                 // The verified backup is already published. Setup on the next retry can remove previous.
             }

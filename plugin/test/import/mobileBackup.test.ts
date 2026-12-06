@@ -36,7 +36,7 @@ async function setup(t:TestContext){
         write:(p:string,text:string)=>fs.writeFile(absolute(p),text),
         writeBinary:(p:string,bytes:ArrayBuffer)=>fs.writeFile(absolute(p),new Uint8Array(bytes)),
         rename:(from:string,to:string)=>fs.rename(absolute(from),absolute(to)),
-        rmdir:(p:string,recursive?:boolean)=>fs.rm(absolute(p),{recursive}),
+        rmdir:(p:string,recursive?:boolean)=>(recursive?fs.rm(absolute(p),{recursive:true}):fs.rmdir(absolute(p))),
     };
     const capture=(bytes:Uint8Array)=>async function*():AsyncIterable<BackupFile>{
         yield {source:'files',path:'Notes/Plan.md',bytes};
@@ -222,7 +222,7 @@ test('the final mobile backup check rejects a file truncated after its write che
     assert.deepEqual((await adapter.list('/')).folders,[]);
 });
 
-test('mobile backup reports corrupt reread bytes as a write failure',async t=>{
+test('mobile backup reports same-length corrupt reread bytes as a verification failure',async t=>{
     const {adapter,run}=await setup(t);
     const stat=adapter.stat;
     adapter.stat=async p=>{
@@ -233,7 +233,8 @@ test('mobile backup reports corrupt reread bytes as a write failure',async t=>{
     adapter.writeBinary=(p,bytes)=>writeBinary(p,p.endsWith('/'+file)?new ArrayBuffer(bytes.byteLength):bytes);
     const result=await run();
     assert.equal(result.state,'not verified');
-    assert.match(result.reason,/^Could not write files\/Notes\/Plan\.md to the backup on this device: the saved file contents do not match after 3 attempts\. This can mean the device is low on storage/);
+    assert.equal(result.reason,'Could not verify '+file+' in the backup on this device: saved contents differ');
+    assert.doesNotMatch(result.reason,/low on storage/);
     assert.equal(result.needsAnotherDevice,false);
 });
 
@@ -396,4 +397,75 @@ test('mobile Move verifies a replacement even if previous cannot be removed yet'
     assert.equal(retry.state,'verified');
     assert.equal(retry.location,second.location);
     assert.equal(await adapter.exists(previous),false);
+});
+
+test('mobile backup reports an oversized read-back as a verification failure, not low storage',async t=>{
+    const {adapter,run}=await setup(t);
+    const stat=adapter.stat;
+    adapter.stat=async p=>{
+        const actual=await stat(p);
+        return actual && p.endsWith('/'+file)?{...actual,size:0}:actual;
+    };
+    const writeBinary=adapter.writeBinary;
+    adapter.writeBinary=(p,bytes)=>writeBinary(p,p.endsWith('/'+file)?new ArrayBuffer(bytes.byteLength+5):bytes);
+    const result=await run();
+    assert.equal(result.state,'not verified');
+    assert.equal(result.reason,'Could not verify '+file+' in the backup on this device: saved contents differ');
+    assert.equal(result.needsAnotherDevice,false);
+});
+
+test('standalone mobile backup keeps verified when publish completes but its rename rejects',async t=>{
+    const {adapter,run}=await setup(t);
+    const rename=adapter.rename;
+    adapter.rename=async(from,to)=>{
+        await rename(from,to);
+        throw Error('native acknowledgement lost');
+    };
+    const result=await run();
+    assert.equal(result.state,'verified',JSON.stringify(result));
+    assert.ok(result.location.endsWith('/verified'));
+    const backup=await openBackup(mobileBackupDirectory(adapter,result.location));
+    assert.deepEqual(await backup.read(file),content);
+});
+
+test('standalone mobile discard removes unverified and an empty container but never verified',async t=>{
+    const {adapter}=await setup(t);
+    const output=await mobileBackup(adapter).begin();
+    const container=path.posix.dirname(output.location);
+    await adapter.mkdir(container+'/verified');
+    await adapter.write(container+'/verified/kept.md','kept');
+    await output.write(file,content);
+    assert.equal(await output.discard(),undefined);
+    assert.equal(await adapter.exists(output.location),false);
+    assert.equal(await adapter.exists(container+'/verified/kept.md'),true);
+    const empty=await mobileBackup(adapter).begin();
+    assert.equal(await empty.discard(),undefined);
+    assert.equal(await adapter.exists(path.posix.dirname(empty.location)),false);
+});
+
+test('a persistent refusal to remove previous does not block a Move retry',async t=>{
+    const {adapter,capture}=await setup(t);
+    const destination=mobileBackup(adapter);
+    const move=()=>destination.forMove!('9'.repeat(64),false);
+    const first=await writeBackup(capture(content),await move());
+    assert.equal(first.state,'verified');
+    const previous=path.posix.dirname(first.location)+'/previous';
+    const rmdir=adapter.rmdir;
+    adapter.rmdir=async(p,recursive)=>{
+        if(p===previous)throw Error('Permission denied');
+        await rmdir(p,recursive);
+    };
+    const replacement=new Uint8Array([42]);
+    const second=await writeBackup(capture(replacement),await move());
+    assert.equal(second.state,'verified',JSON.stringify(second));
+    assert.equal(await adapter.exists(previous),true);
+    const retry=await writeBackup(capture(replacement),await move());
+    assert.equal(retry.state,'verified',JSON.stringify(retry));
+    assert.deepEqual(await (await openBackup(mobileBackupDirectory(adapter,retry.location))).read(file),replacement);
+    assert.equal(await adapter.exists(previous),true);
+    // A further replacement is refused while both folders remain, and nothing is lost.
+    const third=await writeBackup(capture(new Uint8Array([7])),await move());
+    assert.equal(third.state,'not verified');
+    assert.deepEqual(await (await openBackup(mobileBackupDirectory(adapter,retry.location))).read(file),replacement);
+    assert.equal(await adapter.exists(previous),true);
 });

@@ -1,4 +1,4 @@
-import {moveFolder} from './backupFolder';
+import {moveFolder,publishedAfterFailure} from './backupFolder';
 import type {DataAdapter} from 'obsidian';
 import {visiblePath} from '../core/table/path';
 import type {BackupDestination,BackupDirectory} from './writer';
@@ -53,7 +53,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
     const mkdir=(p:string)=>adapter.mkdir(p).catch((error:unknown)=>{throw backupError('Could not create '+p+' for the backup',error,p)});
     const rename=(a:string,b:string)=>adapter.rename(a,b).catch((error:unknown)=>{throw backupError('Could not rename '+a+' to '+b+' for the backup',error,a,b)});
     const remove=(p:string)=>adapter.rmdir(p,true).catch((error:unknown)=>{throw backupError('Could not remove '+p+' for the backup',error,p)});
-    function output(root:string,publish:()=>Promise<string>,discardPath=root){
+    function output(root:string,publish:()=>Promise<string>,parent?:string){
         const folders=new Set([root]);
         let published=false;
         return {
@@ -75,7 +75,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                     const file=root+'/'+relative;
                     target=file;
                     const payload=bytes.length?Uint8Array.from(bytes).buffer:undefined;
-                    let savedLength=0;
+                    let savedLength=0,short=true;
                     // Android can report a successful write that leaves an empty file.
                     for(let attempt=0;attempt<maxWriteAttempts;attempt++){
                         if(payload)await adapter.writeBinary(file,payload);
@@ -83,12 +83,15 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                         if((await adapter.stat(file))?.size===bytes.length)return;
                         const saved=new Uint8Array(await adapter.readBinary(file));
                         savedLength=saved.length;
+                        short=savedLength<bytes.length;
                         if(savedLength===bytes.length && saved.every((byte,index)=>byte===bytes[index]))return;
                     }
-                    const mismatch=savedLength===bytes.length?'the saved file contents do not match':
-                        'the saved file has '+savedLength+' of '+bytes.length+' bytes';
-                    throw Object.assign(Error(mismatch+' after '+maxWriteAttempts+' attempts'),{code:'EMAYBESPACE'});
-                }catch(error){throw backupError('Could not write '+relative+' to the backup',error,target,relative)}
+                    if(!short)throw Object.assign(Error('Could not verify '+relative+' in the backup on this device: saved contents differ'),{verification:true});
+                    throw Object.assign(Error('the saved file has '+savedLength+' of '+bytes.length+' bytes after '+maxWriteAttempts+' attempts'),{code:'EMAYBESPACE'});
+                }catch(error){
+                    if(error instanceof Error && 'verification' in error)throw error;
+                    throw backupError('Could not write '+relative+' to the backup',error,target,relative);
+                }
             },
             async publish(){
                 const location=await publish();
@@ -98,8 +101,16 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             },
             async discard(){
                 if(published)return;
-                try{await remove(discardPath)}catch{
-                    if(await exists(discardPath).catch(()=>true))return root;
+                try{await remove(root)}catch{
+                    if(await exists(root).catch(()=>true))return root;
+                }
+                if(!parent)return;
+                // Only an empty container goes. A verified backup beside it must survive.
+                try{
+                    const left=await adapter.list(parent);
+                    if(!left.files.length && !left.folders.length)await adapter.rmdir(parent,false);
+                }catch{
+                    if(await exists(parent).catch(()=>true))return parent;
                 }
             },
         };
@@ -130,7 +141,12 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
                 try{await remove(container)}catch{throw Object.assign(error as Error,{partial:container})}
                 throw error;
             }
-            return output(root,async()=>{await rename(root,location);return location},container);
+            return output(root,async()=>{
+                try{await rename(root,location)}catch(error){
+                    if(!await publishedAfterFailure(()=>adapter.exists(location),mobileBackupDirectory(adapter,location)))throw error;
+                }
+                return location;
+            },container);
         },
     };
 }

@@ -1,8 +1,8 @@
 // The desktop caller supplies Obsidian's Node modules when it opens the import artifact.
-import {moveFolder} from './backupFolder';
+import {moveFolder,publishedAfterFailure} from './backupFolder';
 import type { BackupDestination, BackupDirectory } from './writer';
 
-type FS = Pick<typeof import('fs/promises'), 'lstat' | 'mkdir' | 'mkdtemp' | 'readFile' | 'readdir' | 'realpath' | 'rename' | 'rm' | 'statfs' | 'open'>;
+type FS = Pick<typeof import('fs/promises'), 'lstat' | 'mkdir' | 'mkdtemp' | 'readFile' | 'readdir' | 'realpath' | 'rename' | 'rm' | 'rmdir' | 'statfs' | 'open'>;
 type Paths = Pick<typeof import('path'), 'join' | 'dirname' | 'relative' | 'isAbsolute' | 'sep'>;
 
 export function desktopBackupDirectory(fs: FS, path: Paths, root: string): BackupDirectory {
@@ -72,8 +72,17 @@ export async function desktopBackup(fs: FS, path: Paths, vault: string, parent: 
         async begin(){
             const container=await fs.mkdtemp(path.join(outside,'Ownsync backup ')),root=path.join(container,'unverified');
             await fs.mkdir(root,{mode:0o700});
-            return output(root,async()=>{const final=path.join(container,'verified');await fs.rename(root,final);return final},
-                ()=>fs.rm(container,{recursive:true,force:true}));
+            return output(root,async()=>{
+                const final=path.join(container,'verified');
+                try{await fs.rename(root,final)}catch(error){
+                    if(!await publishedAfterFailure(()=>fs.lstat(final).then(s=>s.isDirectory(),()=>false),desktopBackupDirectory(fs,path,final)))throw error;
+                }
+                return final;
+            },async()=>{
+                // Remove only this attempt's folder, then the container if nothing else is in it.
+                await fs.rm(root,{recursive:true,force:true});
+                if(!(await fs.readdir(container)).length)await fs.rmdir(container);
+            });
         },
     };
 }
