@@ -43,6 +43,7 @@ export interface Projection<B extends Header, C> {
     base: B;
     installed: boolean;
     localRecovery?: true; // Repainting a known head after restart, without an incoming change.
+    emptied?: string; // This projection's own write to this path read back empty (Android).
 }
 type Last = Readonly<Record<string, string>>;
 type Location = Pick<Header,'path' | 'deleted'>;
@@ -110,7 +111,7 @@ export interface Adapter<B extends Header, C> {
     sample(): Sample<C>;
     alternatePath(original: string | null, rejected: string | null): string;
     prepare(q: Projection<B, C>): void;
-    verify?(q: Projection<B,C>): Promise<{kind:string}>;
+    verify?(q: Projection<B,C>): Promise<{kind:string;emptied?:true}>;
     install(q: Projection<B, C>): 'installed' | 'changed' | 'blocked';
     readonly empty?: C; // The value of an empty file on this host.
 }
@@ -200,11 +201,12 @@ export class Item<B extends Header, C> {
             }
             if (!s.intent && this.equal(file,base) && this.equal(file,mine) && this.equal(sample.value,mine)) delete s.dirty;
             let target = mine;
-            // A pending projection journals our own write. Android can report a write done and
-            // leave the file empty: that is the write's failure, never a local edit or a copy.
+            // Android can report a write done and leave the file empty. Only when this projection
+            // recorded that its own read-back saw that, is the empty file its failure. Any other
+            // empty file may be an edit and is kept below like one.
             const q = s.intent, empty = this.adapter.empty;
-            const failedWrite = !!q && !q.installed && !q.base.deleted && empty !== undefined &&
-                this.equal(file, empty) && !this.equal(q.target, empty);
+            const failedWrite = !!q && !q.installed && !q.base.deleted && q.emptied !== undefined &&
+                q.emptied === q.base.path && empty !== undefined && this.equal(file, empty) && !this.equal(q.target, empty);
             if (!failedWrite && !this.equal(file, disk) && !this.equal(file, mine)) {
                 if (s.dirty) s.pins.push(this.draft(s, file));
                 else target = file;
@@ -490,6 +492,16 @@ export class Item<B extends Header, C> {
             this.adapter.prepare(q);
             return q;
         }
+    }
+    // Record, before the host reopens, that this projection's own write read back empty.
+    emptied(q: Projection<B, C>) {
+        this.store.transaction(s => {
+            const i = s.intent;
+            if (i && !i.installed && !i.base.deleted && q.base.path && i.base.op === q.base.op && i.base.path === q.base.path &&
+                i.sample.generation === q.sample.generation && i.sample.diskGeneration === q.sample.diskGeneration &&
+                this.equal(i.sample.value, q.sample.value) && this.equal(i.target, q.target))
+                i.emptied = q.base.path;
+        });
     }
     dispatch() {
         const s = this.store.read(), q = s.intent;

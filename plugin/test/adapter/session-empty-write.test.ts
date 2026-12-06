@@ -20,6 +20,7 @@ function fixture(kind:'note'|'attachment',emptyWrites:number){
     const path=kind==='note'?'New.md':'New.png',file={path,extension:kind==='note'?'md':'png'} as TFile;
     const disk=new Map<string,ArrayBuffer>();
     let writes=0;
+    const claims:{other:boolean;duringSerialize?:()=>Promise<void>|void}={other:false};
     const store=async(p:string,b:ArrayBuffer)=>{disk.set(p,++writes<=emptyWrites?new ArrayBuffer(0):b.slice(0))};
     const adapter={
         stat:async(p:string)=>disk.has(p)?{type:'file',size:disk.get(p)!.byteLength}:null,
@@ -42,7 +43,9 @@ function fixture(kind:'note'|'attachment',emptyWrites:number){
     const incoming=text.encode('incoming bytes');
     const session:InstanceType<typeof VaultSession>=Object.assign(Object.create(VaultSession.prototype),{
         paths:new Map(),byItem:new Map(),byDisk:new Map(),budget:new OpenBudget(1<<20),app,files:new Files(app as never),
-        client:{emptyAttachment:()=>emptyRef,codec:{attachment:async(ref:{size:number})=>ref.size?incoming:new Uint8Array(0),
+        client:{pathClaimed:async()=>claims.other,flushes:0,async flush(){this.flushes++},
+            async serialize(_k:string,act:()=>Promise<void>){await claims.duringSerialize?.();return act()},
+            emptyAttachment:()=>emptyRef,codec:{attachment:async(ref:{size:number})=>ref.size?incoming:new Uint8Array(0),
             stageAttachment:async(bytes:Uint8Array)=>bytes.length?{hash:'other',size:bytes.length,chunks:[]}:emptyRef}},
     });
     const target=kind==='note'?'incoming text':{hash:'incoming',size:incoming.length,chunks:[]};
@@ -50,7 +53,7 @@ function fixture(kind:'note'|'attachment',emptyWrites:number){
         path,deleted:false,content:target,last:{}};
     const q={base,sample:{value:kind==='note'?'':emptyRef,generation:0,diskGeneration:0},target,installed:false};
     const loc={path:null,item:'remote',inc:'inc',kind,disk:undefined,generation:0,diskGeneration:0};
-    return {session,loc,q,path,disk,incoming,writes:()=>writes,
+    return {session,loc,q,path,disk,file,claims,incoming,writes:()=>writes,
         bytes:()=>new Uint8Array(disk.get(path)!),expected:kind==='note'?text.encode('incoming text'):incoming};
 }
 
@@ -67,15 +70,34 @@ for(const kind of ['note','attachment'] as const){
         assert.equal((await h.session['write'](h.loc as never,h.q as never)).kind,'unfinished');
         assert.equal(h.writes(),4); // The create, then three verified overwrites.
         assert.equal(h.bytes().length,0);
-        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:h.q};
+        // vault.ts records the observed empty write on the projection before it reopens.
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:h.path}};
         const parts=await h.session['attach'](h.q.base as never,stored as never);
         assert.equal(parts.path,h.path);
         assert.deepEqual(parts.adapter.empty,kind==='note'?'':emptyRef);
-        // An empty file that another item holds is never taken over.
-        const other=fixture(kind,Infinity);
-        await other.session['write'](other.loc as never,other.q as never);
-        other.session['move']({path:null,item:'local',inc:'i',kind,disk:undefined,generation:0,diskGeneration:0} as never,other.path);
-        assert.equal((await other.session['attach'](other.q.base as never,stored as never)).path,null);
+    });
+    test('an existing empty '+kind+' that the incoming item never wrote is not claimed',async()=>{
+        const h=fixture(kind,0);
+        h.disk.set(h.path,new ArrayBuffer(0)); // Zero creates: the file was there already.
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:h.q};
+        assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,null);
+        assert.equal(h.writes(),0);
+    });
+    for(const order of ['owner opened first','owner opens later'] as const)
+    test('an empty '+kind+' that another item claims is not claimed ('+order+')',async()=>{
+        const h=fixture(kind,Infinity);
+        await h.session['write'](h.loc as never,h.q as never);
+        if(order==='owner opened first')
+            h.session['move']({path:null,item:'local',inc:'i',kind,disk:undefined,generation:0,diskGeneration:0} as never,h.path);
+        else h.claims.other=true; // Only its durable row names the path so far.
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:{...h.q,emptied:h.path}};
+        assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,null);
+    });
+    test('an interrupted '+kind+' rename keeps its present source, not an empty destination',async()=>{
+        const h=fixture(kind,0),source=kind==='note'?'Old.md':'Old.png';
+        h.disk.set(source,text.encode('source').buffer);h.disk.set(h.path,new ArrayBuffer(0));
+        const stored={base:h.q.base,pins:[],writer:'w',previousPath:source,intent:h.q};
+        assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,source);
     });
 }
 test('a created note is verified against the empty file it began as, not an older screen sample',async()=>{
@@ -84,4 +106,14 @@ test('a created note is verified against the empty file it began as, not an olde
     h.q.sample.value='text the path held before it went missing';
     assert.deepEqual(await h.session['write'](h.loc as never,h.q as never),{kind:'installed'});
     assert.equal(new TextDecoder().decode(h.bytes()),'incoming text');
+});
+test('modify events from a write that ended unfinished and reopened do not start another batch',async()=>{
+    const h=fixture('note',Infinity);
+    h.session['move'](h.loc as never,h.path);h.disk.set(h.path,new ArrayBuffer(0));
+    // The reopen after 'unfinished' rebinds the item before the queued event is served.
+    h.claims.duringSerialize=()=>{h.session['move'](h.loc as never,null);
+        h.session['move']({...h.loc,path:null} as never,h.path)};
+    for(let i=0;i<3;i++)await h.session['observe'](h.file,h.path,'modify');
+    assert.equal((h.session['client'] as unknown as {flushes:number}).flushes,0);
+    assert.equal(h.writes(),0);
 });

@@ -562,37 +562,91 @@ test('a confirmed deletion of a file already gone clears its unsaved mark', asyn
 });
 
 // Android can resolve a write and leave a 0-byte file. After the adapter's bounded rewrites
-// still read back empty, the host reports the write unfinished and reopens the item from disk.
-for(const kind of ['note','attachment'] as const)for(const row of ['dirty','clean'] as const)
-test('an empty file left by an unfinished '+kind+' install is never published ('+row+' row)',async t=>{
+// still read back empty, the host records that on the projection and reopens the item from disk.
+function emptyHost(kind:'note'|'attachment'){
     const initialBase:B={vault:'vault',item:'id',incarnation:'00000000000000000000000000000001',kind,version:1,
         epoch:1,rev:1,op:'first',path:'p',deleted:false,text:'Mon at ten.'};
-    let disk=initialBase.text,silentEmpty=true;
-    const adapter:Adapter<B,string>={sample:()=>({value:disk,generation:0,diskGeneration:0}),empty:'',
+    let disk=initialBase.text,editor:string|undefined,writes=0;
+    const io={silentEmpty:true,editorOpen:false};
+    const adapter:Adapter<B,string>={sample:()=>({value:editor??disk,generation:0,diskGeneration:0}),empty:'',
         alternatePath:()=>{throw Error('unexpected rename')},prepare(){},
-        install(q){if(silentEmpty){disk='';return 'blocked'}disk=q.target;return 'installed'}};
+        install(q){
+            if(io.editorOpen){editor=q.target;return 'installed'} // The native save comes later.
+            writes++;if(io.silentEmpty){disk='';return 'blocked'}disk=q.target;return 'installed';
+        }};
     const link:WorkerLink<B,string>={epoch:()=>1,canWrite:()=>true,supports:()=>true,
         last:b=>b.last??{},open:b=>b.text,seal:(h,text,last)=>({...h,text:text??'',last})};
     const parts={device:'A',initialBase,link,adapter,merge:kind==='note'?markdownStrategy:keepBoth<string>};
-    const db=new ClientDatabase(crypto.randomUUID());
-    t.after(()=>db.close());
-    let item=await LocalItem.open(db,parts,disk);
-    await item.pull({...initialBase,op:'peer',rev:2,text:'Tue at ten.'});
-    if(row==='clean')await db.update<State<B,string>,void>('item/'+JSON.stringify(['vault','id',initialBase.incarnation]),
-        old=>{const {dirty:_,...rest}=old!;return {put:rest,result:undefined}});
-    await item.dispatch(); // The host's write resolved, then read back empty every time.
-    assert.equal(disk,'');
-    item=await LocalItem.open(db,parts,disk); // The reopen after 'File write unfinished'.
-    const reopened=await item.state();
-    assert.deepEqual(reopened.pins,[]);
-    assert.equal(reopened.intent?.target,'Tue at ten.');
-    assert.equal(reopened.intent?.sample.value,'');
-    await item.freeze();
-    assert.equal(await item.enqueue(),undefined);
-    silentEmpty=false;
-    await item.dispatch();await item.finish();await item.freeze();
-    assert.equal(disk,'Tue at ten.');
-    assert.equal(await item.enqueue(),undefined);
+    const db=new ClientDatabase(crypto.randomUUID()),key='item/'+JSON.stringify(['vault','id',initialBase.incarnation]);
+    return {io,db,initialBase,writes:()=>writes,disk:()=>disk,save:(value:string)=>{disk=value},
+        open:()=>{editor=undefined;return LocalItem.open(db,parts,disk)},
+        clean:()=>db.update<State<B,string>,void>(key,old=>{const {dirty:_,...rest}=old!;return {put:rest,result:undefined}})};
+}
+const kept=(s:State<B,string>)=>s.pins.some(p=>p.text==='')||s.mine===''||s.intent?.target==='';
+for(const kind of ['note','attachment'] as const)for(const row of ['dirty','clean'] as const){
+    test('an empty file our own '+kind+' install recorded is never published ('+row+' row)',async t=>{
+        const h=emptyHost(kind);t.after(()=>h.db.close());
+        let item=await h.open();
+        await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+        if(row==='clean')await h.clean();
+        await item.dispatch(); // The host's write resolved, then read back empty every time.
+        await item.emptied((await item.state()).intent!); // What the host records on 'unfinished' with emptied.
+        assert.equal(h.disk(),'');
+        item=await h.open(); // The reopen after 'File write unfinished'.
+        const reopened=await item.state();
+        assert.deepEqual(reopened.pins,[]);
+        assert.equal(reopened.intent?.target,'Tue at ten.');
+        assert.equal(reopened.intent?.sample.value,'');
+        assert.equal(reopened.intent?.emptied,undefined); // The marker is spent with its projection.
+        await item.freeze();
+        assert.equal(await item.enqueue(),undefined);
+        h.io.silentEmpty=false;
+        await item.dispatch();await item.finish();await item.freeze();
+        assert.equal(h.disk(),'Tue at ten.');
+        assert.equal(await item.enqueue(),undefined);
+        const state=await item.state();
+        assert.equal(state.base.text,'Tue at ten.');assert.deepEqual(state.pins,[]);assert.equal(state.notices,undefined);
+    });
+    test('a deliberate empty '+kind+' saved before any write is kept after a restart ('+row+' row)',async t=>{
+        const h=emptyHost(kind);t.after(()=>h.db.close());
+        const item=await h.open();
+        await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+        if(row==='clean')await h.clean();
+        h.save(''); // The user empties the file. Ownsync has not written anything.
+        assert.equal(h.writes(),0);
+        const restarted=await h.open();
+        assert.ok(kept(await restarted.state()),'the empty edit is kept as a copy or as the local text');
+        h.io.silentEmpty=false;
+        await restarted.dispatch();await restarted.finish();await restarted.freeze();
+        const put=await restarted.enqueue();
+        assert.ok(put && (put.head.text==='' || put.keep.some(v=>v.text==='')),'the empty edit is published, never discarded');
+    });
+}
+test('an empty-write record from a superseded projection does not cover a later one',async t=>{
+    const h=emptyHost('note');t.after(()=>h.db.close());
+    let item=await h.open();
+    await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    await item.dispatch();
+    const failed=(await item.state()).intent!;
+    await item.pull({...h.initialBase,op:'peer2',rev:3,text:'Wed at ten.'});
+    await item.emptied(failed); // A stale report names a projection that no longer exists.
+    assert.equal((await item.state()).intent?.emptied,undefined);
+    item=await h.open();
+    assert.ok((await item.state()).pins.some(p=>p.text===''));
+});
+test('an empty disk after an open-editor install and a restart is kept as a copy, not as the text',async t=>{
+    const h=emptyHost('note');t.after(()=>h.db.close());
+    let item=await h.open();
+    h.io.editorOpen=true;
+    await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    await item.dispatch();await item.finish();
+    assert.equal((await item.state()).intent,undefined);
+    h.io.editorOpen=false;h.save(''); // A native autosave left 0 bytes, then the app died.
+    item=await h.open();
     const state=await item.state();
-    assert.equal(state.base.text,'Tue at ten.');assert.deepEqual(state.pins,[]);assert.equal(state.notices,undefined);
+    assert.ok(state.pins.some(p=>p.text===''),'the unexplained empty file is kept as a clash copy');
+    assert.equal(state.mine??state.base.text,'Tue at ten.');
+    h.io.silentEmpty=false;
+    await item.dispatch();await item.finish();
+    assert.equal(h.disk(),'Tue at ten.');
 });

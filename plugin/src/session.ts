@@ -257,8 +257,10 @@ export class VaultSession extends Component {
         let path=stored?storedPath(stored):h.rev===0?h.path:null;
         if(stored && !stored.placement?.deleted && !stored.placement?.revival && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
             const dest=await this.read(q.base.path,h.kind,owner,q.target),holder=this.paths.get(q.base.path);
-            // A create of ours that Android left empty is also ours to finish.
-            if(dest!==undefined && (equal(dest,q.target) || equal(dest,this.empty(h.kind)) && (!holder || holder.item===h.item)))
+            // An empty destination is ours only when this projection recorded that its own write
+            // there read back empty, and no other item claims the path. Otherwise it stays occupied.
+            if(dest!==undefined && (equal(dest,q.target) || q.emptied===q.base.path && equal(dest,this.empty(h.kind)) &&
+                (!holder || holder.item===h.item) && !await this.client.pathClaimed(q.base.path,h.item)))
                 path=q.base.path;
         }
         if(path && !this.included(path))throw Error('Unavailable vault path');
@@ -426,8 +428,12 @@ export class VaultSession extends Component {
         if(kind!=='delete'&&this.app.vault.getFileByPath(path)!==file)return;
         const loc=this.paths.get(path);
         if(!loc){if(kind!=='delete')await this.enroll(file);return}
+        let superseded=false;
         await this.client.serialize(loc.item,async()=>{
-            if(this.paths.get(path)!==loc||this.closed||this.client.pausedForDisk(loc.item))return;
+            // A reopen (as after an unfinished write) or a move replaced this binding. Its own
+            // flow schedules any work, so our own write's late events cannot start another batch.
+            if(this.paths.get(path)!==loc){superseded=true;return}
+            if(this.closed||this.client.pausedForDisk(loc.item))return;
             const local=await this.client.item(loc.item);
             const condition=await inspectPath(this.app.vault.adapter,path);
             if(condition==='missing' && kind==='delete'){
@@ -456,7 +462,7 @@ export class VaultSession extends Component {
                 }
             }else return;
         });
-        await this.client.flush(loc.item);
+        if(!superseded)await this.client.flush(loc.item);
     }
     async start(online=true){
         this.load();

@@ -3,7 +3,7 @@ import type {Adapter,Header,Projection,Sample} from '../engine/item.ts';
 import {hasOpenNote} from './editor.ts';
 
 export type Install = {kind:'installed'|'changed'} | {kind:'blocked';reason:string}
-    | {kind:'unfinished'|'no-room';reason:string;reopen:true};
+    | {kind:'unfinished'|'no-room';reason:string;reopen:true;emptied?:true};
 const equal=(a:Uint8Array,b:Uint8Array)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
 const blocked=(reason:string):Install=>({kind:'blocked',reason});
 
@@ -14,8 +14,11 @@ export function failed(error:unknown,writing:boolean):Install {
 }
 // Android can resolve a write and leave the file empty (about 1 call in 100); a rewrite
 // then succeeds. Retry only that empty result of our own write: other bytes may be an edit.
+// When every attempt reads back empty, `emptied` tells the core that this operation's own
+// write left the file empty. Desktop never retries and never reports it.
 const ATTEMPTS=3;
 const emptied=(read:number,wrote:number)=>read===0&&wrote>0;
+const leftEmpty=(reason:string):Install=>({kind:'unfinished',reopen:true,reason,emptied:true});
 const usable=(ino:bigint)=>ino!==BigInt(0)&&BigInt.asIntN(64,ino)!==BigInt(-1);
 
 function desktopFile(adapter:FileSystemAdapter,path:string){
@@ -52,6 +55,13 @@ export async function inspectPath(adapter:DataAdapter,path:string):Promise<'pres
     return 'present';
 }
 
+async function stillEmpty(a:DataAdapter,file:TFile,path:string){
+    const before=await a.stat(path);
+    if(file.path!==path||before?.type!=='file'||before.size!==0||phoneWrites.get(a)?.get(path)?.writing)return false;
+    const bytes=await a.readBinary(path),after=await a.stat(path);
+    return file.path===path&&!bytes.byteLength&&after?.type==='file'&&after.size===0&&after.mtime===before.mtime;
+}
+
 export class Files {
     constructor(private app:App){}
     async read(path:string){
@@ -60,6 +70,7 @@ export class Files {
     }
     async note(file:TFile,expected:string,incoming:string):Promise<Install>{
         const path=file.path,{vault}=this.app,a=vault.adapter,changed=Error('Sample changed'),already=Error('Already installed');
+        const phone=!(a instanceof FileSystemAdapter);
         let writing=false,retrying=false;
         try{
             if(hasOpenNote(this.app,path)||!await regular(a,path))return blocked('Open or unverified note');
@@ -84,8 +95,8 @@ export class Files {
                 const back=await a.readBinary(path);
                 if(decode(back)===incoming)return {kind:'installed'};
                 if(!writing)throw changed;
-                if(!wrote||!emptied(back.byteLength,incoming.length)||attempt>=ATTEMPTS)
-                    throw Error('Published note differs on read-back');
+                if(!phone||!wrote||!emptied(back.byteLength,incoming.length))throw Error('Published note differs on read-back');
+                if(attempt>=ATTEMPTS)return leftEmpty('Published note read back empty');
                 expected=''; // Only the empty file our own write left may be replaced.
                 retrying=true;
             }
@@ -136,7 +147,7 @@ export class Files {
                 if(!equal(actual,expected))return {kind:'changed'};
                 const bytes=incoming.buffer instanceof ArrayBuffer&&incoming.byteOffset===0&&incoming.byteLength===incoming.buffer.byteLength
                     ?incoming.buffer:Uint8Array.from(incoming).buffer;
-                rewrite=async()=>{
+                const put=async()=>{
                     if(desktop)desktopFile(desktop.adapter,path);
                     if(!desktop&&bytes.byteLength>=5*1024*1024){
                         if(!marks)phoneWrites.set(a,marks=new Map<string,{writing:boolean}>());
@@ -156,15 +167,18 @@ export class Files {
                         await a.writeBinary(path,bytes);
                     }
                 };
-                await rewrite();
+                await put();
+                if(!desktop)rewrite=put;
             }
             for(let attempt=1;;attempt++){
                 if(file.path!==path||!await regular(a,path))throw Error('Verification path changed');
                 const back=new Uint8Array(await a.readBinary(path));
                 if(equal(back,incoming))return {kind:'installed'};
-                if(!rewrite||!emptied(back.length,incoming.length)||attempt>=ATTEMPTS)
-                    throw Error('Published bytes differ on read-back');
-                await rewrite(); // Only the empty file our own write left is replaced.
+                if(!rewrite||!emptied(back.length,incoming.length))throw Error('Published bytes differ on read-back');
+                if(attempt>=ATTEMPTS)return leftEmpty('Published bytes read back empty');
+                // The read above can be stale by now. Rewrite only a file that is still empty and ours.
+                if(!await stillEmpty(a,file,path))throw Error('Attachment changed after an empty read-back');
+                await rewrite();
             }
         }catch(e){return failed(e,writing)}
     }

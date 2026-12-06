@@ -319,6 +319,11 @@ export class VaultClient {
         if(key)return this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,s=>({result:s}));
     }
     async itemKind(item:string){return (await this.storedState(item))?.base.kind}
+    // Whether any other durable item claims this path: its place, its head or a pending projection.
+    async pathClaimed(path:string,item:string){
+        const rows=await this.db.entries<State<Opened,Value>>('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
+        return rows.some(s=>s.base.item!==item && (storedPath(s)===path || s.base.path===path || s.intent?.base.path===path));
+    }
     // The session an item-id lookup resolves to: the caller's incarnation when it
     // knows one, else the incarnation opened last. Cannot misroute frames — those
     // always name their own head.
@@ -1008,6 +1013,7 @@ export class VaultClient {
         const intent=await local.prepare();
         const checked=intent&&await local.verify(intent);
         if(checked?.kind==="unfinished" || checked?.kind==="no-room"){
+            if(checked.emptied && intent)await local.emptied(intent);
             this.sessions.delete(item+"/"+state.base.incarnation);
             if(checked.kind==="no-room")this.noRoom.add(item);
             await this.storedItem(item,'item/'+JSON.stringify([this.codec.vault,item,state.base.incarnation]));
