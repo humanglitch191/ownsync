@@ -204,3 +204,70 @@ test('one backup survives retries, a short replacement and both rename crash win
     assert.equal(await fs.readFile(path.join(other.location,'files/Plan.md'),'utf8'),'Plan');
     assert.equal((await fs.readdir(temp)).filter(p=>p.startsWith('Ownsync backup ')).length,2);
 });
+
+test('desktop Move verifies a replacement even if previous cannot be removed yet',async t=>{
+    const {source,vaultPath,temp}=await setup(t);
+    let blockCleanup=false;
+    const disk:typeof fs={...fs,async rm(p,options){
+        if(blockCleanup && path.basename(String(p))==='previous')throw Error('Permission denied');
+        await fs.rm(p,options);
+    }};
+    const destination=await desktopBackup(disk,path,vaultPath,temp);
+    const move=()=>destination.forMove!('d'.repeat(64),false);
+    const first=await writeReturningBackup(source,await move());
+    assert.equal(first.state,'verified');
+    const container=path.dirname(first.location);
+    const previous=path.join(container,'previous');
+    await fs.writeFile(path.join(vaultPath,'Plan.md'),'replacement');
+    blockCleanup=true;
+
+    const second=await writeReturningBackup(source,await move());
+    assert.equal(second.state,'verified',JSON.stringify(second));
+    assert.equal(second.location,first.location);
+    const backup=await openBackup(desktopBackupDirectory(fs,path,second.location));
+    assert.equal(decode(await backup.read('files/Plan.md')),'replacement');
+    assert.equal(await fs.readFile(path.join(previous,'files/Plan.md'),'utf8'),'Plan');
+    await assert.rejects(fs.stat(path.join(container,'unverified')),{code:'ENOENT'});
+
+    blockCleanup=false;
+    const retry=await writeReturningBackup(source,await move());
+    assert.equal(retry.state,'verified');
+    assert.equal(retry.location,second.location);
+    await assert.rejects(fs.stat(previous),{code:'ENOENT'});
+});
+
+for(const fault of ['cleanup denied','already removed'] as const){
+    test('desktop Move preserves its verified backup when discard finds the failed attempt '+fault,async t=>{
+        const {source,vaultPath,temp}=await setup(t);
+        const disk:typeof fs={...fs,async rm(p,options){
+            if(fault==='cleanup denied' && path.basename(String(p))==='unverified')throw Error('Permission denied');
+            await fs.rm(p,options);
+        }};
+        const destination=await desktopBackup(disk,path,vaultPath,temp);
+        const move=()=>destination.forMove!('e'.repeat(64),false);
+        const first=await writeReturningBackup(source,await move());
+        assert.equal(first.state,'verified');
+        const pending=path.join(path.dirname(first.location),'unverified');
+        await fs.writeFile(path.join(vaultPath,'Plan.md'),'another edit');
+        const next=await move();
+        const failed=await writeReturningBackup(source,{...next,async begin(){
+            const output=await next.begin();
+            return {...output,async write(p,bytes){
+                await output.write(p,bytes);
+                if(fault==='already removed')await fs.rm(pending,{recursive:true});
+                throw Error('Write failed');
+            }};
+        }});
+        assert.equal(failed.state,'not verified');
+        assert.equal(failed.reason,'Write failed');
+        if(fault==='cleanup denied'){
+            assert.equal(failed.partial,pending);
+            assert.ok((await fs.stat(pending)).isDirectory());
+        }else{
+            assert.equal(failed.partial,undefined);
+            await assert.rejects(fs.stat(pending),{code:'ENOENT'});
+        }
+        const backup=await openBackup(desktopBackupDirectory(fs,path,first.location));
+        assert.equal(decode(await backup.read('files/Plan.md')),'Plan');
+    });
+}

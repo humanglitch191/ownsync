@@ -46,6 +46,8 @@ export function mobileBackupMessage(location:string){
 }
 export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):BackupDestination{
     const available=async()=>Number.MAX_SAFE_INTEGER;
+    const list=(p:string)=>adapter.list(p).catch((error:unknown)=>{throw backupError('Could not list '+p+' for the backup',error,p)});
+    const exists=(p:string)=>adapter.exists(p).catch((error:unknown)=>{throw backupError('Could not check '+p+' for the backup',error,p)});
     const mkdir=(p:string)=>adapter.mkdir(p).catch((error:unknown)=>{throw backupError('Could not create '+p+' for the backup',error,p)});
     const rename=(a:string,b:string)=>adapter.rename(a,b).catch((error:unknown)=>{throw backupError('Could not rename '+a+' to '+b+' for the backup',error,a,b)});
     const remove=(p:string)=>adapter.rmdir(p,true).catch((error:unknown)=>{throw backupError('Could not remove '+p+' for the backup',error,p)});
@@ -88,7 +90,9 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             },
             async discard(){
                 if(published)return;
-                try{await remove(discardPath)}catch{return root}
+                try{await remove(discardPath)}catch{
+                    if(await exists(discardPath).catch(()=>true))return root;
+                }
             },
         };
     }
@@ -96,8 +100,8 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
         async forMove(key,delta){
             try{
                 return await moveFolder(key,delta,'.ownsync-backup-',{
-                    containers:async()=>(await adapter.list('/')).folders,
-                    createContainer:async p=>{await mkdir(p);return p},exists:p=>adapter.exists(p),
+                    containers:async()=>(await list('/')).folders,
+                    createContainer:async p=>{await mkdir(p);return p},exists,
                     mkdir,rename,remove,directory:p=>mobileBackupDirectory(adapter,p),output,
                 },available);
             }catch(error){
@@ -111,7 +115,7 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
         available,
         async begin(){
             const container='.ownsync-backup-'+new Date().toISOString().replace(/[:.]/g,'-');
-            if(await adapter.exists(container))throw Error('A backup already exists at '+container+'.');
+            if(await exists(container))throw Error('A backup already exists at '+container+'.');
             const root=container+'/unverified',location=container+'/verified';
             await mkdir(container);
             try{await mkdir(root)}catch(error){

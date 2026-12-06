@@ -41,7 +41,9 @@ export async function moveFolder(key:string,delta:boolean,prefix:string,port:Fol
         return port.output(pending,async()=>{
             if(existing)await port.rename(verified,previous);
             await port.rename(pending,verified);
-            if(existing)await port.remove(previous);
+            if(existing)try{await port.remove(previous)}catch{
+                // The verified backup is already published. Setup on the next retry can remove previous.
+            }
             return verified;
         });
     }};

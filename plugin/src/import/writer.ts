@@ -173,7 +173,8 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
         const noRoom = outOfSpace(error);
         const needsAnotherDevice = noRoom && scope === 'full';
         let reason = error instanceof Error ? error.message : String(error);
-        const size = required === undefined ? undefined : (required / 1_000_000).toFixed(1) + ' MB (' + required + ' bytes)';
+        const size = required === undefined ? undefined : required < 100_000 ? required + ' bytes' :
+            (required / 1_000_000).toFixed(1) + ' MB (' + required + ' bytes)';
         if (possiblyOutOfSpace(error)) {
             if (!/[.!?]$/.test(reason)) reason += '.';
             reason += ' This can mean the device is low on storage' + (size ? ': the backup needs about ' + size : '') +

@@ -84,7 +84,7 @@ for(const scope of ['full','returning device'] as const){
         const result=await run(scope);
         assert.equal(result.state,'not verified');
         assert.ok(result.required && result.required>content.length);
-        const size='0.0 MB ('+result.required+' bytes)';
+        const size=result.required+' bytes';
         assert.equal(result.needsAnotherDevice,scope==='full');
         assert.equal(result.reason,scope==='full'?
             'Backup needs '+size+'. Start the move from another device.':
@@ -117,6 +117,10 @@ test('a previous full mobile backup keeps returning-device space advice on retry
     assert.equal(retry.needsAnotherDevice,false);
     assert.match(retry.reason,/^This device ran out of space for the backup\./);
     assert.doesNotMatch(retry.reason,/another device/);
+    assert.equal(retry.partial,undefined);
+    const backup=await openBackup(mobileBackupDirectory(adapter,first.location));
+    assert.deepEqual(await backup.read(file),content);
+    assert.equal(await adapter.exists(path.posix.dirname(first.location)+'/unverified'),false);
 });
 
 test('mobile backup tolerates a failed mkdir when the directory exists',async t=>{
@@ -238,7 +242,7 @@ for(const phase of ['container','delta','unverified'] as const){
         assert.ok(failedFolder && result.required && result.required>content.length);
         assert.equal(result.needsAnotherDevice,false);
         assert.equal(result.reason,'Could not create '+failedFolder+' for the backup on this device: Unable to create directory, unknown reason.'+
-            ' This can mean the device is low on storage: the backup needs about 0.0 MB ('+result.required+' bytes).'+
+            ' This can mean the device is low on storage: the backup needs about '+result.required+' bytes.'+
             ' Free up space and try again. If it still fails, report this message. You can also start the move from a computer.');
     });
 }
@@ -268,6 +272,7 @@ test('discarding a populated mobile Move output leaves verified and previous int
     await output.write(file,content);
     assert.equal(await output.discard(),undefined);
     assert.equal(await adapter.exists(output.location),false);
+    assert.equal(await output.discard(),undefined);
     for(const name of ['verified','previous']){
         assert.equal(new TextDecoder().decode(await adapter.readBinary(root+'/'+name+'/kept.md')),name);
     }
@@ -282,4 +287,58 @@ test('failed mobile cleanup reports the unverified location and preserves the wr
     assert.match(result.reason,/FILE_NOTCREATED\. This can mean the device is low on storage/);
     assert.ok(result.partial && result.partial.endsWith('/unverified'));
     assert.ok(await adapter.exists(result.partial));
+});
+
+for(const operation of ['list','exists'] as const){
+    test('mobile Move counts the backup after '+operation+' fails during setup',async t=>{
+        const {adapter,capture}=await setup(t);
+        let failedPath='';
+        adapter[operation]=async p=>{
+            failedPath=p;
+            throw Error('FILE_NOTCREATED');
+        };
+        const destination=await mobileBackup(adapter).forMove!('e'.repeat(64),false);
+        const result=await writeBackup(capture(content),destination);
+        assert.equal(result.state,'not verified');
+        assert.ok(result.required && result.required>content.length);
+        if(operation==='list')assert.equal(failedPath,'/');
+        else assert.match(failedPath,/\/previous$/);
+        const action=operation==='list'?'list':'check';
+        assert.equal(result.reason,'Could not '+action+' '+failedPath+' for the backup on this device: FILE_NOTCREATED.'+
+            ' This can mean the device is low on storage: the backup needs about '+result.required+' bytes.'+
+            ' Free up space and try again. If it still fails, report this message. You can also start the move from a computer.');
+        assert.equal(result.needsAnotherDevice,false);
+    });
+}
+
+test('mobile Move verifies a replacement even if previous cannot be removed yet',async t=>{
+    const {adapter,capture}=await setup(t);
+    const published:string[]=[];
+    const destination=mobileBackup(adapter,p=>published.push(p));
+    const move=()=>destination.forMove!('f'.repeat(64),false);
+    const first=await writeBackup(capture(content),await move());
+    assert.equal(first.state,'verified');
+    const root=path.posix.dirname(first.location);
+    const rmdir=adapter.rmdir;
+    const previous=root+'/previous';
+    adapter.rmdir=async(p,recursive)=>{
+        if(p===previous)throw Error('Permission denied');
+        await rmdir(p,recursive);
+    };
+
+    const replacement=new Uint8Array([42]);
+    const second=await writeBackup(capture(replacement),await move());
+    assert.equal(second.state,'verified',JSON.stringify(second));
+    assert.equal(second.location,first.location);
+    assert.deepEqual(published,[first.location,second.location]);
+    const backup=await openBackup(mobileBackupDirectory(adapter,second.location));
+    assert.deepEqual(await backup.read(file),replacement);
+    assert.deepEqual(new Uint8Array(await adapter.readBinary(previous+'/'+file)),content);
+    assert.equal(await adapter.exists(root+'/unverified'),false);
+
+    adapter.rmdir=rmdir;
+    const retry=await writeBackup(capture(replacement),await move());
+    assert.equal(retry.state,'verified');
+    assert.equal(retry.location,second.location);
+    assert.equal(await adapter.exists(previous),false);
 });
