@@ -396,3 +396,41 @@ test('a '+type+' pane still pointing to a closed note does not block its guarded
     assert.equal((await p.files.note(file,'old','remote')).kind,'installed');
     assert.equal(decode(await p.adapter.readBinary(file.path)),'remote');
 });
+
+for(const kind of ['note','attachment'] as const)test('phone retries a silent empty '+kind+' overwrite',async()=>{
+    const p=phone(),write=p.adapter.writeBinary;
+    let calls=0;
+    p.adapter.writeBinary=async (path,bytes)=>write(path,++calls===1?new ArrayBuffer(0):bytes);
+    const result=kind==='note'?await p.files.note(file,'old','incoming'):
+        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
+    assert.equal(result.kind,'installed');
+    assert.equal(calls,2);
+    assert.equal(decode(await p.adapter.readBinary(file.path)),'incoming');
+});
+for(const kind of ['note','attachment'] as const)test('phone stops after three silent empty '+kind+' writes and reports the write unfinished',async()=>{
+    const p=phone(),write=p.adapter.writeBinary;
+    let calls=0;
+    p.adapter.writeBinary=async path=>{calls++;await write(path,new ArrayBuffer(0))};
+    const result=kind==='note'?await p.files.note(file,'old','incoming'):
+        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
+    assert.equal(result.kind,'unfinished');
+    assert.equal(calls,3);
+    assert.equal((await p.adapter.readBinary(file.path)).byteLength,0);
+});
+for(const kind of ['note','attachment'] as const)test('phone never rewrites a non-empty '+kind+' read-back mismatch',async()=>{
+    const p=phone(),write=p.adapter.writeBinary;
+    let calls=0;
+    p.adapter.writeBinary=async path=>{calls++;await write(path,text.encode('someone else').buffer)};
+    const result=kind==='note'?await p.files.note(file,'old','incoming'):
+        await p.files.attachment(file,text.encode('old'),text.encode('incoming'));
+    assert.equal(result.kind,'unfinished');
+    assert.equal(calls,1);
+    assert.equal(decode(await p.adapter.readBinary(file.path)),'someone else');
+});
+test('phone leaves an emptied note unfinished, not changed, once it opens',async()=>{
+    const p=phone(),write=p.adapter.writeBinary;
+    let calls=0;
+    p.adapter.writeBinary=async (path,bytes)=>{if(++calls===1){await write(path,new ArrayBuffer(0));p.workspace.activeEditor={file}}else await write(path,bytes)};
+    assert.equal((await p.files.note(file,'old','incoming')).kind,'unfinished');
+    assert.equal(calls,1);
+});

@@ -112,6 +112,7 @@ export interface Adapter<B extends Header, C> {
     prepare(q: Projection<B, C>): void;
     verify?(q: Projection<B,C>): Promise<{kind:string}>;
     install(q: Projection<B, C>): 'installed' | 'changed' | 'blocked';
+    readonly empty?: C; // The value of an empty file on this host.
 }
 export type MergeStrategy<C> = (base: C, mine: C, theirs: C) => {
     value: C;
@@ -199,7 +200,12 @@ export class Item<B extends Header, C> {
             }
             if (!s.intent && this.equal(file,base) && this.equal(file,mine) && this.equal(sample.value,mine)) delete s.dirty;
             let target = mine;
-            if (!this.equal(file, disk) && !this.equal(file, mine)) {
+            // A pending projection journals our own write. Android can report a write done and
+            // leave the file empty: that is the write's failure, never a local edit or a copy.
+            const q = s.intent, empty = this.adapter.empty;
+            const failedWrite = !!q && !q.installed && !q.base.deleted && empty !== undefined &&
+                this.equal(file, empty) && !this.equal(q.target, empty);
+            if (!failedWrite && !this.equal(file, disk) && !this.equal(file, mine)) {
                 if (s.dirty) s.pins.push(this.draft(s, file));
                 else target = file;
             }

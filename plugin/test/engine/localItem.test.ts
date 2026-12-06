@@ -6,6 +6,7 @@ import type {Adapter,Header,State,WorkerLink} from '../../src/engine/item.ts';
 import {ClientDatabase} from '../../src/engine/client/database.ts';
 import {LocalItem} from '../../src/engine/client/localItem.ts';
 import {markdownStrategy} from '../../src/merge/markdown.ts';
+import {keepBoth} from '../../src/merge/attachments.ts';
 
 type B=Header & {text:string;last?:Record<string,string>};
 function host() {
@@ -558,4 +559,40 @@ test('a confirmed deletion of a file already gone clears its unsaved mark', asyn
     assert.equal(state.intent, undefined);
     assert.equal(state.dirty, undefined);
     assert.equal(await item.enqueue(), undefined);
+});
+
+// Android can resolve a write and leave a 0-byte file. After the adapter's bounded rewrites
+// still read back empty, the host reports the write unfinished and reopens the item from disk.
+for(const kind of ['note','attachment'] as const)for(const row of ['dirty','clean'] as const)
+test('an empty file left by an unfinished '+kind+' install is never published ('+row+' row)',async t=>{
+    const initialBase:B={vault:'vault',item:'id',incarnation:'00000000000000000000000000000001',kind,version:1,
+        epoch:1,rev:1,op:'first',path:'p',deleted:false,text:'Mon at ten.'};
+    let disk=initialBase.text,silentEmpty=true;
+    const adapter:Adapter<B,string>={sample:()=>({value:disk,generation:0,diskGeneration:0}),empty:'',
+        alternatePath:()=>{throw Error('unexpected rename')},prepare(){},
+        install(q){if(silentEmpty){disk='';return 'blocked'}disk=q.target;return 'installed'}};
+    const link:WorkerLink<B,string>={epoch:()=>1,canWrite:()=>true,supports:()=>true,
+        last:b=>b.last??{},open:b=>b.text,seal:(h,text,last)=>({...h,text:text??'',last})};
+    const parts={device:'A',initialBase,link,adapter,merge:kind==='note'?markdownStrategy:keepBoth<string>};
+    const db=new ClientDatabase(crypto.randomUUID());
+    t.after(()=>db.close());
+    let item=await LocalItem.open(db,parts,disk);
+    await item.pull({...initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    if(row==='clean')await db.update<State<B,string>,void>('item/'+JSON.stringify(['vault','id',initialBase.incarnation]),
+        old=>{const {dirty:_,...rest}=old!;return {put:rest,result:undefined}});
+    await item.dispatch(); // The host's write resolved, then read back empty every time.
+    assert.equal(disk,'');
+    item=await LocalItem.open(db,parts,disk); // The reopen after 'File write unfinished'.
+    const reopened=await item.state();
+    assert.deepEqual(reopened.pins,[]);
+    assert.equal(reopened.intent?.target,'Tue at ten.');
+    assert.equal(reopened.intent?.sample.value,'');
+    await item.freeze();
+    assert.equal(await item.enqueue(),undefined);
+    silentEmpty=false;
+    await item.dispatch();await item.finish();await item.freeze();
+    assert.equal(disk,'Tue at ten.');
+    assert.equal(await item.enqueue(),undefined);
+    const state=await item.state();
+    assert.equal(state.base.text,'Tue at ten.');assert.deepEqual(state.pins,[]);assert.equal(state.notices,undefined);
 });
