@@ -257,10 +257,12 @@ export class VaultSession extends Component {
         let path=stored?storedPath(stored):h.rev===0?h.path:null;
         if(stored && !stored.placement?.deleted && !stored.placement?.revival && q && !q.installed && !q.base.deleted && q.base.path && q.base.path!==path){
             const dest=await this.read(q.base.path,h.kind,owner,q.target),holder=this.paths.get(q.base.path);
-            // An empty destination is ours only when this projection recorded that its own write
-            // there read back empty, and no other item claims the path. Otherwise it stays occupied.
-            if(dest!==undefined && (equal(dest,q.target) || q.emptied===q.base.path && equal(dest,this.empty(h.kind)) &&
-                (!holder || holder.item===h.item) && !await this.client.pathClaimed(q.base.path,h.item)))
+            // A destination holding the target (an install before its report) or, under this projection's
+            // record of its own empty read-back, an empty file. Either way only if no other item claims
+            // the path, open or durable. Otherwise it stays occupied.
+            if(dest!==undefined && (equal(dest,q.target) || q.emptied===q.base.path && equal(dest,this.empty(h.kind))) &&
+                (!holder || holder.item===h.item && holder.inc===h.incarnation) &&
+                !await this.client.pathClaimed(q.base.path,h.item,h.incarnation))
                 path=q.base.path;
         }
         if(path && !this.included(path))throw Error('Unavailable vault path');

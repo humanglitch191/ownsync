@@ -218,6 +218,9 @@ export class Item<B extends Header, C> {
                 // accounts for typing since that read, against the sampled file.
                 const generation=this.equal(sample.value,file) ? sample.generation : -1;
                 this.project(s, {...sample, generation, value:file}, target, !s.intent || s.intent.installed || s.intent.localRecovery);
+                // The empty file is still this operation's own failure. Keep the record, and so the
+                // host's path binding, until install, a new projection or a non-empty file.
+                if (failedWrite && q && s.intent) s.intent.emptied = q.emptied;
             }
         });
     }

@@ -597,7 +597,7 @@ for(const kind of ['note','attachment'] as const)for(const row of ['dirty','clea
         assert.deepEqual(reopened.pins,[]);
         assert.equal(reopened.intent?.target,'Tue at ten.');
         assert.equal(reopened.intent?.sample.value,'');
-        assert.equal(reopened.intent?.emptied,undefined); // The marker is spent with its projection.
+        assert.equal(reopened.intent?.emptied,'p'); // The record stays with this operation until install.
         await item.freeze();
         assert.equal(await item.enqueue(),undefined);
         h.io.silentEmpty=false;
@@ -649,4 +649,36 @@ test('an empty disk after an open-editor install and a restart is kept as a copy
     h.io.silentEmpty=false;
     await item.dispatch();await item.finish();
     assert.equal(h.disk(),'Tue at ten.');
+});
+test('a recorded empty write survives two consecutive restarts before its install',async t=>{
+    const h=emptyHost('note');t.after(()=>h.db.close());
+    let item=await h.open();
+    await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    await item.dispatch();
+    await item.emptied((await item.state()).intent!);
+    for(const restart of [1,2]){
+        item=await h.open(); // Each crash comes before any dispatch.
+        const state=await item.state();
+        assert.equal(state.intent?.emptied,'p','restart '+restart+' keeps the record that binds the path');
+        assert.deepEqual(state.pins,[]);
+    }
+    h.io.silentEmpty=false;
+    await item.dispatch();await item.finish();await item.freeze();
+    assert.equal(h.disk(),'Tue at ten.');
+    assert.equal(await item.enqueue(),undefined);
+    assert.equal((await item.state()).intent,undefined);
+});
+test('a non-empty file at reopen ends an empty-write record and is kept as an edit',async t=>{
+    const h=emptyHost('note');t.after(()=>h.db.close());
+    let item=await h.open();
+    await item.pull({...h.initialBase,op:'peer',rev:2,text:'Tue at ten.'});
+    await item.dispatch();
+    await item.emptied((await item.state()).intent!);
+    h.save('Typed after the failure.');
+    item=await h.open();
+    const state=await item.state();
+    assert.equal(state.intent?.emptied,undefined);
+    assert.ok(state.pins.some(p=>p.text==='Typed after the failure.'));
+    h.save('');item=await h.open(); // A later empty file has no record and is kept too.
+    assert.ok((await item.state()).pins.some(p=>p.text===''));
 });

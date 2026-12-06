@@ -117,3 +117,14 @@ test('modify events from a write that ended unfinished and reopened do not start
     assert.equal((h.session['client'] as unknown as {flushes:number}).flushes,0);
     assert.equal(h.writes(),0);
 });
+for(const kind of ['note','attachment'] as const)
+test('an empty incoming '+kind+' does not adopt an equal empty file another item owns',async()=>{
+    const h=fixture(kind,0),empty=kind==='note'?'':emptyRef;
+    Object.assign(h.q,{target:empty});Object.assign(h.q.base,{content:empty});
+    h.disk.set(h.path,new ArrayBuffer(0));
+    h.claims.other=true; // A different durable item owns this zero-byte file.
+    const stored={base:h.q.base,pins:[],writer:'w',previousPath:null,intent:h.q};
+    assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,null);
+    h.claims.other=false; // Unclaimed, an install that landed before its report is still adopted.
+    assert.equal((await h.session['attach'](h.q.base as never,stored as never)).path,h.path);
+});

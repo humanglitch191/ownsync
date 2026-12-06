@@ -97,6 +97,8 @@ export class Files {
                 if(!writing)throw changed;
                 if(!phone||!wrote||!emptied(back.byteLength,incoming.length))throw Error('Published note differs on read-back');
                 if(attempt>=ATTEMPTS)return leftEmpty('Published note read back empty');
+                // The rewrite's emptiness check runs inside Obsidian's serialized process callback.
+                // A save landing between our write and the read-back above cannot be told apart.
                 expected=''; // Only the empty file our own write left may be replaced.
                 retrying=true;
             }
@@ -177,6 +179,8 @@ export class Files {
                 if(!rewrite||!emptied(back.length,incoming.length))throw Error('Published bytes differ on read-back');
                 if(attempt>=ATTEMPTS)return leftEmpty('Published bytes read back empty');
                 // The read above can be stale by now. Rewrite only a file that is still empty and ours.
+                // The last stat is the last await before writeBinary; the adapter has no conditional
+                // write, so a save landing between that stat and the native write remains possible.
                 if(!await stillEmpty(a,file,path))throw Error('Attachment changed after an empty read-back');
                 await rewrite();
             }

@@ -462,3 +462,14 @@ test('desktop never retries an empty note read-back and never reports it emptied
     const result=await p.files.note(file,'outside','incoming');
     assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);assert.equal(calls,1);
 });
+test('phone keeps a note saved between its empty read-back and the rewrite',async()=>{
+    const p=phone(),write=p.adapter.writeBinary,read=p.adapter.readBinary;
+    let calls=0,reads=0;
+    p.adapter.writeBinary=async (path,bytes)=>{calls++;await write(path,calls===1?new ArrayBuffer(0):bytes)};
+    // The read-back sees our empty file; a save lands before the rewrite's own process read.
+    p.adapter.readBinary=async path=>{if(calls===1&&++reads===2)p.set(text.encode('saved meanwhile').buffer);return read(path)};
+    const result=await p.files.note(file,'old','incoming');
+    assert.equal(result.kind,'unfinished');assert.equal('emptied' in result,false);
+    assert.equal(calls,1);
+    assert.equal(decode(await read(file.path)),'saved meanwhile');
+});
