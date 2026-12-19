@@ -21,7 +21,7 @@ The 11 generated properties exercise 702 seeded cases. A pass only covers the sa
 |---|---|---|
 | 8ef89d8 fe9a54d | Structural hunk comparison must preserve independent edits and selectable conflicts. | G merge, E merge/markdown. Repeated-line ambiguity remains example-based. |
 | 603270a 639cc49 | Workspace collection must include every open note, even with deferred tabs and unresolved embeds. | G workspace sweep, E adapter/files. Real pop-outs remain a host check. |
-| e7fa08f 1f61a20 | Path indexes preserve item and disk routing alongside the workspace optimization. | E engine/pairingJoin, adapter/files. Gap for generated index mutations. |
+| e7fa08f 1f61a20 | Path indexes preserve item and disk routing alongside the workspace optimization. | E engine/pairingJoin, adapter/files. HG replayed path intent covers generated ownership across restarts. Gap for arbitrary rename/index mutations. |
 | 9579e3d c64b126 | Reconnect retries must stop on pane changes and keep explicit answers through late failures. | E ui-small-resolve. G editor diff covers stale text only. Gap for generated banner lifecycles. |
 | b9707c0 3fee701 | Host API and CSS review, safe trash and live UI. Changed sources must survive incoming deletion. | E adapter/session-delete, ui-small-live, ui-small-resolve. G closed note and editor diff cover replacements. Gap for native trash and styling on device. |
 | 5843467 | Snapshot scheduling survives restarts and review changes preserve Leave behavior. | E snapshot-schedule, leave. G snapshot cache covers stored days. |
@@ -34,13 +34,13 @@ The 11 generated properties exercise 702 seeded cases. A pass only covers the sa
 | Commits | Change and invariant | Evidence and limits |
 |---|---|---|
 | abed0fe df66899 d19a5a6 772ff12 | Reject mismatched headers. Count permanent failures once per connection and keep the third failure for review. | G kept deliveries, E engine/item and engine/vault for malformed and legacy rows. |
-| 5c99858 2a6854f | Review can show, drop and report completion for kept copies. | E engine/vault and leave cover recovery and drop. Gap for generated UI actions. |
+| 5c99858 2a6854f | Review can show, drop and report completion for kept copies. | E engine/vault and leave cover recovery and drop. HG kept review generates stale-selection cancellation, repeated cancel and confirmed drop. Show/preview rendering remains example-based. |
 | cc8c413 9b6bfe6 d930b53 | Exact noticed replays must release the cursor. Dropping clears both records. Answered siblings still publish follow-ups. | G kept deliveries and restart resends, E engine/vault for refusal, restart replay and sibling follow-ups. |
 | 0c957b9 ff50d35 290198b d25a1e4 | Route frames and replies to the originating incarnation and preserve foreign refused heads separately. | G restart resends, E engine/vault for mismatched refusal and changed active route. |
 | c38125e 77d2f4a 7a6f022 c8c469a 546a665 54c3f3b 1c1c9e2 d35f59a 90eb434 c769d8c 1bdd8de | Reconnect must revisit durable mutations, creations, inbox work and unanswered sends. Retire marks only after serialized work settles. | G restart resends, E engine/vault and engine/vault-speed for mutations, daily limits, creations and idle reads. Gap for arbitrary interleavings. |
 | 4f2594e 784597a f04d78e 44d72dc 3a88fc9 | First pass must preserve failed publications and every stored sibling while releasing deferred enrollments with no work. | G restart resends, E engine/vault for attach, publish and deferred failures. |
 | 32178ae | Invalidate the cached size verdict on budget changes. | G opening budget and size verdict, E engine/vault. |
-| f8a36b3 f8fe346 c0da523 6b9be15 | Startup may overlap connection. Displaced-copy reads must serialize without waiting on their own chain. | E engine/startup and engine/vault. Gap for generated startup schedules. |
+| f8a36b3 f8fe346 c0da523 6b9be15 | Startup may overlap connection. Displaced-copy reads must serialize without waiting on their own chain. | E engine/startup and engine/vault. HG interrupted download and HG unsent startup generate restart schedules and durable replay. Gap for concurrent connection/displaced-copy scheduling. |
 | 07a76b3 7a689b5 | Cache only completed snapshot days, bounded to 31. Also integrates owner secret migration below. | G snapshot cache, E snapshot-schedule and settings. |
 | 508e7b5 63d86a3 0d7ff6c | Resume version listings at the supplied cursor only with capable Workers. | G capability discovery, E engine/vault, S for Worker paging. |
 | fbcfb9c a5d4658 41df940 76a02dc | Report once after capability discovery, including replacement sessions. | G capability discovery, E engine/statusReport and settings. Gap for generated session replacement races. |
@@ -60,7 +60,7 @@ The 11 generated properties exercise 702 seeded cases. A pass only covers the sa
 | 1024891 | Refresh returning membership before Move. | E keys, import/move, import/move-wire, import/obsidianMoveBackup and ui-small-move. |
 | abca14b 6c4eb6c de6bfe8 | Preserve error details, distinguish path text from storage errors and give scope-specific advice. | S, E import/mobileBackup and ui-small-move. |
 | 4a1ac5f 4a86559 4e795df 25f7cdb a4dd44e | Retry short backup writes, verify ambiguous publication against this manifest and preserve verified and unrelated files through cleanup failures. | S, E import/mobileBackup, import/writer and import/obsidianMoveBackup. |
-| 6dd5482 09b529b 94f9d3a bb087cb 5130864 7ce73d0 9e3a3ce | Reverted Android sync experiment. Retry only observed empty writes, bind evidence to path, place and pending operation, invalidate on nonempty observations. | G closed note detects immediate short writes only. **Gap** for subsequent publication, retry/backoff, path changes and fresh joins. The revert records two of two joins with missing notes despite synced status. The trees before the experiment and after the revert match. |
+| 6dd5482 09b529b 94f9d3a bb087cb 5130864 7ce73d0 9e3a3ce | Reverted Android sync experiment. Retry only observed empty writes, bind evidence to path, place and pending operation, invalidate on nonempty observations. | G closed note detects immediate short writes. HG interrupted download checks publication after replay; HG unsent startup preserves displaced text; HG replayed path intent checks ownership across restarts. **Gap** for Android empty-write retry/backoff, arbitrary path changes and fresh joins. The revert records two of two joins with missing notes despite synced status. The trees before the experiment and after the revert match. |
 
 ## Worker, protocol and packaging
 
@@ -95,3 +95,13 @@ The annotated tags resolve to the commits below via `git rev-parse '0.2.14^{comm
 | 0752d42 4d5514d 0e003cb | Updater and recovery guidance | Documentation review only. |
 | b65ec63 b418e2c 1c735d5 a27c78d 25b0874 95400ba 2bba8ea 09a0ce7 8bec1b1 b768792 3f86e4c 2059008 e82bbcd 84396f5 809d799 1e9f3f7 6ee9112 | Plans and tracking | No runtime contract. |
 | 53ea9b7 a1f7035 2cc41e6 ba6ca9b bef51cb 35a663e e89229d 109d1cc be47693 ca4c931 ebd339a 49a1ebc 01b961f 314105a 004b428 6030de3 859caf4 563aa09 02640e2 40b7276 2cccb81 72541fe | Plan updates and relocation | No runtime contract. |
+
+## Round 222 generated gap checks
+
+Scope remains the 213-commit ancestry of `053a734`; no earlier tag inventory or 14-recent-commit inventory is added here. The commit tables above are unchanged in membership.
+
+**HG** identifies four properties in `plugin/test/history-gaps222.test.ts`, each with seeds 22201–22224 (96 cases total). Run `(cd plugin && node --import jiti/register test/history-gaps222.test.ts)`. These tests reuse the interrupted-download fixture and production session/client, stored-path and list-flow logic with simulated Obsidian ports and IndexedDB. They are synthetic checks, not Android or live-host evidence.
+
+Existing generated properties in `plugin/test/reduction222.test.ts` exactly cover page transitions (32 seeds × 48 transitions) and late reads after clear/switch/close (three cases); they do not cover banner visibility/reconnect timers. The HG kept-review property adds stale delivery selection and confirmed destructive action coverage.
+
+Remaining explicit **Gap** rows: **13** (previously 14; one closed for generated kept-review actions). Partial coverage leaves the index-mutation, startup-concurrency and Android rows open. Two additional table rows explicitly retain example-only repeated-line ambiguity and a real pop-out host check; kept-review Show/preview rendering is also still example-based. Gap-row counts are not counts of independent bugs or assertions. Native trash/styling, system selection handles, arbitrary transport schedules, session replacement races, malformed boundaries, owner-secret migration, interrupted Leave/Move, built-host execution and hosted release execution remain open as stated above.
