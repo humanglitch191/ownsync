@@ -29,12 +29,14 @@ async function start(name:string,files:Map<string,string>,seed:boolean){
         mtime:10,get size(){return new TextEncoder().encode(files.get(p)!).length}
     }} as TFile]));
     const leaves:{view:InstanceType<typeof api.MarkdownView>;getViewState:()=>{type:string}}[]=[];
+    const reads:string[]=[];
+    let beforeDiscovery:string[]|undefined;
     const app={workspace:{on(){},rootSplit:{doc},getActiveFile:()=>tfiles.get(path(count-1)),
         getLeavesOfType:()=>leaves,iterateAllLeaves:(visit:(entry:unknown)=>void)=>leaves.forEach(visit)},
         vault:{on(){},configDir:'.obsidian',getFileByPath:(p:string)=>tfiles.get(p)??null,adapter:{
-            list:async()=>({files:[...files.keys()],folders:[]}),
+            list:async()=>{beforeDiscovery??=[...reads];return {files:[...files.keys()],folders:[]}},
             stat:async(p:string)=>files.has(p)?{type:'file',size:tfiles.get(p)!.stat.size,mtime:10}:null,
-            readBinary:async(p:string)=>new TextEncoder().encode(files.get(p)!).buffer
+            readBinary:async(p:string)=>{reads.push(p);return new TextEncoder().encode(files.get(p)!).buffer}
         }}} as unknown as App;
     const openEditor=(n:number)=>{
         const file=tfiles.get(path(n))!;
@@ -63,6 +65,7 @@ async function start(name:string,files:Map<string,string>,seed:boolean){
         await db.update(key(n),()=>({put:{base,writer:id(500),pins:[]},result:null}));
     }
     await s.start(false);
+    if(seed)assert.deepEqual(beforeDiscovery,[path(count-1)]);
     await s.drainWrites();
     const loc=(n:number)=>s['paths'].get(path(n))!;
     return {s,db,loc,tfiles,visible,errors,openEditor,inputs,closeEditor:(cm:EditorView)=>{

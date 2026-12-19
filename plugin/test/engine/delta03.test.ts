@@ -1,5 +1,5 @@
 import "fake-indexeddb/auto";
-import "../sim.ts";
+import {memoryPorts} from "../sim.ts";
 import {readFileSync} from "node:fs";
 import * as P from "../../../protocol/ownsync.ts";
 import {VaultClient} from "../../src/engine/client/vault.ts";
@@ -9,10 +9,11 @@ import assert from "node:assert/strict";
 import {randomBytes} from "node:crypto";
 import {DatabaseSync, type SQLInputValue} from "node:sqlite";
 import {createJiti} from "jiti";
-import type {VaultKeys} from "../../src/keys";
+import {VaultKeys} from "../../src/keys";
 import {ItemSeal, OpenBudget, type Opened} from "../../src/engine/client/seal.ts";
 import {applyNoteSplice, escapedNoteBytes, MAX_EDIT_UNITS, noteSplice} from "../../src/engine/client/noteSplice.ts";
-import {encodeItemClient, encodeItemServer, decodeItemServer, type Head, type ItemServerFrame,
+import {decodeClient,encodeServer} from "../../../server/src/wire.ts";
+import {decodeItemClient,encodeItemClient,encodeItemServer,decodeItemServer,isItemClientFrame,type Head,type ItemServerFrame,
     type Put as WirePut} from "../../../server/src/itemsCodec.ts";
 
 const id = () => randomBytes(16).toString("hex");
@@ -23,7 +24,7 @@ const middle = (s:string,insert:string) => s.slice(0,MiB/2) + insert + s.slice(M
 const frozen = (h:Opened,keep:Opened[]=[]) => ({head:h, expect:h.rev-1, inc:h.incarnation, item:h.item,
     epoch:h.epoch, path:h.path, op:h.op, deleted:h.deleted, hold:false, keep, release:[], chunks:[]});
 
-function rig(t:TestContext) {
+function rig(t:TestContext, vaultKeys?:VaultKeys) {
     const db = new DatabaseSync(":memory:");
     t.after(()=>db.close());
     db.exec("CREATE TABLE settings(key TEXT PRIMARY KEY,value)");
@@ -40,7 +41,7 @@ function rig(t:TestContext) {
     }},()=>100);
     store.init();
     const ring=[randomBytes(32),randomBytes(32)];
-    const keys={vaultId:randomBytes(16),epoch:0,keyFor:(epoch:number)=>ring[epoch],state:{}} as unknown as VaultKeys;
+    const keys=vaultKeys ?? {vaultId:randomBytes(16),epoch:0,keyFor:(epoch:number)=>ring[epoch],state:{}} as unknown as VaultKeys;
     const writers = new WeakSet<ItemSeal>();
     const client = (mode=true, budget=32*MiB) => {
         const codec = new ItemSeal(keys,{
@@ -60,15 +61,17 @@ function rig(t:TestContext) {
     // Chunk probes mirror VaultClient.upload, including a complete downloaded chunk on a hit.
     const traffic={client:0,replies:0,peer:0};
     const reset=()=>Object.assign(traffic,{client:0,replies:0,peer:0});
-    function exchange(f:Parameters<typeof encodeItemClient>[0]) {
-        const bytes=encodeItemClient(f);
+    function dispatch(bytes:Uint8Array,deliver:(out:Uint8Array)=>void) {
         traffic.client+=bytes.length;
-        const replies:ItemServerFrame[]=[];
         dispatchItemFrame(store,bytes,{epoch:()=>keys.epoch,recovery:false, send(reply:ItemServerFrame){
             const out=encodeItemServer(reply);
             traffic.replies+=out.length;
-            replies.push(decodeItemServer(out));
+            deliver(out);
         },others(reply:ItemServerFrame){traffic.peer+=encodeItemServer(reply).length}});
+    }
+    function exchange(f:Parameters<typeof encodeItemClient>[0]) {
+        const replies:ItemServerFrame[]=[];
+        dispatch(encodeItemClient(f),out=>replies.push(decodeItemServer(out)));
         return replies[0]!;
     }
     async function get(name:string) {
@@ -91,7 +94,7 @@ function rig(t:TestContext) {
         codec.confirmNotePut({...w,rev:w.expect+1,incarnation:w.inc});
         return store.current(w.item) as Head;
     }
-    return {writer,client,h,edit,get,prepare,submit,accept,traffic,reset,db,keys,exchange,current};
+    return {writer,client,h,edit,get,prepare,submit,accept,traffic,reset,db,keys,exchange,dispatch,current};
 }
 
 test("1 MiB Markdown: checkpoint, middle edit, warm/cold read and broad-edit costs",async t=>{
@@ -250,11 +253,11 @@ function variedMarkdown() {
     return lines.join("").slice(0,MiB);
 }
 
-function vaultRig(t:TestContext, network:ReturnType<typeof rig>, initial:string, policy:()=>boolean){
+function vaultHost(t:TestContext, network:ReturnType<typeof rig>, initial:string){
     const database=new ClientDatabase(id());
     let text=initial, generation=0;
-    const answers:ItemServerFrame[]=[], errors:unknown[]=[];
-    const client=new VaultClient("",network.keys,database,{
+    const errors:unknown[]=[];
+    const client=new VaultClient("http://fixture.invalid",network.keys,database,{
         status(){},problem(_,e){errors.push(e)},
         async attach(h){
             return {disk:text,adapter:{
@@ -265,6 +268,19 @@ function vaultRig(t:TestContext, network:ReturnType<typeof rig>, initial:string,
         }
     },"Writer",new OpenBudget(32*MiB));
     t.after(async()=>{client.disconnect();await database.close()});
+    async function change(item:string,target:string){
+        const local=await client.item(item);
+        text=target;
+        generation++;
+        await local.diskSaved(target,local.captureDiskSave());
+        await client.flush(item);
+    }
+    return {client,change,database,errors};
+}
+
+function vaultRig(t:TestContext, network:ReturnType<typeof rig>, initial:string, policy:()=>boolean){
+    const host=vaultHost(t,network,initial), {client,errors}=host;
+    const answers:ItemServerFrame[]=[];
     client.connection.canSendCheckpointNotes=policy;
     client["status"]="synced";
     client.connection.send=f=>{
@@ -283,14 +299,7 @@ function vaultRig(t:TestContext, network:ReturnType<typeof rig>, initial:string,
         assert.deepEqual(errors,[]);
         return reply;
     }
-    async function change(item:string,target:string){
-        const local=await client.item(item);
-        text=target;
-        generation++;
-        await local.diskSaved(target,local.captureDiskSave());
-        await client.flush(item);
-    }
-    return {client,ack,change,database};
+    return {...host,ack};
 }
 
 test("VaultClient publish and durable ACK on nonrepeating 1 MiB notes, both directions",async t=>{
@@ -446,4 +455,125 @@ test("20-save editing sessions include the initial save and every reader fetch",
                 total:n.traffic.client+n.traffic.replies+n.traffic.peer}));
         }
     }
+});
+
+test("socket negotiation controls actual VaultClient puts, refill and reconnect", {timeout:15000}, async t=>{
+    const keys=await VaultKeys.fresh(id(),memoryPorts(),{},new Map([[0,randomBytes(32)]]));
+    await keys.genesis();
+    const genesis=keys.pendingOffer!;
+    const token=await keys.token();
+    const network=rig(t,keys), base=variedMarkdown().slice(0,320*1024);
+    const {client,change,errors}=vaultHost(t,network,base);
+    const sockets:Socket[]=[];
+    const puts:{request:WirePut;reply:Extract<ItemServerFrame,{t:"ok"|"refused"}>}[]=[];
+    class Socket {
+        static OPEN=1;
+        readyState=0;
+        onopen?:()=>void;
+        onmessage?:(event:{data:string|ArrayBuffer})=>void;
+        handshake:string[]=[];
+        constructor(readonly url:string) {
+            sockets.push(this);
+            queueMicrotask(()=>{this.readyState=Socket.OPEN;this.onopen?.()});
+        }
+        close(){this.readyState=3}
+        deliver(data:string|Uint8Array){
+            this.onmessage?.({data:typeof data==="string"?data:Uint8Array.from(data).buffer});
+        }
+        send(bytes:Uint8Array){
+            if(!isItemClientFrame(bytes)){
+                const frame=decodeClient(bytes);
+                this.handshake.push(frame.t);
+                if(frame.t==="fetch"){
+                    assert.equal(frame.from,0);
+                    this.deliver(encodeServer({t:"record",number:genesis.number,blob:genesis.blob}));
+                    this.deliver(encodeServer({t:"records",recovery:new Uint8Array()}));
+                    this.handshake.push("record","records");
+                }else{
+                    if(frame.t!=="hello")assert.fail("Unexpected membership frame "+frame.t);
+                    assert.deepEqual(frame.token,token);
+                    if(this===sockets[0]){
+                        this.deliver("ownsync.checkpoint-notes.v1");
+                        this.handshake.push("capability ACK");
+                    }
+                }
+                return;
+            }
+            const request=decodeItemClient(bytes);
+            if(request.t==="since")this.handshake.push("since");
+            network.dispatch(bytes,out=>{
+                const reply=decodeItemServer(out);
+                if(request.t==="put" && (reply.t==="ok" || reply.t==="refused"))puts.push({request,reply});
+                if(reply.t==="done")this.handshake.push("done");
+                this.deliver(out);
+            });
+        }
+    }
+    const original=globalThis.WebSocket;
+    globalThis.WebSocket=Socket as unknown as typeof WebSocket;
+    t.after(()=>{globalThis.WebSocket=original});
+    async function connect(){
+        const caughtUp=new Promise<void>(resolve=>{client.afterCatchUp=async()=>resolve()});
+        client.connect();
+        await caughtUp;
+        client.afterCatchUp=undefined;
+        assert.equal(client.connection.status,"synced");
+        assert.deepEqual(errors,[]);
+    }
+    await connect();
+    assert.equal(new URL(sockets[0]!.url).searchParams.get("checkpointNotes"),"sync");
+    assert.deepEqual(sockets[0]!.handshake,["fetch","record","records","hello","capability ACK","since","done"]);
+    assert.equal(client.connection.canSendCheckpointNotes(),true);
+    const item=await client.create("Research.md","note");
+    const local=await client.item(item);
+    async function accepted(rev:number,expected:string,representation:number){
+        let state=await local.state();
+        while(state.base.rev<rev){
+            t.signal.throwIfAborted();
+            assert.deepEqual(errors,[]);
+            await new Promise(resolve=>setTimeout(resolve,5));
+            state=await local.state();
+        }
+        await client.settled();
+        assert.equal(state.base.rev,rev);
+        assert.equal(state.base.content,expected);
+        const h=network.current(item);
+        assert.equal(h.op,state.base.op);
+        assert.equal((await network.client(false).open(h,0,network.get)).content,expected);
+        const aad=new TextEncoder().encode(JSON.stringify(["ownsync/engine",1,"head",P.hex(keys.vaultId),
+            h.epoch,h.item,h.inc,"note",rev,h.op,h.path,h.deleted,0,h.chunks]));
+        const key=await P.engineKey(keys.keyFor(h.epoch)!,keys.vaultId,"head");
+        const body=await P.openAead(key,h.head.subarray(0,12),h.head.subarray(12),aad);
+        assert.equal(body[0],representation);
+        return h;
+    }
+    const checkpoint=await accepted(1,base,1);
+    await change(item,base+"α");
+    const splice=await accepted(2,base+"α",2);
+    assert.deepEqual(splice.chunks,checkpoint.chunks);
+
+    network.db.prepare("DELETE FROM engine_chunks WHERE id=?").run(checkpoint.chunks[0]!);
+    await change(item,base+"αβ");
+    await accepted(3,base+"αβ",1);
+    assert.deepEqual(puts.map(({reply})=>reply.t==="ok"?"ok":reply.reason),["ok","ok","chunk","ok"]);
+    assert.equal(puts[2]!.request.op,puts[3]!.request.op);
+    assert.equal(puts[2]!.request.expect,puts[3]!.request.expect);
+    assert.deepEqual(puts[2]!.request.chunks,checkpoint.chunks);
+    assert.notDeepEqual(puts[3]!.request.chunks,checkpoint.chunks);
+    await change(item,base+"αβγ");
+    await accepted(4,base+"αβγ",2);
+
+    client.disconnect();
+    await connect();
+    assert.equal(sockets.length,2);
+    assert.equal(sockets[1]!.url,sockets[0]!.url);
+    assert.deepEqual(sockets[1]!.handshake,["fetch","record","records","hello","since","done"]);
+    assert.equal(client.connection.canSendCheckpointNotes(),false);
+    // This note fits inline in 0.2. Two consecutive representation-0 saves distinguish
+    // legacy publication from a cold checkpoint followed by a negotiated splice.
+    await change(item,base+"αβγδ");
+    await accepted(5,base+"αβγδ",0);
+    await change(item,base+"αβγδε");
+    await accepted(6,base+"αβγδε",0);
+    assert.deepEqual(errors,[]);
 });
