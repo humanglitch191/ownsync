@@ -16,14 +16,16 @@ export {moveExplanation} from './move';
 
 async function localBackup(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
     folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
-    mobileVerified?:(location:string)=>void){
+    backupBytes?:number,mobileVerified?:(location:string)=>void){
+    if(Platform.isAndroidApp && (!Number.isSafeInteger(backupBytes) || !backupBytes || backupBytes<0))
+        throw Error('Check free storage in Android Settings before creating a backup.');
     const vault=app.vault, a=vault.adapter, scratch=pluginDir+'/attachments/'+vaultId;
     const desktop=Platform.isDesktopApp && a instanceof FileSystemAdapter?{
         adapter:a,
         fs:window.require('fs/promises') as typeof import('fs/promises'),
         path:window.require('path') as typeof import('path'),
     }:undefined;
-    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder??''):mobileBackup(a,mobileVerified);
+    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder??''):mobileBackup(a,mobileVerified,backupBytes);
     const directory=(location:string)=>desktop?desktopBackupDirectory(desktop.fs,desktop.path,location):mobileBackupDirectory(a,location);
     const included=(p:string)=>visiblePath(p)&&p!==vault.configDir&&!p.startsWith(vault.configDir+'/');
     const stat=async(p:string)=>{
@@ -70,9 +72,9 @@ async function localBackup(app:App, pluginDir:string, vaultId:string, keys:Vault
 }
 
 export async function backupLocalWork(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
-    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void, signal:AbortSignal):Promise<string>{
+    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void, signal:AbortSignal,backupBytes?:number):Promise<string>{
     signal.throwIfAborted();
-    const {dest,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show);
+    const {dest,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,backupBytes);
     try{
         const result=await writeReturningBackup(localSource(),{
             available:()=>dest.available(),
@@ -97,8 +99,8 @@ export async function backupLocalWork(app:App, pluginDir:string, vaultId:string,
 
 export async function move(app:App, pluginDir:string, host:string, vaultId:string, keys:VaultKeys, db:ClientDatabase, codec:ItemSeal,
     folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
-    membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal){
-    const {dest,directory,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,
+    membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal,backupBytes?:number){
+    const {dest,directory,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,backupBytes,
         p=>show(mobileBackupMessage(p)));
     const post:MoveHost['post']=async(url,body)=>{
         signal.throwIfAborted();

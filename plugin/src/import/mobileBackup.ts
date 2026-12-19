@@ -46,7 +46,10 @@ export function mobileBackupDirectory(adapter:Adapter,root:string):BackupDirecto
 export function mobileBackupMessage(location:string){
     return 'Your verified backup is in '+location+' inside this vault. You can delete that folder once everything is on your devices.';
 }
-export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):BackupDestination{
+export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void,backupBytes?:number):BackupDestination{
+    // One confirmation covers every new file, including inventory, Worker history
+    // and a later frozen delta. Reopening a verified backup spends nothing.
+    let remaining=backupBytes;
     const available=async()=>Number.MAX_SAFE_INTEGER;
     const list=(p:string)=>adapter.list(p).catch((error:unknown)=>{throw backupError('Could not list '+p+' for the backup',error,p)});
     const exists=(p:string)=>adapter.exists(p).catch((error:unknown)=>{throw backupError('Could not check '+p+' for the backup',error,p)});
@@ -60,6 +63,12 @@ export function mobileBackup(adapter:Adapter,verified?:(location:string)=>void):
             ...mobileBackupDirectory(adapter,root),location:root,leftover:()=>left,
             async write(relative:string,bytes:Uint8Array){
                 if(!visiblePath(relative))throw Error('Invalid mobile backup path.');
+                if(remaining!==undefined){
+                    // Allow for small files taking a whole block. Charge once across short-write retries.
+                    const cost=Math.max(1,Math.ceil(bytes.length/4096))*4096;
+                    if(cost>remaining)throw Error('The backup needs more than the space you confirmed. Keep the vault and any existing backup. Free up more space outside the vault and check Android Settings → Storage.');
+                    remaining-=cost;
+                }
                 const parts=relative.split('/');let dir=root,target=root;
                 try{
                     for(const name of parts.slice(0,-1)){

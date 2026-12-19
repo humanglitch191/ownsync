@@ -1,14 +1,88 @@
-import {type App, Platform} from 'obsidian';
-import {Flow,type Action,type List} from '../ui/flow';
+import {type App, Modal, Platform} from 'obsidian';
+import {discoverVaultFiles,vaultPathIncluded} from '../adapter/inventory';
+import {Flow,isOfflineError,type Action,type List} from '../ui/flow';
 import {ListModal} from '../ui/listModal';
 import {chooseExportFolder} from '../ui/privateCopies';
 import {MoveHttpError} from '../import/move';
 import {say} from '../notice';
 
-const errorMessage=(error:unknown)=>error instanceof Error?error.message:String(error);
+function moveFailure(error:unknown){
+    const message=error instanceof Error?error.message:String(error);
+    if(error instanceof MoveHttpError || isOfflineError(error) || (error instanceof Error && error.name==='NetworkError'))return message;
+    const recovery=' Keep Obsidian open. Keep this vault and any backup folders. Copy unsent edits to a safe place. '+
+        'Free up space outside the vault. Don’t clear app data, leave the vault or pair again. Get help before continuing.';
+    // Android can report this before the more specific IndexedDB transaction error.
+    // A bare connection error alone cannot establish the cause.
+    if(message==='Connection is closing.')return message+' If storage ran low, your local edits may be at risk.'+recovery;
+    if(/^(?:Failed to execute 'transaction' on 'IDBDatabase': )?(?:The )?database connection is (?:closing|closed)\.?$/i.test(message))
+        return 'Ownsync lost access to the local database. This can happen when storage runs low.'+recovery;
+    if(/^(?:write failed: )?ENOSPC \(No space left on device\)$/i.test(message) ||
+        error instanceof Error && (error.name==='QuotaExceededError' ||
+        'code' in error && (error.code==='ENOSPC' || error.code==='EDQUOT')))
+        return 'Ownsync couldn’t get enough local storage.'+recovery;
+    return message;
+}
 
-export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>Promise<string>,signal:AbortSignal,
-    backup?:(folder:string|null)=>Promise<string>):Promise<boolean>{
+type MoveAction=(folder:string|null,backupBytes?:number)=>Promise<string>;
+
+// Android's WebView quota does not measure free space on the device. Ask for the
+// current system reading on each attempt and keep working space outside the backup.
+async function androidStorage(app:App,label:string,openingBytes:number,signal:AbortSignal){
+    const {vault}=app;
+    const files=await discoverVaultFiles(vault,p=>vaultPathIncluded(vault.configDir,p));
+    if(signal.aborted)return;
+    const gb=1_000_000_000, reserve=gb/2, step=gb/10;
+    let bytes=0,large=false;
+    for(const {stat} of files){
+        if(!Number.isSafeInteger(stat.size) || stat.size<0)throw Error('Could not estimate the backup size. Check the files in this vault.');
+        if(stat.size>openingBytes)large=true;
+        else bytes+=stat.size+4096; // Allow a block per file for rounding and metadata.
+    }
+    // Allow another copy for History, then round up to the next tenth of a GB.
+    const minimum=reserve+Math.max(1,Math.ceil(2*bytes/step))*step;
+    return new Promise<number|undefined>(resolve=>{
+        const modal=new Modal(app),close=modal.onClose.bind(modal);
+        const cancel=()=>modal.close();
+        modal.onClose=()=>{signal.removeEventListener('abort',cancel);close();resolve(undefined)};
+        signal.addEventListener('abort',cancel,{once:true});
+        modal.open();
+        modal.titleEl.setText('Check free storage');
+        const body=modal.contentEl;
+        body.createEl('p',{text:'Check Android Settings → Storage. If space runs out, you could lose local app data, including unsent edits and your vault identity.'});
+        body.createEl('p',{text:'Allow at least '+(minimum/gb).toFixed(1)+' GB free for the vault backup, History and '+(reserve/gb).toFixed(1)+' GB of working space. '+
+            'Large attachments and older versions may need more.'+
+            (large?' Files above this device’s opening limit stay in the vault and are excluded from this estimate.':'')});
+        const field=body.createEl('label',{text:'Available storage in GB (round down)'});
+        const input=field.createEl('input',{type:'text',attr:{inputmode:'decimal',autocomplete:'off'}});
+        const hint=body.createEl('p',{text:'If you’re unsure, cancel and free up space outside the vault.',attr:{role:'status'}});
+        const buttons=body.createDiv({cls:'modal-button-container'});
+        const back=buttons.createEl('button',{text:'Cancel'});
+        back.onclick=cancel;
+        const confirm=buttons.createEl('button',{text:label,cls:'mod-cta'});
+        confirm.disabled=true;
+        function free(){
+            const value=input.value.trim();
+            if(!/^\d+(?:[.,]\d{1,3})?$/.test(value))return 0;
+            const amount=Math.round(Number(value.replace(',','.'))*gb);
+            return Number.isSafeInteger(amount)?amount:0;
+        }
+        input.oninput=()=>{
+            confirm.disabled=free()<minimum;
+            hint.setText(confirm.disabled?'Check the amount in GB or cancel and free up space outside the vault.':
+                'Continue only if Android Settings shows at least '+free()/gb+' GB free.');
+        };
+        confirm.onclick=()=>{
+            const amount=free();
+            if(amount<minimum || signal.aborted)return;
+            resolve(amount-reserve);
+            modal.close();
+        };
+        back.focus();
+    });
+}
+
+export function moveScreen(app:App,explanation:string,run:MoveAction,signal:AbortSignal,
+    backup?:MoveAction,openingBytes=Infinity):Promise<boolean>{
     return new Promise(resolve=>{
         const baseMessage=explanation+' Changes made on this device will sync after the move.';
         let message=baseMessage;
@@ -16,7 +90,8 @@ export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>
         const refusal='The Worker declined this device’s Move request (HTTP 401). Keep this vault and its Ownsync setup in place. '+
             (backup?'Use Back up local work to save a copy of your edits. ':'Save a separate copy of your local edits. ')+
             'Retry Move. If another device still syncs, check whether this device is still listed there before pairing again.';
-        function action(label:string,perform:(folder:string|null)=>Promise<void>,
+        const lifetime=new AbortController();
+        function action(label:string,perform:(folder:string|null,backupBytes?:number)=>Promise<void>,
             failed:(error:unknown)=>string):Action<string>{
             return {label:()=>label,done:'',run:async()=>{
                 running=true;
@@ -24,9 +99,11 @@ export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>
                 backupMessage='';
                 flow.redraw?.();
                 try{
+                    const budget=Platform.isAndroidApp?await androidStorage(app,label,openingBytes,lifetime.signal):undefined;
+                    if(Platform.isAndroidApp && budget===undefined)return 'done';
                     const folder=Platform.isDesktopApp?await chooseExportFolder(app,signal,true):null;
                     if(Platform.isDesktopApp&&!folder || signal.aborted || closed)return 'done';
-                    await perform(folder);
+                    await perform(folder,budget);
                 }catch(error){
                     const detail=failed(error);
                     if(closed)say(detail);
@@ -37,23 +114,23 @@ export function moveScreen(app:App,explanation:string,run:(folder:string|null)=>
                 return 'done';
             }};
         }
-        const actions=[action('Move this vault',async folder=>{
-            message=await run(folder);
+        const actions=[action('Move this vault',async(folder,budget)=>{
+            message=await run(folder,budget);
             completed=message==='Vault moved.';
             if(completed){say(message);modal.close()}
             else if(closed)say(message);
-        },error=>message=error instanceof MoveHttpError && error.status===401?refusal:errorMessage(error))];
-        if(backup)actions.push(action('Back up local work',async folder=>{
-            backupMessage=await backup(folder);
+        },error=>message=error instanceof MoveHttpError && error.status===401?refusal:moveFailure(error))];
+        if(backup)actions.push(action('Back up local work',async(folder,budget)=>{
+            backupMessage=await backup(folder,budget);
             if(closed)say(backupMessage);
-        },error=>backupMessage=errorMessage(error)));
+        },error=>backupMessage=moveFailure(error)));
         const list:List<string>={
             title:'Move this vault',empty:'',load:async()=>['move'],
             key:s=>s,name:()=>'Move from Ownsync 0.2.6',detail:()=>backupMessage?message+' '+backupMessage:message,each:actions
         };
         const flow=new Flow(list,say),modal=new ListModal(app,flow),close=modal.onClose.bind(modal);
         const cancel=()=>modal.close();
-        modal.onClose=()=>{closed=true;close();signal.removeEventListener('abort',cancel);if(!running)resolve(completed)};
+        modal.onClose=()=>{closed=true;lifetime.abort();close();signal.removeEventListener('abort',cancel);if(!running)resolve(completed)};
         if(signal.aborted){resolve(false);return}
         signal.addEventListener('abort',cancel,{once:true});modal.open();
     });

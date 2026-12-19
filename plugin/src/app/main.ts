@@ -595,7 +595,7 @@ export default class OwnsyncPlugin extends Plugin {
                     const readFile=(path:string)=>files.read(path);
                     const show=(message:string)=>{new Notice(message,0)};
                     const signal=this.lifetime.signal;
-                    const moved=await moveScreen(this.app,reader.moveExplanation,async folder=>{
+                    const moved=await moveScreen(this.app,reader.moveExplanation,async(folder,budget)=>{
                         const {records}=await fetchRecords(host,keys.vaultId,signal);
                         await keys.verifyMembershipForMove(records);
                         signal.throwIfAborted();
@@ -604,11 +604,11 @@ export default class OwnsyncPlugin extends Plugin {
                                 const record=await keys.recordForMove(n,records);
                                 if(!record)throw Error('Missing verified membership record for this move.');
                                 return record;
-                            },signal);
-                    },signal,async folder=>{
-                        const location=await reader.backupLocalWork(this.app,dir,vaultId,keys,engine.client.codec,folder,readFile,show,signal);
+                            },signal,budget);
+                    },signal,async(folder,budget)=>{
+                        const location=await reader.backupLocalWork(this.app,dir,vaultId,keys,engine.client.codec,folder,readFile,show,signal,budget);
                         return 'Verified backup saved in '+location+'.';
-                    });
+                    },engine.client.codec.allowance.bytes);
                     if(!moved||this.lifetime.signal.aborted)throw Error('Move this vault to resume sync.');
                     await keys.resumeDeferredRecovery();
                     if(stagedRing!==undefined)ports.saveRing(stagedRing);
