@@ -538,6 +538,8 @@ export default class OwnsyncPlugin extends Plugin {
         try{
             let state=await store.get<KeyState>('keys');
             const moving=!state;
+            // Fail before reading legacy data, opening keys, enrolling or starting a session.
+            const moveReader=moving?loadMoveReader():undefined;
             if(moving){
                 state=await identityIn('ownsync:'+vaultId);
                 if(!state)throw Error('This device has no saved vault identity.');
@@ -588,7 +590,7 @@ export default class OwnsyncPlugin extends Plugin {
             if(this.lifetime.signal.aborted){await session.stop();throw Error('Session stopped')}
             if(moving){
                 try{
-                    const reader=loadMoveReader(),files=new Files(this.app);
+                    const reader=moveReader!,files=new Files(this.app);
                     const dir=this.manifest.dir??this.app.vault.configDir+'/plugins/'+this.manifest.id;
                     const readFile=(path:string)=>files.read(path);
                     const show=(message:string)=>{new Notice(message,0)};
