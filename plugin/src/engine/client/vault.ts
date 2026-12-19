@@ -72,19 +72,30 @@ function liveActivity(value:unknown,session:string){
 const fresh = () => crypto.randomUUID().replace(/-/g,"");
 const equal = (a:Value,b:Value) => typeof a==="string" || typeof b==="string" ? a===b : a.hash===b.hash && a.size===b.size;
 // Startup opens settled notes together, bounded by count and by the text they hold.
-const OPEN_ROWS=32, OPEN_TEXT=1<<20;
+const OPEN_ROWS=32, SCAN_ROWS=128, OPEN_TEXT=1<<20;
 /** The text of a live, accepted note with nothing pending or private, else undefined. Rows
  * come straight from disk: a malformed one must not throw here, and must match its key. */
 function settledText(row:State<Opened,Value>|undefined,key:string,vault:string):string|undefined{
     try{
         const b=row!.base;
-        if(key!=='item/'+JSON.stringify([b.vault,b.item,b.incarnation]) || b.vault!==vault ||
+        if(key!=='item/'+JSON.stringify([b.vault,b.item,b.incarnation]) || b.vault!==vault || b.version!==1 ||
             b.kind!=='note' || b.deleted || !(b.rev>0) || typeof b.path!=='string' || typeof b.content!=='string')return;
         const s=row!;
         if(s.intent || s.placement || s.replacement || s.dirty || s.mine!==undefined || s.disk!==undefined ||
             s.pins.length || s.attempts?.length || s.notices?.length)return;
         return b.content;
     }catch{return}
+}
+/** How far startup has opened the stored rows, which it takes in key order. */
+class StartupProgress {
+    private through='';
+    private ended=false;
+    private waiting:(()=>void)[]=[];
+    get running(){return !this.ended}
+    advance(key:string){this.through=key;this.wake()}
+    end(){this.ended=true;this.wake()}
+    private wake(){for(const resume of this.waiting.splice(0))resume()}
+    async past(key:string){while(!this.ended && this.through<key)await new Promise<void>(resume=>this.waiting.push(resume))}
 }
 const reason = (s:string) => {if(s!=="ok")throw Error("Worker refused: "+s)};
 const itemPart = (id:string) => {
@@ -135,6 +146,7 @@ export class VaultClient {
     // A failed startup open leaves its durable rows eligible beyond the full pass.
     private unopenedItems=new Set<string>();
     private settledOnce=false;
+    private mapping?:StartupProgress;
     private generation=0;
     private status:Status="offline";
     private statusRevision=0;
@@ -373,6 +385,16 @@ export class VaultClient {
     get sessionId(){return this.screen}
     present(item:string){return [...this.peers.get(item)??[]].filter(([,peer])=>peer.expires>Date.now()).map(([id])=>id)}
     async openKnown(){
+        const progress=this.mapping=new StartupProgress();
+        try{await this.openStored(progress)}finally{progress.end()}
+    }
+    /** Leading rows in order, with undefined for any that is not a plain settled note. A
+     * failed scan, such as one unreadable row, answers for the first alone. */
+    private settledRows(keys:string[]){
+        return this.db.rows<State<Opened,Value>>(keys,Math.min(OPEN_TEXT,Math.floor(this.codec.allowance.bytes/4)),
+            (row,key)=>settledText(row,key,this.codec.vault)?.length).catch(()=>[undefined]);
+    }
+    private async openStored(progress:StartupProgress){
         const live=new Map<string,string>(), displaced=new Map<string,string>(), pending:[string,string][]=[];
         const open=async (item:string, action:()=>Promise<unknown>)=>{
             try{await this.serialize(item,action)}
@@ -405,10 +427,7 @@ export class VaultClient {
         };
         const keys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
         for(let at=0;at<keys.length;){
-            // A failed scan, such as one unreadable row, falls back to opening one row alone.
-            const rows=await this.db.rows<State<Opened,Value>>(keys.slice(at,at+OPEN_ROWS),
-                Math.min(OPEN_TEXT,Math.floor(this.codec.allowance.bytes/4)),
-                (row,key)=>settledText(row,key,this.codec.vault)?.length).catch(()=>[undefined]);
+            const rows=await this.settledRows(keys.slice(at,at+OPEN_ROWS));
             for(let i=0;i<rows.length;){
                 const run=await this.openTogether(keys.slice(at+i,at+rows.length),rows.slice(i),open);
                 for(const [n,path] of run.entries()){
@@ -420,6 +439,7 @@ export class VaultClient {
                 if(i<rows.length)await alone(keys[at+i++]!);
             }
             at+=rows.length;
+            progress.advance(keys[at-1]!);
         }
         for(const [path,key] of pending){
             const item=storedIdentity(key).item;
@@ -602,6 +622,7 @@ export class VaultClient {
         if(!full && idle() && !(await this.db.keys(inbox)).length && idle() &&
             !(await this.db.keys(this.prefix+"snapshot/")).length && idle())return;
         const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
+        const paused=new Set(full ? (await this.db.keys(this.prefix+"oversize/")).map(k=>k.slice(k.lastIndexOf("/")+1)) : []);
         const pendingKeys=await this.db.keys(inbox);
         const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
         const ids=new Set(inboxItems);
@@ -621,7 +642,7 @@ export class VaultClient {
                 this.serialize("snapshot/"+id,()=>this.finishSnapshot(id)).catch(e=>this.adapter.problem(id,e));
             }
         }
-        for(const item of ids)this.observe(item,this.serialize(item,async()=>{
+        const recoverItem=(item:string)=>this.observe(item,this.serialize(item,async()=>{
             const inbox=inboxItems.has(item);
             const reopen=full || this.unopenedItems.has(item);
             if(!inbox && !reopen && !this.touchedItems.has(item))return;
@@ -650,7 +671,20 @@ export class VaultClient {
                 if(key!==undefined)this.current.set(item,key);
             }
             await this.publish(item);
+            // Publishing can freeze an edit the row did not show above, and then be
+            // unable to send it: offline, or at the daily limit. Keep that marked too.
+            if(reopen && !this.inflight.has(item))await this.reconcilePending(item,keys);
         }));
+        // With startup opening the rows, a full pass over every note would fill each chain
+        // and force them open one at a time. Known work still starts at once. The other
+        // single rows are examined in groups, and only those proven idle are left out.
+        const mapping=full?this.mapping:undefined, quiet:string[]=[];
+        for(const item of ids){
+            const keys=rows.get(item);
+            if(mapping && keys?.length===1 && !inboxItems.has(item) && !paused.has(item) &&
+                !this.touchedItems.has(item) && !this.unopenedItems.has(item))quiet.push(keys[0]!);
+            else recoverItem(item);
+        }
         if(full){
             this.settledOnce=true;
             // The settle point reconciles per item, inside each item's own chain —
@@ -667,7 +701,56 @@ export class VaultClient {
                     const key=await this.reconcilePending(item,rows.get(item)??[]);
                     if(key!==undefined)this.current.set(item,key);
                 }));
+            if(mapping && quiet.length)this.serialize("startup/recovery",()=>this.recoverQuiet(quiet,mapping,recoverItem)).catch(error=>{
+                this.settledOnce=false; // The next connection must repeat the full pass.
+                this.adapter.problem(undefined,error);
+            });
         }
+    }
+    /** The rest of the first full pass: `recover` every note here that cannot be proven idle.
+     * Unsent work already in a row goes first and never waits for startup to open its
+     * neighbours. Work that opening uncovers, such as an outside edit, follows its group. */
+    private async recoverQuiet(keys:string[],mapping:StartupProgress,recover:(item:string)=>void){
+        let settled=keys,idle:string|undefined;
+        if(mapping.running){
+            settled=[];
+            for(let at=0;at<keys.length;){
+                const rows=await this.settledRows(keys.slice(at,at+SCAN_ROWS));
+                for(const row of rows){
+                    const key=keys[at++]!;
+                    if(row)settled.push(key);
+                    else recover(storedIdentity(key).item);
+                }
+            }
+        }
+        for(let at=0;at<settled.length;){
+            const group=settled.slice(at,at+OPEN_ROWS);
+            await mapping.past(group[group.length-1]!);
+            // Find the sessions before reading the rows: opening one can change its row.
+            const locals=await Promise.all(group.map(async key=>{
+                const {item,inc}=storedIdentity(key);
+                try{return await this.localFor(item,inc)}catch{return undefined}
+            }));
+            for(const [n,row] of (await this.settledRows(group)).entries()){
+                const key=settled[at++]!,{item}=storedIdentity(key);
+                if(!this.provenIdle(key,row,locals[n])){recover(item);continue}
+                if(this.codec.allowance.bytes===this.lastBudget)this.fitItems.add(item);
+                idle=item;
+            }
+        }
+        // One idle note still takes the whole pass, so the host hears that a sync pass ran.
+        if(idle!==undefined)recover(idle);
+    }
+    /** Whether a full pass over this note would change and send nothing. The row was read
+     * after its session opened. Every later change marks the item, holds its chain or
+     * starts its clock, so checking those and the live screen now leaves no gap. */
+    private provenIdle(key:string,row:State<Opened,Value>|undefined,local:Local|undefined){
+        const text=settledText(row,key,this.codec.vault),{item,inc}=storedIdentity(key);
+        if(text===undefined || !local || local.missing || this.current.get(item)!==item+"/"+inc || this.tasks.has(item) ||
+            this.touchedItems.has(item) || this.unopenedItems.has(item) || this.inflight.has(item) || this.clocks.has(item) ||
+            this.focused.has(item) || this.failed.has(item) || this.blocked.has(item) || this.noRoom.has(item) ||
+            this.oversized.has(item))return false;
+        try{return local.sample().value===text}catch{return false}
     }
     // Run inside the item's chain. The shared mark belongs to every incarnation,
     // including one that has yet to open successfully.

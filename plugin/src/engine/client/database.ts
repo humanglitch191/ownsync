@@ -12,9 +12,9 @@ function abortError(tx: IDBTransaction, failure?: unknown): Error {
 
 interface Joined {
     key: string;
-    change(old: unknown): {put?: unknown; remove?: true; result: unknown};
-    resolve(result: unknown): void;
-    reject(error: unknown): void;
+    change: (old: unknown) => {put?: unknown; remove?: true; result: unknown};
+    resolve: (result: unknown) => void;
+    reject: (error: unknown) => void;
 }
 
 /** Each callback runs inside the get success event of one strict read/write

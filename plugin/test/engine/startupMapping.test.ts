@@ -321,3 +321,205 @@ test('a note whose file cannot be read is still watched once startup ends',async
     assert.equal(h.problems[0],hexId(4)+': unreadable');
     assert.ok(h.problems.every(p=>p.endsWith(': unreadable')),String(h.problems));
 });
+
+// Online startup: the connection reports synced while startup is still opening rows.
+type Host=ReturnType<typeof host>;
+function online(h:Host){
+    const sent:[string,unknown][]=[],v=h.client,seal=v.codec.put.bind(v.codec);
+    v.codec.put=(put,upload)=>{
+        if(put.head.op!=='f'.repeat(32))sent.push([put.item,put.deleted?null:put.head.content]);
+        return seal(put,upload);
+    };
+    const puts:string[]=[],passes:Promise<void>[]=[],pass=v.syncPass.bind(v);
+    v.syncPass=()=>{const run=pass();passes.push(run);return run};
+    v.connection.send=frame=>{if(frame.t==='put')puts.push(frame.item);return true};
+    return {sent,puts,
+        // Resolves once the pass has queued its work, which settled() then waits for.
+        sync:(status:'synced'|'daily limit'='synced')=>{v['changeStatus']('connecting');v['changeStatus'](status);return passes[passes.length-1]!},
+        frame:async(n:number,path:string,content:string)=>{
+            const base=row(n,path,content,{}, {rev:2,op:hexId(n+3e6)}).base;
+            return {t:'item' as const,rev:2,seq:n+1,at:0,...await seal({head:base,inc:base.incarnation,item:base.item,op:base.op,epoch:0,
+                expect:1,path,deleted:false,hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline text'))};
+        }};
+}
+/** Stop startup inside one note's attach, before it can touch the shared budget. */
+function stallAt(t:TestContext,h:Host,path:string){
+    let release!:()=>void,entered!:()=>void;
+    const gate=new Promise<void>(r=>release=r),inside=new Promise<void>(r=>entered=r);
+    const session=h.session as unknown as {attach(b:Opened,...rest:unknown[]):Promise<unknown>},attach=session.attach.bind(session);
+    t.mock.method(session,'attach',async(b:Opened,...rest:unknown[])=>{
+        if(b.path===path){entered();await gate}
+        return attach(b,...rest);
+    });
+    return {release,inside};
+}
+async function until(done:()=>boolean,what:string){
+    for(let n=0;!done();n++){assert.ok(n<20000,'never happened: '+what);await new Promise(setImmediate)}
+}
+const vault=(N:number)=>new Map(Array.from({length:N},(_,n)=>[`N${n}.md`,'note '+n]));
+const settledRowsOf=(files:Map<string,string>)=>new Map<string,unknown>([...files].map(([path,text],n)=>[keyOf(hexId(n)),row(n,path,text)]));
+
+for(const when of ['during','after'] as const)test('going online '+when+' mapping examines idle notes in groups and sends nothing',async t=>{
+    const N=640,files=vault(N),h=host(files);t.after(h.close);
+    await h.seed(settledRowsOf(files));
+    const net=online(h),seen=transactions(t);
+    if(when==='during'){
+        const opening=h.client.openKnown();
+        await net.sync();
+        await opening;
+    }else{await h.client.openKnown();await net.sync()}
+    await h.client.settled();
+    assert.equal(h.mapped().length,N);
+    assert.equal(h.client['settledOnce'],true);
+    assert.deepEqual(net.puts,[]);
+    assert.deepEqual(h.problems,[]);
+    assert.equal(h.client['touchedItems'].size,0);
+    assert.ok(seen.writes<=N/8,`${seen.writes} strict commits for ${N} idle notes`);
+    assert.ok(seen.all<=N/2,`${seen.all} transactions for ${N} idle notes`);
+});
+
+test('unsent edits, queued deliveries and uncovered outside edits never wait for mapping to finish',{timeout:10000},async t=>{
+    const N=400,files=vault(N),h=host(files);t.after(h.close);
+    const rows=settledRowsOf(files),net=online(h);
+    // The file was changed while closed, in the first group. The last rows hold work from an earlier session.
+    files.set('N3.md','outside 3');
+    files.set('N399.md','unsent 399');
+    rows.set(keyOf(hexId(399)),{...row(399,'N399.md','note 399'),dirty:true,mine:'unsent 399',disk:'unsent 399'});
+    await h.seed(rows);
+    await h.client['receive'](await net.frame(398,'N398.md','incoming 398'));
+    const stall=stallAt(t,h,'N200.md');
+    const opening=h.client.openKnown();
+    await stall.inside;
+    net.sync();
+    await until(()=>net.puts.length===2&&files.size===N,'both edits sent while startup is stalled');
+    await until(()=>h.client['current'].has(hexId(398)),'the queued delivery opened');
+    assert.deepEqual(net.sent.sort(),[[hexId(3),'outside 3'],[hexId(399),'unsent 399']]);
+    assert.equal(h.client['mapping']!.running,true);
+    assert.ok(!h.client['current'].has(hexId(300)),'startup has not opened the rest');
+    stall.release();
+    await opening;await h.client.settled();
+    assert.equal(net.puts.length,2,'each edit is sent once');
+    assert.equal(h.mapped().length,N);
+});
+
+test('a sync pass during or after mapping leaves the same rows and uploads as passing over every note',async()=>{
+    let seed=11;
+    const random=(n:number)=>{seed=seed*48271%0x7fffffff;return seed%n};
+    for(let round=0;round<20;round++){
+        const rows=new Map<string,unknown>(),files=new Map<string,string>();
+        for(let n=0;n<90;n++){
+            const path=`N${n}.md`,text='text '+n,kind=random(14),settled=row(n,path,text);
+            if(random(14))files.set(path,random(9)?text:'outside '+n);
+            let value:unknown=settled;
+            if(kind===0)files.set(path,'typed '+n),value={...settled,dirty:true,mine:'typed '+n,disk:'typed '+n};
+            else if(kind===1){
+                const op=hexId(n+4e6),head={...settled.base,op,rev:2,content:'frozen '+n};
+                files.set(path,'frozen '+n);
+                value={...settled,mine:'frozen '+n,disk:'frozen '+n,attempts:[{sending:true,mine:'frozen '+n,put:{op,item:hexId(n),inc:hexId(1),
+                    epoch:0,expect:1,path,deleted:false,hold:false,keep:[],release:[],chunks:[],head}}]};
+            }else if(kind===2)value=row(n,path,'',{}, {path:null,deleted:true,content:null});
+            else if(kind===3)value={...settled,pins:[row(n,path,'kept '+n).base]};
+            else if(kind===4)rows.set(keyOf(hexId(n),hexId(2)),row(n,`Second ${n}.md`,text,{}, {incarnation:hexId(2)}));
+            rows.set(keyOf(hexId(n)),value);
+        }
+        const run=async(mode:'every note'|'after'|'during')=>{
+            const h=host(new Map(files)),net=online(h);
+            await h.seed(rows);
+            const opening=h.client.openKnown();
+            if(mode!=='during')await opening;
+            if(mode==='every note')h.client['mapping']=undefined;
+            await net.sync();
+            await opening;await h.client.settled();
+            const stored=await Promise.all([...rows.keys()].map(key=>h.db.update<Row,unknown>(key,s=>({result:s}))));
+            const result={sent:net.sent.map(x=>JSON.stringify(x)).sort(),problems:h.problems.sort(),mapped:h.mapped().sort(),
+                marks:[...h.client['touchedItems']].sort(),
+                stored:JSON.parse(JSON.stringify(stored,(k,v:unknown)=>['session','op','id','generation','last'].includes(k)?undefined:v)) as unknown};
+            await h.close();
+            return result;
+        };
+        const full=await run('every note');
+        assert.ok(full.sent.length>0);
+        assert.deepEqual(await run('after'),full,'after, round '+round);
+        const during=await run('during');
+        assert.deepEqual([during.sent,during.problems,during.mapped,during.marks],[full.sent,full.problems,full.mapped,full.marks],'during, round '+round);
+    }
+});
+
+test('work at the daily limit stays marked and goes out when the limit lifts',async t=>{
+    const files=vault(100),rows=settledRowsOf(files),h=host(files);t.after(h.close);
+    files.set('N70.md','unsent');
+    rows.set(keyOf(hexId(70)),{...row(70,'N70.md','note 70'),dirty:true,mine:'unsent',disk:'unsent'});
+    await h.seed(rows);
+    const net=online(h),opening=h.client.openKnown();
+    await net.sync('daily limit');
+    await opening;await h.client.settled();
+    assert.deepEqual(net.puts,[]);
+    assert.deepEqual([...h.client['touchedItems']],[hexId(70)]);
+    await net.sync();
+    await h.client.settled();
+    assert.deepEqual(net.sent,[[hexId(70),'unsent']]);
+});
+
+test('a connection lost during the first pass loses no work and repeats on the next one',{timeout:10000},async t=>{
+    const files=vault(200),rows=settledRowsOf(files),h=host(files);t.after(h.close);
+    files.set('N150.md','outside');
+    await h.seed(rows);
+    const net=online(h),stall=stallAt(t,h,'N100.md'),opening=h.client.openKnown();
+    await stall.inside;
+    net.sync();
+    await new Promise(setImmediate);
+    h.client['changeStatus']('offline');
+    stall.release();
+    await opening;await h.client.settled();
+    assert.deepEqual(net.puts,[]);
+    await net.sync();
+    await h.client.settled();
+    assert.deepEqual(net.sent,[[hexId(150),'outside']]);
+});
+
+test('an outside edit examined at the daily limit goes out when the limit lifts',async t=>{
+    const files=vault(60),h=host(files);t.after(h.close);
+    await h.seed(settledRowsOf(files));
+    files.set('N30.md','outside');
+    const net=online(h),opening=h.client.openKnown();
+    await net.sync('daily limit');
+    await opening;await h.client.settled();
+    assert.deepEqual(net.puts,[]);
+    await net.sync();
+    await h.client.settled();
+    assert.deepEqual(net.sent,[[hexId(30),'outside']]);
+});
+
+test('a note startup could not open is tried again by the pass',async t=>{
+    const files=vault(40);
+    let failures=0;
+    const h=host(files,{reading:path=>{if(path==='N20.md'&&failures<2){failures++;throw Error('busy file')}}});t.after(h.close);
+    await h.seed(settledRowsOf(files));
+    await h.client.openKnown();
+    assert.deepEqual(h.problems,[hexId(20)+': busy file']);
+    const net=online(h);await net.sync();
+    await h.client.settled();
+    assert.equal(h.problems.length,1);
+    assert.equal((await (await h.client.item(hexId(20))).state()).base.content,'note 20');
+    assert.equal(h.client['unopenedItems'].size,0);
+});
+
+test('only a quiet note with matching text on screen is left out of the pass',async t=>{
+    const files=vault(1),h=host(files);t.after(h.close);
+    await h.seed(settledRowsOf(files));
+    await h.client.openKnown();
+    const v=h.client,item=hexId(0),key=keyOf(item),local=await v.item(item),stored=await local.state();
+    const idle=(value:unknown=stored)=>v['provenIdle'](key,value as never,local);
+    assert.equal(idle(),true);
+    assert.equal(v['provenIdle'](key,stored as never,undefined),false);
+    for(const change of [{dirty:true},{mine:'x'},{disk:'x'},{placement:{}},{intent:{}},{attempts:[{}]},{notices:[{}]},{pins:[{}]},{base:{...stored.base,item:hexId(5)}}])
+        assert.equal(idle({...stored,...change}),false,JSON.stringify(change));
+    for(const name of ['touchedItems','unopenedItems','focused','failed','blocked','noRoom'] as const){
+        v[name].add(item);assert.equal(idle(),false,name);v[name].delete(item);
+    }
+    v.dirty(item);assert.equal(idle(),false,'typing is waiting');v['clocks'].delete(item);
+    const held=v.serialize(item,async()=>{});assert.equal(idle(),false,'other work holds the chain');await held;await v.settled();
+    const loc=h.session['paths'].get('N0.md')!;
+    loc.disk='something else';assert.equal(idle(),false,'the screen differs');loc.disk='note 0';
+    assert.equal(idle(),true);
+});
