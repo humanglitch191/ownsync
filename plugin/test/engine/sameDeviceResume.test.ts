@@ -26,13 +26,14 @@ const {OpenBudget}=jiti('../../src/engine/client/seal.ts') as typeof import('../
 const item='1'.repeat(32),inc='2'.repeat(32),path='Trip.md',initial='Trip',first='Trip north',latest='Trip north again';
 
 // One clean, already synced note. The same session and source editor stay open throughout.
-async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
-    let now=Date.now(),disk=reopen?.disk??initial;
-    if(!reopen)t.mock.method(Date,'now',()=>now);
+async function fixture(t:TestContext,reopen?:{name:string;disk:string},sharedClock=false,offline=false){
+    let disk=reopen?.disk??initial;
+    if(!reopen&&!sharedClock)t.mock.timers.enable({apis:['Date','setTimeout'],now:100000});
     const win=Object.assign(new EventTarget(),{navigator:{onLine:true}});
     const doc=Object.assign(new EventTarget(),{defaultView:win,hidden:false,querySelectorAll:()=>[]});
     const file={path,extension:'md'} as TFile;
-    const vault={on(){},configDir:'.obsidian',getFileByPath:(p:string)=>p===path?file:null,adapter:{
+    const vault={on(){},configDir:'.obsidian',getFileByPath:(p:string)=>p===file.path?file:null,
+        async process(_:TFile,edit:(value:string)=>string){disk=edit(disk)},adapter:{
         list:async()=>({files:[path],folders:[]}),stat:async()=>({type:'file',size:disk.length}),
         readBinary:async()=>new TextEncoder().encode(disk).buffer
     }};
@@ -41,7 +42,7 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
     const leaves=[leaf];
     const workspace={on(){},rootSplit:{doc},getLeavesOfType:()=>leaves,iterateAllLeaves:(visit:(l:typeof leaf)=>void)=>leaves.forEach(visit)};
     const app={vault,workspace} as unknown as App;
-    const cm={hasFocus:true,state:EditorState.create({doc:disk,extensions:api.editorInfoField.init(()=>({app,file}))}),
+    const cm={hasFocus:true,composing:false,state:EditorState.create({doc:disk,extensions:api.editorInfoField.init(()=>({app,file}))}),
         dispatch(spec:TransactionSpec){
             const tr=cm.state.update(spec);
             const update=Update.create(cm as unknown as EditorView,tr.state,[tr]);
@@ -69,9 +70,9 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
     t.after(async()=>{await close()});
     const base={...client['initial'](item,inc,'note'),rev:1,op:'3'.repeat(32),deleted:false,path,content:initial};
     if(!reopen)await db.update('item/'+JSON.stringify([client.codec.vault,item,inc]),()=>({
-        put:{base,pins:[],writer:'4'.repeat(32)},result:undefined
+        put:{base,pins:[],writer:(sharedClock?'8':'4').repeat(32)},result:undefined
     }));
-    Object.assign(session,{load(){},registerEvent(){},
+    Object.assign(session,{load(){},unload(){},registerEvent(){},
         registerDomEvent:(target:EventTarget,event:string,fn:EventListener)=>target.addEventListener(event,fn)});
     connection.connect=()=>connection['setStatus']('connecting');
     connection.send=frame=>{
@@ -83,7 +84,7 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
             assert.ok(put);
             const slot=frame.n===0?put:Array.from(put.keep)[frame.n-1];
             assert.ok(slot);
-            void client['receive']({...frame,value:{...put,...slot,rev:frame.rev,seq:frame.rev,at:now}});
+            void client['receive']({...frame,value:{...put,...slot,rev:frame.rev,seq:frame.rev,at:Date.now()}});
         }else assert.equal(frame.t,'relay');
         return true;
     };
@@ -94,10 +95,13 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
         assert.deepEqual(issues,[]);
     }
     await session.start(false);
-    const plugin=session.extension as unknown as {create(v:EditorView):{update(u:ViewUpdate):void}};
+    const plugin=session.extension as unknown as {create(v:EditorView):{update(u:ViewUpdate):void;destroy():void}};
     const editor=plugin.create(cm as unknown as EditorView);
-    client.connect();
-    connection['setStatus']('synced');
+    function connect(){
+        client.connect();
+        connection['setStatus']('synced');
+    }
+    if(!offline)connect();
     await settle();
     const local=await client.item(item);
     if(!reopen){
@@ -118,7 +122,7 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
     }
     async function save(value=text()){
         disk=value;
-        await session['observe'](file,path,'modify');
+        await session['observe'](file,file.path,'modify');
         await settle();
     }
     async function away(hidden:boolean){
@@ -130,7 +134,7 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
             await settle();
         }
         assert.equal(connection.status,hidden?'offline':'synced');
-        now+=600_000;
+        t.mock.timers.tick(600_000);
         if(hidden){
             doc.hidden=false;
             doc.dispatchEvent(new Event('visibilitychange'));
@@ -148,7 +152,7 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
     }
     async function echo(put:Put){
         const rev=put.expect+1;
-        await client['receive']({...put,t:'item',rev,seq:rev,at:now});
+        await client['receive']({...put,t:'item',rev,seq:rev,at:Date.now()});
         if(connection.status==='catching up')connection['setStatus']('synced');
         await settle();
         assert.equal((await local.state()).base.op,put.op);
@@ -164,8 +168,390 @@ async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
             hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline note'));
         return {...wire,rev,seq:rev,at:Date.now()};
     }
-    return {type,save,away,ack,echo,puts,local,text,notices,split,client,deleteSuffix,close,competing};
+    async function advance(ms:number){
+        t.mock.timers.tick(ms);
+        await settle();
+    }
+    return {type,save,away,ack,echo,puts,local,text,notices,split,client,deleteSuffix,close,competing,
+        settle,advance,cm,file,session,editor,view,connect,vault};
 }
+
+for(const incoming of [false,true])
+test('tab switch with a host save queued inside '+(incoming?'incoming drain':'timer flush'),async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    await f.advance(200);
+    await f.ack(f.puts[0]!);
+    await f.type(' again');
+    const drain=f.client['drain'].bind(f.client);
+    let saving:Promise<void>|undefined;
+    const leave=()=>{
+        if(saving)return;
+        saving=f.save();
+        f.view.file={path:'Other.md'};
+    };
+    f.client['drain']=async id=>{
+        if(incoming)leave();
+        const empty=await drain(id);
+        leave();
+        return empty;
+    };
+    if(incoming){
+        const head=await f.competing(first+' remote');
+        await f.client['receive']({...head,t:'item'});
+        await f.settle();
+    }else await f.advance(3000);
+    assert.ok(saving);
+    await saving;
+    const pending=await f.local.enqueue();
+    assert.equal(pending?.head.content,latest);
+    assert.deepEqual(pending.keep.map(h=>h.content),incoming?[first+' remote',latest]:[]);
+    assert.equal(f.puts.length,2);
+    await f.ack(f.puts[1]!);
+    assert.equal((await f.local.state()).base.content,latest);
+    assert.equal(f.puts.length,2);
+});
+
+for(const saved of [false,true])
+test('offline typing, '+(saved?'explicit host save':'undo')+' and reconnect',async t=>{
+    const f=await fixture(t,undefined,false,true);
+    await f.type(' north');
+    await f.advance(3500);
+    assert.equal(await f.local.enqueue(),undefined);
+    if(saved)await f.save();
+    else f.cm.dispatch({changes:{from:initial.length,to:first.length},userEvent:'undo'});
+    await f.advance(3500);
+    assert.equal((await f.local.enqueue())?.head.content,saved?first:undefined);
+    f.connect();
+    await f.settle();
+    await f.advance(3500);
+    assert.equal(f.puts.length,saved?1:0);
+    assert.equal(f.local.sample().value,saved?first:initial);
+});
+
+test('detached editor keeps its last verified edit through a duplicate and a delayed disk report',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    await f.advance(200);
+    await f.ack(f.puts[0]!);
+    await f.type(' again');
+    f.view.file={path:'Other.md'};
+    await f.save(initial);
+    assert.equal((await f.local.enqueue())?.head.content,latest);
+    await f.save(first);
+    assert.equal((await f.local.enqueue())?.head.content,latest);
+    assert.equal(f.local.sample().value,latest);
+    await f.save(latest);
+    await f.ack(f.puts[1]!);
+    assert.equal((await f.local.state()).base.content,latest);
+    assert.equal(f.local.sample().value,latest);
+    assert.equal(f.session['paths'].get(path)?.pendingEditor,undefined);
+});
+
+test('detached editor releases its fallback on host save and accepts a later outside edit',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    f.view.file={path:'Other.md'};
+    await f.save(first);
+    await f.ack(f.puts[0]!);
+    await f.save('external');
+    assert.equal(f.local.sample().value,'external');
+    assert.equal((await f.local.enqueue())?.head.content,'external');
+});
+
+test('a detached unsaved draft and a different disk edit both survive until a real save',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    await f.advance(200);
+    await f.ack(f.puts[0]!);
+    f.view.file={path:'Other.md'};
+    await f.client.flush(item);
+    await f.save('External edit');
+    const pending=await f.local.enqueue();
+    assert.equal(pending?.head.content,first);
+    assert.deepEqual(pending.keep.map(copy=>copy.content),['External edit']);
+    await f.ack(f.puts[1]!);
+    await f.save(first);
+    assert.equal(f.session['paths'].get(path)?.pendingEditor,undefined);
+    assert.equal(f.puts.length,2);
+    assert.deepEqual(f.notices,['clash']);
+});
+
+for(const delayed of [false,true])
+test('undo to original disk, detach and outside edit, intervening delayed save '+delayed,async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    await f.advance(200);
+    await f.ack(f.puts[0]!);
+    f.cm.dispatch({changes:{from:initial.length,to:first.length},userEvent:'undo'});
+    await f.settle();
+    if(delayed)await f.save(first);
+    else await f.advance(3000);
+    assert.equal((await f.local.enqueue())?.head.content,initial);
+    await f.ack(f.puts[1]!);
+    f.view.file={path:'Other.md'};
+    await f.client.flush(item);
+    assert.equal(f.local.sample().value,initial);
+    assert.equal(f.puts.length,2);
+    if(delayed)await f.save(initial);
+    assert.equal(f.session['paths'].get(path)?.pendingEditor,undefined);
+    await f.save('External edit');
+    assert.equal((await f.local.enqueue())?.head.content,'External edit');
+    assert.deepEqual(f.puts.map(p=>p.keep.length),[0,0,0]);
+    await f.ack(f.puts[2]!);
+    assert.equal((await f.local.state()).base.content,'External edit');
+});
+
+test('undo and peer projection replace the fallback before detaching',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    f.cm.dispatch({changes:{from:initial.length,to:first.length},userEvent:'undo'});
+    f.view.file={path:'Other.md'};
+    assert.equal(f.local.sample().value,initial);
+    f.view.file=f.file;
+    const head=await f.competing('Trip remote');
+    await f.client['receive']({...head,t:'item'});
+    await f.settle();
+    assert.equal(f.text(),'Trip remote');
+    f.view.file={path:'Other.md'};
+    await f.client.flush(item);
+    assert.equal(f.local.sample().value,'Trip remote');
+    assert.equal(f.puts.length,0);
+});
+
+test('a full host load wins over the fallback and cannot revive the old document on close',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    f.cm.dispatch({changes:{from:0,to:first.length,insert:'new host document'}});
+    assert.equal(f.local.sample().value,'new host document');
+    await f.advance(200);
+    assert.equal(f.puts.length,0);
+    f.view.file={path:'Other.md'};
+    assert.equal(f.local.sample().value,initial);
+});
+
+test('a reopened live editor wins over the detached fallback before any host report',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    f.view.file={path:'Other.md'};
+    f.editor.destroy();
+    await f.settle();
+    assert.equal(f.local.sample().value,first);
+    const state=f.cm.state.update({changes:{from:first.length,insert:' reopened'}}).state;
+    f.view.editor={cm:{state}};
+    f.view.file=f.file;
+    assert.equal(f.local.sample().value,first+' reopened');
+    assert.equal(f.session['paths'].get(path)?.pendingEditor,undefined);
+    await f.save(first+' reopened');
+    f.view.file={path:'Elsewhere.md'};
+    assert.equal(f.local.sample().value,first+' reopened');
+});
+
+test('detached fallback follows a native rename of the same file, never a replacement',async t=>{
+    const f=await fixture(t);
+    await f.type(' north');
+    f.view.file={path:'Other.md'};
+    f.file.path='Moved.md';
+    assert.equal(f.local.sample().value,first);
+    const loc=f.session['paths'].get(path)!;
+    f.session['move'](loc,f.file.path);
+    assert.equal(f.local.sample().value,first);
+    f.vault.getFileByPath=()=>({...f.file} as TFile);
+    assert.equal(f.local.sample().value,initial);
+    assert.equal(loc.pendingEditor,undefined);
+});
+
+test('alternating single edits reach the other editor before either host autosaves',async t=>{
+    const a=await fixture(t),b=await fixture(t,undefined,true);
+    const advance=async(ms:number)=>{
+        t.mock.timers.tick(ms);
+        await Promise.all([a.settle(),b.settle()]);
+    };
+    await advance(1);
+    for(const [from,to] of [[a,b],[b,a]] as const){
+        const session=from.client.sessionId;
+        await to.client['incomingRelay'](item,await from.client.codec.sealRelay(item,{
+            session,order:1,expires:Date.now()+5000,value:{type:'presence',screen:session,open:true,ask:false}
+        }));
+    }
+    await advance(1200);
+    // Like the paired trial, wait for both hosts to save before switching sides.
+    // Model 25 ms for transport and 2 s from each editor change to its disk event.
+    const times:number[]=[];
+    let expected=initial;
+    for(const letter of 'abcdefghijklmnopqrstuvwxyzabcdefghijklmn'){
+        const [from,to]=times.length%2?[b,a] as const:[a,b] as const;
+        const start=Date.now(),sent=from.puts.length;
+        from.cm.dispatch({changes:{from:from.text().length,insert:letter}});
+        await from.settle();
+        expected+=letter;
+        assert.equal(from.text(),expected);
+        while(from.puts.length===sent && Date.now()-start<2000)await advance(20);
+        const saved=Date.now()-start===2000;
+        if(saved)await from.save();
+        const put=from.puts[sent]!;
+        assert.ok(put);
+        await advance(25);
+        await from.ack(put);
+        await to.echo(put);
+        assert.equal(to.text(),expected);
+        const elapsed=Date.now()-start;
+        times.push(elapsed);
+        if(!saved){
+            await advance(2000-elapsed);
+            await from.save();
+            await advance(elapsed);
+        }else await advance(2000);
+        await to.save();
+        await advance(450);
+        assert.equal(from.puts.length,sent+1);
+        assert.equal(a.puts.length+b.puts.length,times.length);
+    }
+    t.diagnostic('Simulated edit to remote model (ms) '+JSON.stringify(times));
+    assert.ok(times.every(ms=>ms<1000));
+});
+
+test('a burst waits for quiet, an early disk report consumes it, and solo repeats stay bounded',async t=>{
+    const {type,advance,save,puts,ack,local,text}=await fixture(t);
+    const freeze=t.mock.method(local,'freeze');
+    await type('a');
+    await advance(150);
+    await type('b');
+    await advance(199);
+    assert.equal(puts.length,0);
+    await advance(1);
+    assert.equal(puts.length,1);
+    assert.equal((await local.enqueue())?.head.content,text());
+    await ack(puts[0]!);
+    await type('c');
+    await advance(2999);
+    assert.equal(puts.length,1);
+    await advance(1);
+    assert.equal(puts.length,2);
+    assert.equal((await local.enqueue())?.head.content,text());
+    await ack(puts[1]!);
+    await advance(4000);
+    await type('d');
+    await advance(199);
+    await save();
+    assert.equal(puts.length,3);
+    const count=freeze.mock.callCount();
+    await advance(4000);
+    assert.equal(freeze.mock.callCount(),count);
+});
+
+for(const reply of ['ACK','echo','ACK then echo'] as const)
+test('continuous typing and peer activity respect the active interval with a late '+reply,async t=>{
+    const {type,advance,puts,ack,echo,client,local,text}=await fixture(t);
+    for(let i=0;i<6;i++){
+        await type('x');
+        await advance(i===5?99:100);
+    }
+    assert.equal(puts.length,0);
+    await advance(1);
+    assert.equal(puts.length,1);
+    assert.equal(client['clocks'].get(item)?.wake,undefined);
+    await advance(50);
+    await type('y');
+    await advance(50);
+    if(reply!=='echo')await ack(puts[0]!);
+    if(reply!=='ACK')await echo(puts[0]!);
+    assert.equal(puts.length,1,'confirmation must not start a save for each new key');
+    const session='7'.repeat(32);
+    await client['incomingRelay'](item,await client.codec.sealRelay(item,{
+        session,order:1,expires:Date.now()+5000,value:{type:'presence',screen:session,open:true,ask:false}
+    }));
+    await advance(1099);
+    assert.equal(puts.length,1);
+    await advance(1);
+    assert.equal(puts.length,2);
+    assert.equal((await local.enqueue())?.head.content,text());
+    await ack(puts[1]!);
+    // Remain present, but lose fast eligibility exactly at the next deadline.
+    await advance(2700);
+    await type('z');
+    await advance(200);
+    assert.equal(puts.length,3);
+    await ack(puts[2]!);
+    await type('!');
+    await advance(1200);
+    assert.equal(puts.length,3);
+    await advance(1800);
+    assert.equal(puts.length,4);
+});
+
+test('a timer queued behind another item turn rechecks the latest keystroke',async t=>{
+    const {type,advance,client,cm,puts,local,text}=await fixture(t);
+    await type('a');
+    let release!:()=>void;
+    const paused=new Promise<void>(resolve=>{release=resolve});
+    void client.serialize(item,()=>paused);
+    t.mock.timers.tick(200);
+    cm.dispatch({changes:{from:text().length,insert:'b'},userEvent:'input.type'});
+    release();
+    await advance(199);
+    assert.equal(puts.length,0);
+    await advance(1);
+    assert.equal(puts.length,1);
+    assert.equal((await local.enqueue())?.head.content,text());
+});
+
+for(const action of ['composition','path switch','close','unload'] as const)
+test('pending editor wake during '+action,async t=>{
+    const {type,advance,session,cm,file,editor,local,puts}=await fixture(t);
+    const freeze=t.mock.method(local,'freeze');
+    await type('a');
+    await advance(199);
+    if(action==='composition')cm.composing=true;
+    if(action==='path switch')file.path='Other.md';
+    if(action==='close')editor.destroy();
+    if(action==='unload')await session.stop();
+    await advance(4000);
+    const expected=action==='close'?1:0;
+    assert.equal(puts.length,expected);
+    assert.equal(freeze.mock.callCount(),expected);
+});
+
+test('when transport declines a timed put, reconnect retries the same sealed operation',async t=>{
+    const {type,advance,client,settle,puts,local,ack}=await fixture(t);
+    const send=client.connection.send;
+    client.connection.send=f=>f.t==='put'?false:send(f);
+    await type('a');
+    await advance(200);
+    const pending=await local.enqueue();
+    assert.ok(pending);
+    assert.equal(puts.length,0);
+    client.disconnect();
+    client.connection.send=send;
+    client.connect();
+    client.connection['setStatus']('synced');
+    await settle();
+    assert.deepEqual(puts.map(p=>p.op),[pending.op]);
+    await ack(puts[0]!);
+    await advance(4000);
+    assert.equal(puts.length,1);
+});
+
+test('disconnect invalidates a queued wake and a late tick; reconnect recovers the edit',async t=>{
+    const {type,advance,client,settle,puts,local,text}=await fixture(t);
+    await type('a');
+    let release!:()=>void;
+    const paused=new Promise<void>(resolve=>{release=resolve});
+    void client.serialize(item,()=>paused);
+    t.mock.timers.tick(200);
+    client.disconnect();
+    await client.tick(item);
+    release();
+    await advance(4000);
+    assert.equal(await local.enqueue(),undefined);
+    assert.equal(client['clocks'].get(item)?.wake,undefined);
+    client.connect();
+    client.connection['setStatus']('synced');
+    await settle();
+    await advance(1);
+    assert.equal(puts.length,1);
+    assert.equal((await local.enqueue())?.head.content,text());
+});
 
 for(const hidden of [false,true])for(const acked of [false,true])
 test('open note after ten minutes, '+(hidden?'hidden':'blur only')+', '+(acked?'acknowledged':'missing ACK'),async t=>{
@@ -198,9 +584,9 @@ async function resumeTyping(t:TestContext){
     await f.save();
     await f.ack(f.puts[0]!);
     await f.away(false);
-    // The first keystroke trips the overdue flush clock. The editor advances
-    // again before the host reports the intermediate save.
+    // Let the editor flush before the host reports the intermediate save.
     await f.type(' a');
+    await f.advance(200);
     const snapshot=f.text(),intermediate=f.puts[1]!;
     assert.equal((await f.local.enqueue())?.head.content,snapshot);
     await f.type('gain');

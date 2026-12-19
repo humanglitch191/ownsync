@@ -10,6 +10,13 @@ function abortError(tx: IDBTransaction, failure?: unknown): Error {
     return tx.error ?? Error('Local transaction aborted');
 }
 
+interface Joined {
+    key: string;
+    change(old: unknown): {put?: unknown; remove?: true; result: unknown};
+    resolve(result: unknown): void;
+    reject(error: unknown): void;
+}
+
 /** Each callback runs inside the get success event of one strict read/write
  * transaction. There is no await between reading the old row and replacing it.
  * The returned promise publishes the result only on transaction completion. */
@@ -114,13 +121,93 @@ export class ClientDatabase {
         });
     }
 
-    async keys(prefix: string): Promise<string[]> {
+    async keys(prefix: string, limit?: number): Promise<string[]> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {
             const tx = db.transaction('kv');
-            const keys = tx.objectStore('kv').getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+            const keys = tx.objectStore('kv').getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'), limit);
             tx.onabort = () => reject(abortError(tx));
             tx.oncomplete = () => resolve(keys.result.map(String));
+        });
+    }
+
+    /** Rows for the leading keys, in order, from one read-only snapshot. `weigh` must not
+     * throw; a row it cannot weigh is reported as undefined and not kept. Reading stops
+     * before the row that would pass the limit, so only that one is ever held beyond it.
+     * The first is always answered. */
+    async rows<T>(keys: readonly string[], limit: number, weigh: (row: T, key: string) => number | undefined): Promise<(T | undefined)[]> {
+        const db = await this.connection;
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('kv'), kv = tx.objectStore('kv'), rows: (T | undefined)[] = [];
+            let held = 0;
+            const next = () => {
+                const key = keys[rows.length];
+                if (key === undefined) return;
+                const request = readRow<T>(kv, key);
+                request.onsuccess = () => {
+                    const row = request.result, weight = row === undefined ? undefined : weigh(row, key);
+                    if (rows.length && held + (weight ?? 0) > limit) return;
+                    held += weight ?? 0;
+                    rows.push(weight === undefined ? undefined : row);
+                    next();
+                };
+            };
+            next();
+            tx.onabort = () => reject(abortError(tx));
+            tx.oncomplete = () => resolve(rows);
+        });
+    }
+
+    /** A view of this database for opening several items together. The first update of
+     * each named key shares a strict transaction with the others that are ready; every
+     * later update is an ordinary one. Nobody waits for a slow sibling: updates that
+     * arrive during a commit go into the next one. A throwing callback rejects only its
+     * own caller. An aborted transaction wrote nothing, so each callback runs again in a
+     * transaction of its own and gets its own answer. */
+    openings(keys: Iterable<string>): ClientDatabase {
+        const first = new Set(keys);
+        let ready: Joined[] = [], committing = false;
+        const commit = async () => {
+            committing = true;
+            while (ready.length) {
+                const group = ready;
+                ready = [];
+                try { await this.commitTogether(group); }
+                catch {
+                    for (const {key, change, resolve, reject} of group) await this.update(key, change).then(resolve, reject);
+                }
+            }
+            committing = false;
+        };
+        const update = <T, R>(key: string, change: (old: T | undefined) => {put?: T; remove?: true; result: R}): Promise<R> => {
+            if (!first.delete(key)) return this.update(key, change);
+            return new Promise<R>((resolve, reject) => {
+                ready.push({key, change, resolve, reject} as Joined);
+                if (!committing) void commit();
+            });
+        };
+        return Object.create(this, {update: {value: update}}) as ClientDatabase;
+    }
+
+    private async commitTogether(group: Joined[]): Promise<void> {
+        const db = await this.connection;
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('kv', 'readwrite', {durability: 'strict'}), kv = tx.objectStore('kv');
+            const settle: (() => void)[] = [];
+            for (const joined of group) {
+                const request = readRow<unknown>(kv, joined.key);
+                request.onsuccess = () => {
+                    // A throw here or in put() precedes any write for this key.
+                    try {
+                        const next = joined.change(request.result);
+                        if (next.remove) kv.delete(joined.key);
+                        else if ('put' in next) kv.put(next.put, joined.key);
+                        settle.push(() => joined.resolve(next.result));
+                    } catch (error) { settle.push(() => joined.reject(error)); }
+                };
+            }
+            tx.onabort = () => reject(abortError(tx));
+            tx.oncomplete = () => { for (const done of settle) done(); resolve(); };
         });
     }
 

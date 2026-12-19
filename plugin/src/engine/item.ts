@@ -552,12 +552,22 @@ export function resolveRange(text: string, range: readonly [number, number] | nu
 }
 export class FlushClock {
     private first?: number;
+    private latest = 0;
+    private flushed = -Infinity;
     constructor(private readonly now: () => number) { }
-    dirty() { this.first ??= this.now(); }
-    due(open: ReadonlySet<string>) {
-        if (this.first === undefined || this.now() - this.first < (open.size > 1 ? 1200 : 3000))
-            return false;
+    dirty() {
+        this.latest = this.now();
+        this.first ??= this.latest;
+    }
+    deadline(active: boolean) {
+        if (this.first === undefined) return;
+        // Coalesce a burst, but don't let continuous typing postpone it forever.
+        // The previous cadence limits repeat saves, not the first key after idle.
+        const burst = Math.min(this.latest + 200, this.first + 600);
+        return Math.max(burst, this.flushed + (active ? 1200 : 3000));
+    }
+    consume() {
+        if (this.first !== undefined) this.flushed = this.now();
         this.first = undefined;
-        return true;
     }
 }

@@ -29,14 +29,18 @@ type Reply = {accept:(f:Frame)=>void; reject:(e:Error)=>void};
 type Quarantined = { head: Head; failures: number; lastGeneration: number };
 export interface VaultAdapter {
     // Return a host view belonging to this item, independent of any other item's path claim.
+    // `shared` marks one of several settled notes opening together at startup, whose file
+    // reads may share a budget delivery.
     // An unavailable observation rejects and is retried. Empty text is an actual observation.
     publishInventory?(prefix:string,signal:AbortSignal):Promise<void>;
     accept?(head:Opened):void;
     pathExists?(path:string):Promise<boolean>;
+    // Whether a settled note's path is free and its file, as last indexed, is no larger than this text.
+    settledFile?(path:string,text:string):boolean;
     committed?(item:string,error?:unknown):void;
     presented?(item:string,local:Local):Promise<void>;
     readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
-    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol, shared?:boolean): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
     presenceDetails?(item:string):{name:string;position?:unknown};
@@ -46,6 +50,8 @@ export interface VaultAdapter {
     workerVersion?(): string | undefined;
 }
 type PresentPeer={expires:number;liveUntil:number};
+type EditWake={at:number;id:number};
+type EditSchedule={clock:FlushClock;wake?:EditWake;current?:()=>boolean};
 // The first release whose Worker accepts client code 140, the paged versions request. Unknown or
 // older Workers keep the legacy single-turn path so an early-updated plugin never kills its socket:
 // an old Worker's dispatch rejects code 140 and closes the whole connection as a bad frame.
@@ -65,6 +71,21 @@ function liveActivity(value:unknown,session:string){
 }
 const fresh = () => crypto.randomUUID().replace(/-/g,"");
 const equal = (a:Value,b:Value) => typeof a==="string" || typeof b==="string" ? a===b : a.hash===b.hash && a.size===b.size;
+// Startup opens settled notes together, bounded by count and by the text they hold.
+const OPEN_ROWS=32, OPEN_TEXT=1<<20;
+/** The text of a live, accepted note with nothing pending or private, else undefined. Rows
+ * come straight from disk: a malformed one must not throw here, and must match its key. */
+function settledText(row:State<Opened,Value>|undefined,key:string,vault:string):string|undefined{
+    try{
+        const b=row!.base;
+        if(key!=='item/'+JSON.stringify([b.vault,b.item,b.incarnation]) || b.vault!==vault ||
+            b.kind!=='note' || b.deleted || !(b.rev>0) || typeof b.path!=='string' || typeof b.content!=='string')return;
+        const s=row!;
+        if(s.intent || s.placement || s.replacement || s.dirty || s.mine!==undefined || s.disk!==undefined ||
+            s.pins.length || s.attempts?.length || s.notices?.length)return;
+        return b.content;
+    }catch{return}
+}
 const reason = (s:string) => {if(s!=="ok")throw Error("Worker refused: "+s)};
 const itemPart = (id:string) => {
     if(!/^[a-f0-9]{32}$/.test(id))throw Error("Invalid item ID");
@@ -127,7 +148,7 @@ export class VaultClient {
     private announced=new Map<string,number>();
     private recoveryAsked=new Map<string,number>();
     private presenceWake?:{at:number;id:number};
-    private clocks=new Map<string,FlushClock>();
+    private clocks=new Map<string,EditSchedule>();
     private cursorCeiling=Infinity;
 
     private list?:Awaited<ReturnType<typeof openHeadList>>;
@@ -215,12 +236,14 @@ export class VaultClient {
     async settled(){while(this.tasks.size)await Promise.all(this.tasks.values())}
     connect(){this.connection.connect()}
     disconnect(){
+        for(const edit of this.clocks.values())this.cancelTick(edit);
         this.clearPresenceWake();this.recoveryAsked.clear();this.transportScope.abort();this.connection.disconnect();
     }
     private changeStatus(s:Status) {
         const previous=this.status;
         if(previous!==s)this.statusRevision++;
         this.status=s;
+        if(s!=="synced")for(const edit of this.clocks.values())this.cancelTick(edit);
         if((previous==="daily limit" || previous==="catching up") && s==="synced")this.blocked.clear();
         if(s==="connecting"){
             this.transportScope.abort();this.transportScope=new AbortController();
@@ -239,6 +262,7 @@ export class VaultClient {
             this.recoveryAsked.clear();
         }
         if(s==="synced" || s==="daily limit") {
+            if(s==="synced")for(const item of this.clocks.keys())this.scheduleTick(item);
             this.syncPass().catch(e=>this.adapter.problem(undefined,e));
             for(const item of this.focused)this.presence(item,true).catch(e=>this.adapter.problem(item,e));
         }
@@ -259,7 +283,7 @@ export class VaultClient {
         return {vault:this.codec.vault,item:itemPart(item),incarnation:itemPart(incarnation),kind,
             version:1,rev:0,epoch:this.keys.epoch,op:"0".repeat(32),path:null,deleted:true,last:{},content:null};
     }
-    private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>,attached?:(path:string|null)=>void):Promise<Local> {
+    private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>,attached?:(path:string|null)=>void,together?:ClientDatabase):Promise<Local> {
         const key=h.item+"/"+h.incarnation;
         this.current.set(h.item,key);
         const known=this.sessions.get(key);
@@ -269,8 +293,8 @@ export class VaultClient {
                 const key="item/"+JSON.stringify([this.codec.vault,h.item,h.incarnation]);
                 stored=await this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,row=>({result:row}));
             }
-            const parts=await this.adapter.attach(h,ref=>this.codec.attachment(ref,owner),stored,owner);
-            const local=await LocalItem.open(this.db,{device:this.display,initialBase:this.initial(h.item,h.incarnation,h.kind),
+            const parts=await this.adapter.attach(h,ref=>this.codec.attachment(ref,owner),stored,owner,together!==undefined);
+            const local=await LocalItem.open(together??this.db,{device:this.display,initialBase:this.initial(h.item,h.incarnation,h.kind),
                 committed:e=>this.adapter.committed?.(h.item,e),link:this.link,merge:parts.merge,adapter:parts.adapter,equal},parts.disk,()=>{
                 parts.bind?.();
                 if(!parts.join)return;
@@ -338,8 +362,8 @@ export class VaultClient {
         if(base.path!==null)checkPath(base.path);
         return this.open(base,undefined,stored);
     }
-    async itemIds(includePaused=false){
-        const ids=new Set((await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')).map(k=>storedIdentity(k).item));
+    async itemIds(includePaused=false,limit?:number){
+        const ids=new Set((await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',',limit)).map(k=>storedIdentity(k).item));
         if(includePaused)for(const key of await this.db.keys(this.prefix+'oversize/')){
             const id=key.slice(key.lastIndexOf('/')+1);
             if(await this.sizePaused(id))ids.add(id);
@@ -357,9 +381,17 @@ export class VaultClient {
                 else this.adapter.problem(item,error);
             }
         };
-        for(const key of await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',')){
+        const opened=(key:string,base:Opened,path:string|null)=>{
+            if(!path)return;
+            live.set(path,key);
+            if(base.kind==='note' && path===base.path && !base.deleted){
+                const original=path.replace(/ \(conflict [0-9a-f]{6}\)(?=\.[^./]+$)/, '');
+                if(original!==path && conflictName(original,base.item)===path)displaced.set(original,key);
+            }
+        };
+        const alone=(key:string)=>{
             const item=storedIdentity(key).item;
-            await open(item,async()=>{
+            return open(item,async()=>{
                 const stored=await this.storedState(item,key);
                 if(!stored)return;
                 const {base}=stored;
@@ -368,14 +400,26 @@ export class VaultClient {
                 // Attachment can confirm that an interrupted projection already landed.
                 let path=storedPath(stored);
                 await this.open(base,undefined,stored,value=>{path=value});
-                if(path){
-                    live.set(path,key);
-                    if(base.kind==='note' && path===base.path && !base.deleted){
-                        const original=path.replace(/ \(conflict [0-9a-f]{6}\)(?=\.[^./]+$)/, '');
-                        if(original!==path && conflictName(original,item)===path)displaced.set(original,key);
-                    }
-                }
+                opened(key,base,path);
             });
+        };
+        const keys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
+        for(let at=0;at<keys.length;){
+            // A failed scan, such as one unreadable row, falls back to opening one row alone.
+            const rows=await this.db.rows<State<Opened,Value>>(keys.slice(at,at+OPEN_ROWS),
+                Math.min(OPEN_TEXT,Math.floor(this.codec.allowance.bytes/4)),
+                (row,key)=>settledText(row,key,this.codec.vault)?.length).catch(()=>[undefined]);
+            for(let i=0;i<rows.length;){
+                const run=await this.openTogether(keys.slice(at+i,at+rows.length),rows.slice(i),open);
+                for(const [n,path] of run.entries()){
+                    const key=keys[at+i+n]!;
+                    if(path===undefined)await alone(key);
+                    else opened(key,rows[i+n]!.base,path);
+                }
+                i+=run.length;
+                if(i<rows.length)await alone(keys[at+i++]!);
+            }
+            at+=rows.length;
         }
         for(const [path,key] of pending){
             const item=storedIdentity(key).item;
@@ -431,6 +475,40 @@ export class VaultClient {
                 if(copy)await local.answerMissing('bring back');
             });
         }
+    }
+    /** Open the leading settled notes at once, with their opening writes grouped. Returns a
+     * result per note: its path, null once its failure is reported, or undefined if it was
+     * never attached and must open alone.
+     *
+     * Attachment reserves a settled note's path before its first await, so the reservations
+     * land in key order. A second claim on a path, an item this client has already opened, a
+     * busy chain, or any row that is not a plain settled note ends the run and opens alone.
+     * An item never opened here cannot have a newer row than the one just read, because
+     * every writer of an item row goes through its session. */
+    private async openTogether(keys:string[],rows:(State<Opened,Value>|undefined)[],
+        open:(item:string,action:()=>Promise<unknown>)=>Promise<void>):Promise<(string|null|undefined)[]>{
+        const run:Promise<string|null|undefined>[]=[],claimed=new Set<string>(),together=this.db.openings(keys);
+        for(const [n,stored] of rows.entries()){
+            const key=keys[n]!,text=settledText(stored,key,this.codec.vault);
+            if(!stored || text===undefined)break;
+            const {base}=stored,item=base.item,path=base.path!;
+            let quiet=!claimed.has(path) && !this.tasks.has(item) && !this.current.has(item);
+            try{quiet&&=this.adapter.settledFile?.(path,text)!==false}catch{quiet=false}
+            if(!quiet)break;
+            claimed.add(path);
+            run.push((async()=>{
+                let result:string|null|undefined=null;
+                await open(item,async()=>{
+                    if(this.current.has(item)){result=undefined;return}
+                    checkPath(path);
+                    let attached:string|null=path;
+                    await this.open(base,undefined,stored,value=>{attached=value},together);
+                    result=attached;
+                });
+                return result;
+            })());
+        }
+        return Promise.all(run);
     }
     /** The displaced-copy match the revived head can bring back: the copy's row
      * opened, not missing, and holding exactly the head's content on disk. The
@@ -627,7 +705,7 @@ export class VaultClient {
             if(this.status==="synced" || this.status==="daily limit")
                 this.observe(f.item,this.serialize(f.item,async()=>{
                     this.touchedItems.add(f.item);
-                    await this.drain(f.item);await this.publish(f.item);
+                    await this.drain(f.item);await this.publish(f.item,true,this.current.get(f.item),f.op);
                 }));
             return;
         }
@@ -693,7 +771,7 @@ export class VaultClient {
                 });
                 if(this.inflight.get(item)?.op===f.op)this.inflight.delete(item);
                 const published=this.current.get(item);
-                await this.publish(item);
+                await this.publish(item,true,published,f.t==="ok"?f.op:undefined);
                 const rows=await this.storedKeys(item);
                 const next=await this.reconcilePending(item,rows);
                 // Route durable follow-up work without changing the host's
@@ -983,8 +1061,24 @@ export class VaultClient {
                 !!row && row.base.content!==null && equal(row.base.content,ref) &&
                 row.base.op===state.base.op && !row.pins.length && !row.attempts?.length && !row.replacement),state.base.epoch);
     }
-    async flush(item:string){
+    flush(item:string){return this.runFlush(item)}
+    private runFlush(item:string,wake?:EditWake){
         return this.serialize(item,async()=>{
+            // An explicit host save or close supersedes a queued timer. Check
+            // again inside the chain: another edit or focus change can precede us.
+            const edit=this.clocks.get(item);
+            if(wake && edit?.wake!==wake)return;
+            if(edit){
+                this.cancelTick(edit);
+                if(wake && this.scheduleTick(item,true))return;
+                if(wake && edit.current && !edit.current()){
+                    this.clocks.delete(item);
+                    return;
+                }
+                edit.current=undefined;
+                edit.clock.consume();
+                if(!wake && !this.focused.has(item))this.clocks.delete(item);
+            }
             this.touchedItems.add(item);
             const empty=await this.drain(item);
             await this.publish(item);
@@ -1006,7 +1100,7 @@ export class VaultClient {
             }
         });
     }
-    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item)):Promise<void> {
+    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item),confirmed?:string):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
         const local=key===undefined?undefined:await this.sessions.get(key); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
@@ -1043,10 +1137,17 @@ export class VaultClient {
             // Dispatch has consumed the failed verification. Recheck the recovered no-op once.
             const before=intent.sample, live=local.sample();
             if(live.generation===before.generation && live.diskGeneration===before.diskGeneration && live.value===before.value)
-                return this.publish(item,false,key);
+                return this.publish(item,false,key,confirmed);
         }
         await local.finish();
         await this.adapter.presented?.(item,local);
+        // An ACK or our own echo can land between every pair of keystrokes.
+        // Finish its projection, but leave new typing on its existing timer.
+        // Retries, copies, placement changes and explicit flushes never wait.
+        if(confirmed===state.base.op && state.base.last[state.writer]===confirmed &&
+            state.base.kind==="note" && !state.base.deleted && this.clocks.get(item)?.wake &&
+            !state.attempts?.length && !state.pins.length && !state.placement && !state.replacement &&
+            (!state.intent || state.intent.localRecovery && checked?.kind==="installed"))return;
         const ref=state.base.content;
         if(ref && typeof ref!=="string" && this.adapter.readAttachment && (state.intent ||
             ref.stage && (await this.db.keys(this.prefix+"chunk/"+ref.stage+"/")).length))await this.attachmentWritten(item,ref);
@@ -1405,22 +1506,41 @@ export class VaultClient {
             known.expires=presenceExpires;
             known.liveUntil=frame.expires;
         }
+        if(presence || isEditorFrame)this.scheduleTick(item);
         try{
             this.adapter.relay?.(item,value,{session:frame.session,order:frame.order,expires:frame.expires,presenceExpires});
         }finally{
             if(presence?.open && presence.ask && this.focused.has(item))await this.presence(item,false);
         }
     }
-    dirty(item:string){
-        const clock=this.clocks.get(item)??new FlushClock(Date.now);
-        clock.dirty();this.clocks.set(item,clock);
+    dirty(item:string,current?:()=>boolean){
+        const edit:EditSchedule=this.clocks.get(item)??{clock:new FlushClock(Date.now)};
+        edit.current=current;
+        edit.clock.dirty();
+        this.clocks.set(item,edit);
     }
-    async tick(item:string){
+    private cancelTick(edit:EditSchedule){
+        if(edit.wake)window.clearTimeout(edit.wake.id);
+        edit.wake=undefined;
+    }
+    private scheduleTick(item:string,recheck=false){
+        const edit=this.clocks.get(item);
+        if(!edit || this.status!=="synced" || this.transportScope.signal.aborted)return false;
         const now=Date.now();
-        const active=new Set([...this.peers.get(item)??[]].filter(([,peer])=>peer.liveUntil>now).map(([id])=>id));
-        if(this.focused.has(item))active.add(this.screen);
-        if(this.clocks.get(item)?.due(active))await this.flush(item);
+        const active=this.focused.has(item) && [...this.peers.get(item)?.values()??[]].some(peer=>peer.liveUntil>now);
+        const at=edit.clock.deadline(active);
+        if(at===undefined || recheck && at<=now)return false;
+        // Keep an earlier wake and recheck then. A peer can shorten the
+        // cooldown; expiry, more typing or a slow item queue can change it again.
+        if(edit.wake && edit.wake.at<=at)return true;
+        this.cancelTick(edit);
+        const wake:EditWake={at,id:window.setTimeout(()=>{
+            this.observe(item,this.runFlush(item,wake));
+        },Math.max(0,at-now))};
+        edit.wake=wake;
+        return true;
     }
+    async tick(item:string){this.scheduleTick(item)}
 }
 type SnapshotRequest={id?:string;refs:{item:string;rev:number}[];names:unknown;root?:{epoch:number;chunks:string[];names:Uint8Array}}|{remove:true;id?:string};
 // The days this device already snapshotted, newest first, at most 31: the cheap answer to "already snapshotted today?".

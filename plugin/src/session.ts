@@ -28,7 +28,12 @@ type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
 };
 class EnrollmentDeferred extends Error {}
 type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView;
+    // At most the latest verified document for this location, until its host
+    // report, a guarded disk installation, a newer editor or a binding change.
+    pendingEditor?:{file:TFile;doc:Text};
     typedFrom?:number;moving?:{file:TFile;path:string}};
+// Stored paths reserved by an attach that has yet to read their file.
+const unread=new WeakSet<Location>();
 export class VaultSession extends Component {
     readonly client:VaultClient;
     readonly live:ReturnType<typeof createLiveLetters>;
@@ -86,8 +91,13 @@ export class VaultSession extends Component {
                     }
                 }
             },
-            attach:(head,_read,stored,lock)=>this.attach(head,stored,lock),
+            attach:(head,_read,stored,lock,shared)=>this.attach(head,stored,lock,shared),
             pathExists:path=>this.app.vault.adapter.exists(path),
+            settledFile:(path,text)=>{
+                const file=this.app.vault.getFileByPath(path);
+                // UTF-8 needs at most three bytes for each UTF-16 unit.
+                return !!file && !this.paths.has(path) && file.stat.size<=text.length*3;
+            },
             readAttachment:async ref=>{
                 const cached=this.byDisk.get(`${ref.hash}:${ref.size}`);
                 if(cached!==undefined){
@@ -188,6 +198,7 @@ export class VaultSession extends Component {
     private move(loc:Location,path:string|null){
         loc.moving=undefined;
         loc.typedFrom=undefined;
+        if(!path)loc.pendingEditor=undefined;
         if(loc.path && this.paths.get(loc.path)===loc){
             this.unindex(loc);
             this.paths.delete(loc.path);
@@ -225,11 +236,47 @@ export class VaultSession extends Component {
             this.app.vault.getFileByPath(moved.path)===moved.file ? moved.path : loc.path;
         const views=path && loc.kind==='note'?noteEditors(this.app,path):undefined;
         if(loc.typedFrom!==undefined && (views?.size!==1 || !loc.view || !views.has(loc.view)))loc.typedFrom=undefined;
-        const cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
-        return {value:cm?.state.doc.toString()??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
+        let cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
+        // A tab can switch while its modify event waits behind this very flush.
+        // The leaf and the editor's file getter can change in different turns.
+        const pending=loc.pendingEditor;
+        if(pending){
+            const file=pending.file;
+            if(!loc.path || this.paths.get(loc.path)!==loc ||
+                this.app.vault.getFileByPath(file.path)!==file || file.path!==loc.path && this.paths.has(file.path))
+                loc.pendingEditor=undefined;
+            else if(cm){
+                if(cm.state.field(editorInfoField,false)?.file!==file)
+                    cm=[...views!].find(view=>view.state.field(editorInfoField,false)?.file===file);
+                // A live document takes precedence. Never resurrect an earlier
+                // snapshot after a reload or a new editor has taken over.
+                if(cm && cm.state.doc!==pending.doc)loc.pendingEditor=undefined;
+            }
+        }
+        const text=(cm?.state.doc??loc.pendingEditor?.doc)?.toString();
+        // Undo can leave nothing for Obsidian to write on close. While the
+        // editor is open a delayed save may still move disk away from it.
+        if(!cm && loc.pendingEditor && text===loc.disk)loc.pendingEditor=undefined;
+        return {value:text??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
             generation:loc.generation,diskGeneration:loc.diskGeneration};
     }
-    private read(path:string,kind:string,owner?:symbol,expected?:Value|null,matchOnly=false):Promise<Value|undefined>{
+    private openingReads:((lock:symbol)=>Promise<void>)[]=[];
+    /** Startup attaches several notes at once. Reads waiting for the budget share its next
+     * delivery. The caller bounds how many, and each reserves its memory until all end. */
+    private readTogether(path:string):Promise<Value|undefined>{
+        return new Promise((resolve,reject)=>{
+            this.openingReads.push(async lock=>{
+                try{resolve(await this.read(path,'note',lock,undefined,false,true))}
+                catch(error){reject(error instanceof Error?error:Error(String(error)))}
+            });
+            if(this.openingReads.length===1)void this.budget.delivery(lock=>{
+                const reads=this.openingReads;
+                this.openingReads=[];
+                return Promise.all(reads.map(read=>read(lock)));
+            });
+        });
+    }
+    private read(path:string,kind:string,owner?:symbol,expected?:Value|null,matchOnly=false,shared=false):Promise<Value|undefined>{
         checkPath(path);
         if(!this.included(path))throw Error('Unavailable vault path');
         return this.budget.delivery(async lock=>{
@@ -238,7 +285,9 @@ export class VaultSession extends Component {
             if(stat.type!=='file')throw Error('Occupied by a folder: '+path);
             if(matchOnly && expected && typeof expected!=='string' && stat.size!==expected.size)return;
             this.checkAttachment(kind,stat.size);
-            this.budget.check(stat.size*(kind==='note'?3:2));
+            const need=stat.size*(kind==='note'?3:2);
+            if(shared)this.budget.retain(lock,need);
+            else this.budget.check(need);
             const bytes=await this.files.read(path);
             if(kind==='note')return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
             if(expected && typeof expected!=='string' && expected.size===bytes.length &&
@@ -282,7 +331,7 @@ export class VaultSession extends Component {
             return disk;
         };
     }
-    private async attach(h:Opened,stored?:State<Opened,Value>,owner?:symbol){
+    private async attach(h:Opened,stored?:State<Opened,Value>,owner?:symbol,shared=false){
         this.checkAttachment(h.kind,typeof h.content==='object' && h.content?h.content.size:0);
         const q=stored?.intent;
         let path=stored?storedPath(stored):h.rev===0?h.path:null;
@@ -298,7 +347,14 @@ export class VaultSession extends Component {
         if(stored)this.move(loc,path??null);
         const localNote=!stored && !h.rev && h.kind==='note' ? path : null;
         const file=localNote && this.app.vault.getFileByPath(localNote);
-        const disk=path?await this.read(path,h.kind,owner,stored?.disk??stored?.base.content):undefined;
+        const expected=stored?.disk??stored?.base.content;
+        const alone=()=>path?this.read(path,h.kind,owner,expected):Promise.resolve(undefined);
+        // Siblings can exhaust a shared delivery. Read again alone, still holding this
+        // reservation and any editor bound to it, before judging the file itself.
+        if(stored && path)unread.add(loc);
+        let disk:Value|undefined;
+        try{disk=await (shared && path?this.readTogether(path).catch(alone):alone())}
+        finally{unread.delete(loc)}
         // A later open may have replaced this reservation while the read was pending.
         if(path && stored && this.paths.get(path)!==loc)throw Error('Path changed during open: '+path);
         this.setDisk(loc,disk);
@@ -416,6 +472,7 @@ export class VaultSession extends Component {
         }else throw Error('Item kind changed');
         const unchangedNote=from===to&&typeof q.target==='string'&&q.target===q.sample.value&&loc.disk===q.target;
         if(result.kind==='installed'){
+            if(loc.generation===q.sample.generation)loc.pendingEditor=undefined;
             this.setDisk(loc,q.target);
             if(!unchangedNote)loc.diskGeneration++;
         }
@@ -509,16 +566,17 @@ export class VaultSession extends Component {
                 }
             }
             this.setDisk(loc,value);loc.diskGeneration++;
+            const pending=loc.pendingEditor;
             const editors=loc.path && loc.kind==='note'?noteEditors(this.app,observed):undefined;
             const changed=previous===undefined || !equal(previous,value);
             let delayed:number|undefined;
-            if(editors?.size && !equal(value,sample.value) && changed)
+            if((editors?.size || pending?.file===file) && !equal(value,sample.value) && changed)
                 delayed=await local.outsideSave(value,generation=>{
                     const view=loc.view,owner=view && this.documents.get(view);
                     // A split may have opened while the item transaction waited.
                     const live=noteEditors(this.app,observed);
                     return kind==='modify' && observed===path && file.path===path && loc.path===path &&
-                        editors.size===1 && !!view && editors.has(view) && live.size===1 && live.has(view) &&
+                        editors?.size===1 && !!view && editors.has(view) && live.size===1 && live.has(view) &&
                         owner?.file===file &&
                         this.app.vault.getFileByPath(path)===file && view.state.field(editorInfoField,false)?.file===file &&
                         owner.watch?.location===loc && owner.doc===view.state.doc &&
@@ -528,6 +586,9 @@ export class VaultSession extends Component {
                 const diskOnly=!editorOpen && !editors?.size;
                 await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
             }
+            // A duplicate or an intermediate save cannot retire newer typing.
+            if(pending && loc.pendingEditor===pending && pending.file===file && sample.generation===loc.generation &&
+                equal(value,sample.value))loc.pendingEditor=undefined;
             // Duplicate notifications give no new evidence. A delayed save
             // only covers its own generation and those preceding it.
             if(changed && loc.typedFrom!==undefined)
@@ -584,6 +645,8 @@ export class VaultSession extends Component {
         let enrolling:Promise<void>|undefined;
         const enrollFiles=()=>enrolling??=(async()=>{
             for(const file of this.inventory.files()){
+                // Nearly every file is already mapped. Do not queue a turn for each.
+                if(this.paths.has(file.path))continue;
                 try{await this.enroll(file)}catch(error){this.ui.problem(undefined,error)}
             }
         })();
@@ -591,7 +654,7 @@ export class VaultSession extends Component {
             const outcome=await inventoryOutcome;
             if(outcome.ok)await enrollFiles();
         };
-        this.joining=!(await this.client.itemIds()).length;
+        this.joining=!(await this.client.itemIds(false,1)).length;
         if(this.joining)this.client.afterCatchUp=async()=>{
             if(this.closed)return;
             this.client.afterCatchUp=undefined;this.joining=false;
@@ -666,6 +729,10 @@ export class VaultSession extends Component {
         }
         // A native rename moves the same TFile before paths catches up.
         if(!loc||loc.kind!=='note'||owner.watch)return owner;
+        // Startup reserves paths before reading them. Binding now would judge this
+        // document without its disk text. Keep the original baseline instead: the next
+        // update, or the end of start(), compares it with the text that was read.
+        if(this.buffered && unread.has(loc))return owner;
         const reference=typeof loc.disk==='string'?view.state.toText(loc.disk):undefined;
         const verified=reference?.eq(owner.baseline)??false;
         if(owner.pending && !verified)return owner;
@@ -718,9 +785,21 @@ export class VaultSession extends Component {
                 if(remote || !user || !watch.verified)loc.typedFrom=undefined;
                 else if(loc.view!==view || loc.typedFrom===undefined)loc.typedFrom=loc.generation;
                 loc.view=view;
+                loc.pendingEditor=watch.verified && owner.file?{file:owner.file,doc:tr.newDoc}:undefined;
                 this.track(watch.copy.track(tr));
                 if(!remote){
-                    this.client.dirty(loc.item);this.event(()=>this.client.tick(loc.item));
+                    // A delayed editor tick must still belong to this document.
+                    // Host saves and close retain their own reconciliation paths.
+                    const generation=loc.generation;
+                    this.client.dirty(loc.item,()=>{
+                        const file=owner.file;
+                        return !this.closed && watch.verified && !view.composing && !!file &&
+                            this.documents.get(view)?.watch===watch && owner.doc===view.state.doc &&
+                            loc.generation===generation && loc.view===view && loc.path===file.path && this.paths.get(file.path)===loc &&
+                            this.app.vault.getFileByPath(file.path)===file && view.state.field(editorInfoField,false)?.file===file &&
+                            noteEditors(this.app,file.path).has(view);
+                    });
+                    this.event(()=>this.client.tick(loc.item));
                 }
             }
         },destroy:()=>{
