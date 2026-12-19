@@ -438,6 +438,12 @@ export class ItemStore {
 		if (this.moved && !this.query("SELECT 1 FROM settings WHERE key='engineMove' AND json_extract(value,'$.phase')='finished'").length) return;
 		const source = this.moved ? "(SELECT id,at FROM engine_chunks UNION ALL SELECT lower(hex(name)),coalesce(uploaded_at,(SELECT value FROM settings WHERE key='movePublishedAt')) FROM chunks)" : "engine_chunks";
 		if (!this.query(`SELECT 1 FROM ${source} WHERE at<? LIMIT 1`, cutoff).length) return;
+		// If the newest head covers the entire native chunk table, there is
+		// nothing to reclaim. Chunk IDs are unique, so the probe visits at most
+		// one more chunk row than the number of IDs in that single head.
+		if (!this.moved && !this.query(`SELECT 1 FROM engine_chunks WHERE id NOT IN (
+			SELECT j.value FROM (SELECT chunks FROM engine_heads ORDER BY seq DESC LIMIT 1) h,
+			json_each(h.chunks) j WHERE j.type='text') LIMIT 1`).length) return;
 		// One pass over packed chunk lists, without reading ciphertext.
 		const unused = this.query<{id:string}>(`WITH used(id) AS (
 			SELECT j.value FROM engine_heads h,json_each(h.chunks) j WHERE h.chunks!='[]' UNION
