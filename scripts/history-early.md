@@ -12,7 +12,7 @@ The O prefix marks the old implementation, even where the user-facing requiremen
 
 ## Evidence and limits
 
-The last column gives test name prefixes in [legacy-history.test.ts](../plugin/test/legacy-history.test.ts). **38 fix commits** (21 F and 17 OF) and 4 non-fixes have a related property. **Gap** marks the other 57 fixes without a generated check here. A mapping covers only the behavior specified below. It may be an analogous invariant in the current implementation. Multiple rows can share a property. These counts provide no estimate of independent defects fixed or full regression coverage.
+The last column gives test name prefixes in [legacy-history.test.ts](../plugin/test/legacy-history.test.ts). **38 fix commits** (21 F and 17 OF) and 4 non-fixes have a related property. The original audit left 57 fixes without a generated check. The round 222 classifications below replace those Gap markers, distinguish partial current equivalents, and preserve open boundaries. A mapping covers only the behavior specified below. It may be an analogous invariant in the current implementation. Multiple rows can share a property. These counts provide no estimate of independent defects fixed or full regression coverage.
 
 | Property | What the generated cases check | Remaining boundary |
 |---|---|---|
@@ -60,7 +60,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 265378b | F | Repair of erroneous 0.2.10 revivals and history | Revival |
 | e3262d3 | F | Reused live names during migration and status reporting | Copies |
 | 4d9bc6b | F | Backup errors, clash banner, path errors and dashboard refresh | Folder |
-| e1e0c38 | F | Cleanup availability and date on dashboard | Gap |
+| e1e0c38 | F | Cleanup availability and date on dashboard | Executable property — [legacy222](../server/test/legacy222.test.ts), “cleanup eligibility follows its timestamp” (12 day/boundary combinations; VM DOM/API ports). CSS and actual cleanup backend remain open. |
 | 2b6d612 | F | Rechecking a choice and grouping successive banner versions | Words, Replace |
 | a8ea18a | N | Clash card layout | — |
 | c2d9ee3 | N | Move cleanup explanation | — |
@@ -71,80 +71,80 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | c215206 | N | 0.2.9 release | — |
 | 787e7b2 | F | Legacy short identities in moves and links | Names |
 | f2ed79a | N | 0.2.8 release | — |
-| afe60e4 | F | Plugin review warnings and settings discovery | Gap |
+| afe60e4 | F | Plugin review warnings and settings discovery | Open risk — plugin review and settings discovery require host integration; no generated UI/settings oracle in this pass. |
 | 021e9b2 | N | Attachment limit documentation | — |
 | cd308fa | N | Setup guide and screenshots | — |
-| f698cf5 | F | Node 26 dashboard test transpilation | Gap |
+| f698cf5 | F | Node 26 dashboard test transpilation | Not product — Node 26 dashboard test transpilation; package checks do not establish that historical CI environment. |
 | 620bce9 | N | README and deployment link | — |
-| c212756 | F | CI dependencies and release allowance | Gap |
+| c212756 | F | CI dependencies and release allowance | Not product — CI dependency installation and release allowance wiring; requires release pipeline validation. |
 | 9bbb5b2 | N | 0.2.7 release | — |
 | b9251e6 | N | Release opening budget | — |
 | e9a0068 | N | Item engine and migration from 0.2.6 | — |
 | e5a2f1a | N | Website build triggers | — |
 | 17e52ef | OF | Undo absence inference on read failure | Reads |
-| 40d4d0a | OF | Vanished file as absence, reverted by 17e52ef | Gap |
+| 40d4d0a | OF | Vanished file as absence, reverted by 17e52ef | Retired behavior — vanished-read absence inference was explicitly reverted by 17e52ef; current Reads property preserves read uncertainty. |
 | 36968ed | OF | Rename and subsequent saves on one document | Rename, RemoteMove |
 | 930b117 | F | UTC retry and transient errors | Reset |
-| 470ad71 | F | Pairing details after Leave | Gap |
-| 98399b8 | F | Pairing pin read order | Gap |
-| 80d9eeb | OF | Socket negotiation retry for table sync | Gap |
-| 017c4f3 | OF | Quarantine notices and re-seal queue counts | Gap |
-| dc1f1e1 | OF | Private backup cleanup during recovery | Gap |
-| db42982 | F | Rename fixture types | Gap |
-| 4e00b71 | OF | Anonymous refusal deduplication | Gap |
+| 470ad71 | F | Pairing details after Leave | Open risk — pairing information after Leave needs generated settings/secret-storage transitions, not merely setup parsing. |
+| 98399b8 | F | Pairing pin read order | Open risk — asynchronous pin read versus session replacement order is not established by key validation alone. |
+| 80d9eeb | OF | Socket negotiation retry for table sync | Retired behavior — table-sync socket negotiation replaced by item-engine capabilities. Current handshake retry remains an open risk, not inferred covered. |
+| 017c4f3 | OF | Quarantine notices and re-seal queue counts | Retired behavior — table quarantine/re-seal queue counters replaced by item-engine state; current status accuracy remains open. |
+| dc1f1e1 | OF | Private backup cleanup during recovery | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| db42982 | F | Rename fixture types | Not product — rename fixture type correction; plugin typecheck passes, without claiming a runtime regression property. |
+| 4e00b71 | OF | Anonymous refusal deduplication | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | f066b98 | F | Avoid link rewrites on remote rename | RemoteMove |
-| b3c7541 | OF | Anonymous refusal routing | Gap |
-| 50190c3 | OF | Attachment refusal reason | Gap |
+| b3c7541 | OF | Anonymous refusal routing | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 50190c3 | OF | Attachment refusal reason | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | d0e1662 | N | Refusal deletion test | — |
 | 29ecc94 | N | Upgrade and Leave documentation | — |
 | 7e36621 | ON | Refusal dismissal and status UI | — |
 | 1a621e9 | ON | Large note compatibility gate | — |
 | 159c116 | N | Shared Leave derivation and test vector | — |
-| 21f58d5 | F | Scoped Leave and local completion | Gap |
-| 66ee158 | OF | Deleted folder count past preview cutoff | Gap |
-| 5c5530e | OF | Root restore selection | Gap |
+| 21f58d5 | F | Scoped Leave and local completion | Open risk — scoped Leave reporting and local completion need generated interrupted identity/host combinations. Existing fixed examples alone are insufficient. |
+| 66ee158 | OF | Deleted folder count past preview cutoff | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 5c5530e | OF | Root restore selection | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 41fa862 | ON | Folder restore workflow | — |
 | d4f754b | N | Cache documentation and tests | — |
-| e9938f1 | OF | Delayed rename recognition | Gap |
+| e9938f1 | OF | Delayed rename recognition | Executable property (current equivalent) — [legacy-history](../plugin/test/legacy-history.test.ts), “Rename” generates 96 pending-rename/text/ack cases on Item; filesystem rename-event delay remains open. |
 | 660003d | N | Old Worker migration tests | — |
-| 8f6f85d | OF | Quarantine warning on restart | Gap |
+| 8f6f85d | OF | Quarantine warning on restart | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | e178fd0 | N | Crash recovery tests | — |
 | 0a12df8 | N | Replacement and recovery documentation | — |
-| c0abe62 | OF | Legacy Worker migration gate | Gap |
-| 099aaed | OF | Parked files before replica erasure | Gap |
+| c0abe62 | OF | Legacy Worker migration gate | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 099aaed | OF | Parked files before replica erasure | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | b31345f | OF | Open files during replacement and rename | Switch |
 | fb39489 | ON | Indexed note queue optimization | — |
 | 4aea7c7 | F | Oversize attachment feedback | Enrollment |
 | 7474897 | OF | Re-seal retries and UTC reset | Reset |
-| f42f9e4 | OF | Device exclusions and hidden rename requests | Gap |
+| f42f9e4 | OF | Device exclusions and hidden rename requests | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 83fa11e | N | Indexed history tests | — |
-| 0510276 | F | Pairing checks and confirmation scope | Gap |
+| 0510276 | F | Pairing checks and confirmation scope | Executable property (partial) — [legacy222](../plugin/test/legacy222.test.ts), “invitation requires its exact record before setup” (4 key inputs × exact/missing record, real VaultKeys with memory ports). Destructive confirmation scope is still open. |
 | c777aa7 | ON | Retention and history lookup optimization | — |
-| 38d6494 | OF | Legacy write capabilities and quarantine | Gap |
-| b6552a4 | OF | Offline startup and outbox retry | Gap |
+| 38d6494 | OF | Legacy write capabilities and quarantine | Retired behavior — table write/quarantine protocol replaced by item-engine capabilities; current compatibility gates need separate evidence. |
+| b6552a4 | OF | Offline startup and outbox retry | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | a7a543f | N | Multipart sync documentation | — |
-| 4bf8063 | OF | Wire ID and concurrent resnapshot | Gap |
+| 4bf8063 | OF | Wire ID and concurrent resnapshot | Retired behavior — original wire resnapshot identity mechanism replaced by item operations; no claim of coverage for current rotation races. |
 | bb506e7 | N | Merge of re-seal work | — |
-| 4188aca | F | Incomplete older-key chain | Gap |
+| 4188aca | F | Incomplete older-key chain | Open risk — incomplete older-key chain before catch-up requires a generated transport/key-history schedule. Key test examples alone are insufficient. |
 | 15471bd | F | Markdown extension consistency and settings | Enrollment |
 | 277699e | ON | Startup and edit scan reduction | — |
-| 6e22402 | F | Wake reconnect and editor rebind | Gap |
+| 6e22402 | F | Wake reconnect and editor rebind | Executable property — [legacy222](../plugin/test/legacy222.test.ts), “wake reconnect retains exact editor edit” (4 texts × blur/hidden; shared session fixture, fake timers/IndexedDB and socket ports). Real pop-out wake remains open. |
 | 6a4569e | F | Session serialization and listener lifecycle | Shutdown |
 | 392cddd | ON | File table key rotation and sealed deletion | — |
-| f11f9d7 | OF | Note refusal isolation and restore feedback | Gap |
-| 32f5161 | F | Leave cleanup and setup validation | Gap |
+| f11f9d7 | OF | Note refusal isolation and restore feedback | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 32f5161 | F | Leave cleanup and setup validation | Executable property (partial) — [legacy222](../plugin/test/legacy222.test.ts), “setup parsing keeps complete scoped origins” (4 origins × valid and invalid paths/query/scheme). Replica deletion and interrupted setup are still open. |
 | a01371e | F | Hidden paths and deleted note publishing | Names |
-| 00e5a2e | OF | Mutation isolation by file | Gap |
+| 00e5a2e | OF | Mutation isolation by file | Executable property (partial current equivalent) — [round2-history](../plugin/test/round2-history.test.ts), “wrong note blocks pending wake” varies editor payloads and checks unchanged original base/no upload after switching paths. Cross-item binary mutations remain open. |
 | 23afcb8 | ON | Multipart document updates | — |
 | f7ee410 | N | 0.2.6 release | — |
 | 71482ca | N | File table documentation | — |
 | b7b8ed1 | N | File table design | — |
 | 43f08a6 | N | Retire original document engine | — |
-| cf2e91e | F | Migration trigger test connection | Gap |
+| cf2e91e | F | Migration trigger test connection | Not product — migration trigger test connection correction; no claim about current runtime migration behavior. |
 | 3e24a1e | OF | Held text during deletion | Copies |
-| e35250b | OF | Confirm ownership before displacement | Gap |
+| e35250b | OF | Confirm ownership before displacement | Executable property (current equivalent) — [legacy-history](../plugin/test/legacy-history.test.ts), “Copies” generates reused-path and private-version combinations and excludes reused destinations. Upstream identity detection remains open. |
 | 301af16 | ON | Planner activation and migration | — |
-| 491cac2 | OF | Planner crash recovery and stale saves | Gap |
+| 491cac2 | OF | Planner crash recovery and stale saves | Executable property (partial) — [round2-history](../plugin/test/round2-history.test.ts), “recover a delayed disk snapshot when the put loses” varies refusal/restart/pull order and exact text with persisted fake IndexedDB. Old table planner is retired; current attachment crash schedules remain open. |
 | 75e3764 | ON | Pure note planner | — |
 | 8745a67 | N | Concurrent word regression tests | Words |
 | a52e069 | N | File table design | — |
@@ -156,37 +156,37 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | d776f9c | ON | Closed note merge against agreed text | — |
 | 17b1c16 | ON | Packed genesis and live typing | — |
 | f899251 | ON | Worker note table and deletion vectors | — |
-| 61dabf1 | OF | Editor opened before initial scan | Gap |
-| 70c6634 | OF | First-write recovery with removed text | Gap |
-| 009e9f7 | OF | Attachment placement convergence | Gap |
-| 7dbcba9 | OF | Moved files before startup guesses | Gap |
-| 0293791 | OF | Recheck saved attachment steps for path conflicts | Gap |
-| 379e97a | OF | First-write edit recovery and attachment identity | Gap |
-| 67db988 | OF | Interrupted downloads and migration renames | Gap |
+| 61dabf1 | OF | Editor opened before initial scan | Executable property (partial) — [round2-history](../plugin/test/round2-history.test.ts), quiet-save text domain exercises a startup-created editor on production session logic. Arbitrary editor-before-scan ordering remains open. |
+| 70c6634 | OF | First-write recovery with removed text | Executable property (partial current equivalent) — [round2-history](../plugin/test/round2-history.test.ts), interrupted unsent startup projection varies exact mine/outside text and asserts kept outside edits across restart. Initial absent-file publication remains open. |
+| 009e9f7 | OF | Attachment placement convergence | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 7dbcba9 | OF | Moved files before startup guesses | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 0293791 | OF | Recheck saved attachment steps for path conflicts | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 379e97a | OF | First-write edit recovery and attachment identity | Executable property (partial current equivalent) — same [round2-history](../plugin/test/round2-history.test.ts) interrupted unsent property checks exact first-write recovery, but attachment identity remains open. |
+| 67db988 | OF | Interrupted downloads and migration renames | Executable property (partial) — [round2-history](../plugin/test/round2-history.test.ts), “an interrupted first download settles after” and “interrupted startup keeps the unsent note bound” vary crash cuts and unsent text (production item/session with fake storage/files). Migration rename schedules remain open. |
 | 6eea6a0 | ON | Attachment table migration | — |
-| 4f9183c | OF | Stalled attachment steps and pending hashes | Gap |
+| 4f9183c | OF | Stalled attachment steps and pending hashes | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 7c65f9a | ON | Attachment disk planner | — |
-| 489ab5a | OF | Accepted replies, IDs and stale base checks | Gap |
+| 489ab5a | OF | Accepted replies, IDs and stale base checks | Executable property (partial current equivalent) — [round2-history](../plugin/test/round2-history.test.ts), delayed-save refusal/restart property checks exact sealed operation identity before rejection and retained losing text. General attachment reply routes remain open. |
 | e1032c1 | ON | Worker attachment table | — |
 | 6d1551b | ON | Duplicate conflict cleanup button | — |
-| 31a63be | OF | Identical attachments and interrupted note creation | Gap |
-| 70b0957 | OF | Undo hidden identical copies from 090b52d | Gap |
+| 31a63be | OF | Identical attachments and interrupted note creation | Executable property (partial) — [round2-history](../plugin/test/round2-history.test.ts), interrupted first-download verify/dispatch cuts preserve ownership and settle without duplicate sends. Identical attachment placement remains open. |
+| 70b0957 | OF | Undo hidden identical copies from 090b52d | Retired behavior — reversal of the hidden-copy implementation; current attachment visibility still needs its own property. |
 | 7836805 | N | Undo test shard from 0704301 | — |
 | 0704301 | N | Identical attachment fuzz and compatibility tests | — |
-| 090b52d | OF | Hidden identical copies, reverted by 70b0957 | Gap |
-| f15b3ca | OF | Moved file recognized after interrupted write | Gap |
-| 77080d4 | OF | Chunk version and first-write ownership | Gap |
+| 090b52d | OF | Hidden identical copies, reverted by 70b0957 | Retired behavior — hidden identical-copy policy explicitly reverted by 70b0957; do not revive it through a new oracle. |
+| f15b3ca | OF | Moved file recognized after interrupted write | Executable property (partial current equivalent) — [legacy-history](../plugin/test/legacy-history.test.ts), “Rename” verifies pending rename/typing/ack identity. Interrupted native move detection remains open. |
+| 77080d4 | OF | Chunk version and first-write ownership | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 3a92106 | OF | Attachment retention and outside edits after deletion | Revival |
 | 189b28a | OF | Editor reopening before initial catch-up | Restart |
-| ba1ab84 | F | README image cache | Gap |
+| ba1ab84 | F | README image cache | Not product — README image cache refresh; visual documentation delivery is outside runtime regression properties. |
 | 2453dc1 | N | Dashboard screenshots | — |
 | 95a94ac | N | 0.2.5 release | — |
 | 2f8ee96 | ON | Identical attachment collapse, superseded by 31a63be | — |
 | 6f460d8 | N | 0.2.4 release | — |
 | 78c70e1 | OF | Avoid redundant recovery of known editor saves | Restart |
 | 26e606f | F | Avatar visibility on phones | Avatars |
-| 7f6fe13 | OF | Orphaned attachment conflicts in review | Gap |
-| 86dd3fe | F | Updater pipe failure | Gap |
+| 7f6fe13 | OF | Orphaned attachment conflicts in review | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| 86dd3fe | F | Updater pipe failure | Not product — updater shell pipe failure handling; needs shell fault injection rather than product state-machine tests. |
 | ca8f5ba | N | Dashboard CSS | — |
 | 5d50cbc | N | 0.2.3 release | — |
 | c80dd93 | F | Pop-out document and click handling | Avatars |
@@ -194,19 +194,19 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 9d8eaa3 | N | 0.2.2 release | — |
 | c117c77 | N | Review wording | — |
 | 6deec76 | N | Storage dashboard redesign | — |
-| e65db16 | OF | Removed snapshot listing | Gap |
+| e65db16 | OF | Removed snapshot listing | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 46b7353 | ON | Dashboard removal of backups and snapshots | — |
 | fe36038 | ON | Dashboard backup settings | — |
 | 0566fee | ON | Header avatar placement, superseded by 26e606f | — |
 | 2e65873 | N | 0.2.1 release | — |
 | 8979523 | F | Custom config folder and Obsidian API review | Names |
-| fb72a3a | OF | Device protection, cleanup and restore consistency | Gap |
-| a56e0b4 | OF | Deleted attachment retention window | Gap |
+| fb72a3a | OF | Device protection, cleanup and restore consistency | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
+| a56e0b4 | OF | Deleted attachment retention window | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | ebce221 | ON | Deleted attachments until cleanup, superseded by a56e0b4 | — |
 | 3e29dbd | ON | Period cleanup and versioned chunk storage | — |
 | ad6d137 | N | Retention design | — |
-| 9f0de86 | F | Per-snapshot limit versus aggregate limit | Gap |
-| 7a41bd7 | F | Hibernation counter writes | Gap |
+| 9f0de86 | F | Per-snapshot limit versus aggregate limit | Open risk — per-upload snapshot cap versus aggregate budget is not asserted by pruning alone. [legacy222](../server/test/legacy222.test.ts) “snapshot pruning protects newest complete versions” checks four row counts and input orders under aggregate pressure; upload size boundaries remain open. |
+| 7a41bd7 | F | Hibernation counter writes | Open risk — persisted usage flush timestamp across Durable Object hibernation needs generated storage wakes, not a source assertion. |
 | d945336 | N | Presence policy and snapshot budget | — |
 | 521b034 | N | Pairing and history screen changes | — |
 | 1ba6459 | N | Header avatars | Avatars |
@@ -217,7 +217,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 2956429 | OF | Failed saves, restore placement and Worker limits | Restart, Replace |
 | c48fe53 | N | Device names and note links | — |
 | e48cb09 | OF | History isolation and editor binding after path reuse | Switch |
-| 6926584 | F | Test directory cleanup | Gap |
+| 6926584 | F | Test directory cleanup | Not product — test directory cleanup; no production contract. |
 | 6f875f5 | ON | Restore preview and backup controls | — |
 | 895d207 | ON | Daily snapshot system | — |
 | a888f56 | N | 0.2.0 release | — |
@@ -255,3 +255,39 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | e333656 | N | Initial Worker | — |
 | d62694e | ON | Document engine and deterministic filename allocation | Claims |
 | a23987a | N | Initial design and protocol | — |
+
+## Round 222 gap review
+
+All 57 original Gap rows now have an explicit classification. Classification counts (a partial property counts only as mapped for its stated contract):
+
+```json
+{
+  "F": {
+    "Executable property": 4,
+    "Open risk": 7,
+    "Not product": 7
+  },
+  "OF": {
+    "Retired behavior": 7,
+    "Open risk": 21,
+    "Executable property": 11
+  }
+}
+```
+
+New executable evidence: plugin legacy222 has 3 property families / 16 named cases (invitation checks additionally enumerate exact/missing record within each case). Server legacy222 has 2 families / 16 named cases (12 cleanup clock boundaries and 4 retention row counts, each also checked in reverse input order). These are finite generated domains, not random fuzz counts or fixed examples presented as properties. The retention property does not prove the historical per-snapshot upload cap. Partial mappings do not close their stated residual risks. No policy changes were made.
+
+Reproduce:
+
+```sh
+(cd plugin && node --import jiti/register test/legacy222.test.ts)
+(cd server && node --test test/legacy222.test.ts)
+# Expose individual TAP cases where --test output aggregates the file:
+(cd server && node test/legacy222.test.ts)
+(cd plugin && ./node_modules/.bin/tsc --noEmit)
+(cd server && ./node_modules/.bin/tsc --noEmit)
+```
+
+Observed: plugin direct suite 16/16 passed; server requested --test command passed its one file, and direct invocation exposed 16/16 passed. Both package typechecks exited 0. Server tsconfig includes src only; the new server test runs through Node's TypeScript stripping, so its test types are not covered by that package typecheck. Existing round2-history properties were verified in the preceding round (59/59); legacy-history mappings here reuse its documented generated domains and are not claimed as rerun in this timebox. All execution was synthetic: shared session fixture with fake host/timers/IndexedDB, in-memory key ports, and VM-rendered production dashboard function with mocked API. Retention executes bundled production code. No network ports or live vaults were used. Actual Worker cleanup, hibernation, native pane lifecycle and destructive setup/Leave interleavings remain open.
+
+The new server test itself also passed this targeted strict typecheck (exit 0): `cd server && ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --strict test/legacy222.test.ts`. This supplements the source-only server project check. The original 38 mapped fix commits plus 15 newly mapped partial/full equivalents give 53 fixes with some generated evidence; this is not a count of fully closed gaps. Of the 57 original gaps, 28 remain open risk, 7 are not product and 7 are retired behavior.
