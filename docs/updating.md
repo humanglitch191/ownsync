@@ -1,5 +1,7 @@
 # Updating and moving a vault
 
+For 0.3.0, update your Cloudflare Worker first, then follow the path for your vault below. See the [0.3.0 release notes](releases/0.3.0.md) for what changed.
+
 ## Update the Worker first
 
 Your Worker updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
@@ -18,19 +20,40 @@ Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, d
 
 **Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
 
-Update the Worker to 0.2.13 first. Then check which kind of vault you have before updating the plugin. If your vault still needs the attachment table migration, keep 0.2.6 on the device you'll use to finish it.
+Check that your Worker dashboard reports 0.3.0 before updating the plugin. Ordinary engine vaults can sync with 0.2.17 and 0.3.0 plugins and Workers during a staggered update. Vaults created with the experimental checkpoint format require a compatible Worker and plugin on every device.
 
-## Choose your vault's path in 0.2.13
+## Update from 0.2.17
 
-- **An engine vault**, already moved or created with 0.2.7 or newer, continues syncing. You can update the plugin normally through Obsidian's **Settings → Community plugins → Check for updates**.
-- **A legacy vault with its attachment table finished** can still read from the Worker. The Worker refuses ordinary legacy writes. Follow the move steps below.
-- **A legacy vault that still needs its attachment table** must finish that migration before it can move. The 0.2.13 Worker accepts the three frames needed for the migration. After updating the Worker, open the vault on a device still running 0.2.6 and let it finish the table migration. Ordinary legacy writes are refused during this process. Once the table is ready, follow the move steps below on that device.
+These steps apply to vaults already on the sync engine, including vaults that finished their move from 0.2.6.
+
+1. Before updating each device, reconnect it, check **Ownsync: Show sync status**, and confirm recent edits reached another device. Review **Unsaved typing** and **Review clashes** if they appear. Copy any private work you still need and back up the vault files. Preserve the device’s local Obsidian app data as well, since Ownsync stores pending edits there. Keep your [recovery kit](setup.md#devices-and-the-recovery-key) separately.
+2. Start with one device. Install the standard 0.3.0 plugin through **Settings → Community plugins → Check for updates** when the update is available. Let it finish catching up, then check that your recent notes and attachments open and that an edit reaches another device. The first launch can take longer while Ownsync indexes the local replica. After an interrupted download, check that the expected files are on disk before editing or discarding any copies.
+3. Repeat on the other devices as they return. Keep the files and local Ownsync data on any device that was offline until you have checked its edits. Its latest work may exist only there.
+
+## Downgrading a device
+
+Opening an existing replica in 0.3.0 upgrades its local IndexedDB database to version 3. This upgrade is irreversible in place. The 0.2.17 plugin requests an earlier version and will fail to open that replica. If you already tried to downgrade, reinstall 0.3.0 and review and copy any unsent work. Deleting the database can erase the only copy of pending changes.
+
+If you need to run 0.2.17 again on an ordinary engine vault, use a separate local replica and pair it from a device that still syncs. Keep the upgraded replica and backups until you have checked the new copy and reconciled any private work. Keep the 0.3.0 Worker in place during a plugin downgrade. For a checkpoint vault, keep compatible clients and Worker in service.
+
+## Choose your 0.2.6 migration path
+
+- **The attachment table is complete.** Update the Worker, then follow [Start the legacy vault move](#start-the-legacy-vault-move) with the standard 0.3.0 plugin. The Worker still serves legacy reads, while ordinary 0.2.6 writes are refused.
+- **The attachment table still needs migration.** Keep 0.2.6 installed on the device you’ll use to finish it. After updating the Worker, open the vault on that device and let it finish the table migration. The Worker accepts the migration frames during this process. Once the table is ready, start the legacy vault move on that device.
 
 A legacy handshake can succeed before the Worker refuses a later frame, so a 0.2.6 device can **show offline while its edits are still on that device**. Keep the vault files and old plugin data on every device until that device finishes its own move and backup.
 
+### Check free space on Android
+
+Before each attempt to **Move this vault** or **Back up local work**, check **Android Settings → Storage**. Enter the free space shown there in GB, rounding down. Ownsync cannot measure the device’s free space directly. If you’re unsure or have less than the minimum shown for this vault, cancel and free up space outside the vault.
+
+The estimate includes 0.5 GB of working space. Ownsync limits backup writes using the amount you enter. Extra History, large attachments or other apps can still use more space than expected. Start the move on a computer if you can.
+
+Running out of space can close Ownsync’s local database and cause the device to lose its saved identity even after a backup has been verified. If the database closes, save any open, unsaved edits elsewhere before restarting Obsidian. Free up space outside the vault and keep any backup and all Obsidian app data. Avoid clearing app data or re-pairing the device while recovering.
+
 ## Start the legacy vault move
 
-1. If you just finished the table migration, start on that device. Otherwise, choose the most up-to-date device with room for a backup. If the move needs an attachment the phone cannot open, use a computer. The Worker refuses ordinary 0.2.6 writes, so edits still on an old device stay there until it moves. On the chosen device, use Obsidian's **Settings → Community plugins → Check for updates** to install 0.2.13, then reopen the vault if needed.
+1. If you just finished the table migration, start on that device. Otherwise, choose the most up-to-date device with room for a backup. If the move needs an attachment the phone cannot open, use a computer. The Worker refuses ordinary 0.2.6 writes, so edits still on an old device stay there until it moves. On the chosen device, use Obsidian's **Settings → Community plugins → Check for updates** to install the standard 0.3.0 build when available, then reopen the vault if needed.
 2. In **Move this vault**, press **Move this vault**. On desktop, choose a folder outside the vault. Ownsync makes a backup folder inside the location you choose. On a phone or tablet, look for the hidden `.ownsync-backup-<date>` folder at the root of the vault. Ownsync excludes it from sync. Keep the backup.
 3. Wait until Ownsync says **Vault moved.** Keep the vault open while the backup and final checks run. Avoid adding or removing devices while the move is being prepared. If the connection drops or you need to close Obsidian, reopen the vault and continue on the same device.
 
