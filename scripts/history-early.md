@@ -86,7 +86,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 36968ed | OF | Rename and subsequent saves on one document | Rename, RemoteMove |
 | 930b117 | F | UTC retry and transient errors | Reset |
 | 470ad71 | F | Pairing details after Leave | Executable property — same plugin settings-index property keeps the left device’s pairing provenance, pairing device and timestamp description under the 12-state domain. Actual rendered modal/device UI remains a host risk. |
-| 98399b8 | F | Pairing pin read order | Open risk — asynchronous pin read versus session replacement order is not established by key validation alone. |
+| 98399b8 | F | Pairing pin read order | Executable property (partial) — [pairing-history222](../plugin/test/pairing-history222.test.ts), “pairing read stays outside transitions” runs 16 schedules. The pending read leaves the transition queue free. Unload, Leave and newer attempts invalidate the delayed result. Native shutdown and cleanup of a populated replica remain open. |
 | 80d9eeb | OF | Socket negotiation retry for table sync | Retired behavior — table-sync socket negotiation replaced by item-engine capabilities. Current handshake retry remains an open risk, not inferred covered. |
 | 017c4f3 | OF | Quarantine notices and re-seal queue counts | Retired behavior — table quarantine/re-seal queue counters replaced by item-engine state; current status accuracy remains open. |
 | dc1f1e1 | OF | Private backup cleanup during recovery | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
@@ -125,7 +125,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | a7a543f | N | Multipart sync documentation | — |
 | 4bf8063 | OF | Wire ID and concurrent resnapshot | Retired behavior — original wire resnapshot identity mechanism replaced by item operations; no claim of coverage for current rotation races. |
 | bb506e7 | N | Merge of re-seal work | — |
-| 4188aca | F | Incomplete older-key chain | Open risk — incomplete older-key chain before catch-up requires a generated transport/key-history schedule. Key test examples alone are insufficient. |
+| 4188aca | F | Incomplete older-key chain | Executable property (partial) — [pairing-history222](../plugin/test/pairing-history222.test.ts), “older history gates catch-up” runs six schedules. Missing history and fetch failure each close the socket before hello or an item scan. Complete history allows catch-up. Downloading a pre-rotation attachment remains open. |
 | 15471bd | F | Markdown extension consistency and settings | Enrollment |
 | 277699e | ON | Startup and edit scan reduction | — |
 | 6e22402 | F | Wake reconnect and editor rebind | Executable property — [legacy222](../plugin/test/legacy222.test.ts), “wake reconnect retains exact editor edit” (4 texts × blur/hidden; shared session fixture, fake timers/IndexedDB and socket ports). Real pop-out wake remains open. |
@@ -263,8 +263,8 @@ All 57 original Gap rows now have an explicit classification. Classification cou
 ```json
 {
   "F": {
-    "Executable property": 9,
-    "Open risk": 2,
+    "Executable property": 11,
+    "Open risk": 0,
     "Not product": 7
   },
   "OF": {
@@ -275,12 +275,13 @@ All 57 original Gap rows now have an explicit classification. Classification cou
 }
 ```
 
-New executable evidence: plugin legacy222 has 5 property families / 36 named cases (invitation checks additionally enumerate exact/missing record within each case). Server legacy222 has 4 families / 30 named cases (12 cleanup clock boundaries and 4 retention row counts, each also checked in reverse input order). These are finite generated domains, not random fuzz counts or fixed examples presented as properties. The new uploadSnapshot property separately checks the historical per-snapshot upload cap. Partial mappings do not close their stated residual risks. No policy changes were made.
+The plugin pairing-history222 suite adds two property families with 22 cases. Plugin legacy222 has 5 property families / 36 named cases (invitation checks additionally enumerate exact/missing record within each case). Server legacy222 has 4 families / 30 named cases (12 cleanup clock boundaries and 4 retention row counts, each also checked in reverse input order). These are finite generated domains, not random fuzz counts or fixed examples presented as properties. The new uploadSnapshot property separately checks the historical per-snapshot upload cap. Partial mappings do not close their stated residual risks. No policy changes were made.
 
 Reproduce:
 
 ```sh
 (cd plugin && node --import jiti/register test/legacy222.test.ts)
+(cd plugin && node --import jiti/register test/pairing-history222.test.ts)
 (cd server && node --test test/legacy222.test.ts)
 # Expose individual TAP cases where --test output aggregates the file:
 (cd server && node test/legacy222.test.ts)
@@ -290,12 +291,15 @@ Reproduce:
 
 Observed after the focused final pass: plugin direct suite 36/36 passed; server requested --test command passed its one file, and direct invocation exposed 30/30 passed. Both package typechecks exited 0. Server tsconfig includes src only; the new server test runs through Node's TypeScript stripping, so its test types are not covered by that package typecheck. Existing round2-history properties were verified in the preceding round (59/59); legacy-history mappings here reuse its documented generated domains and are not claimed as rerun in this timebox. All execution was synthetic: shared session fixture with fake host/timers/IndexedDB, in-memory key ports, and VM-rendered production dashboard function with mocked API. Retention executes bundled production code. No network ports or live vaults were used. Actual Worker cleanup, hibernation, native pane lifecycle and destructive setup/Leave interleavings remain open.
 
-The new server test itself also passed this targeted strict typecheck (exit 0): `cd server && ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --strict test/legacy222.test.ts`. This supplements the source-only server project check. The original 38 mapped fix commits plus 20 newly mapped partial/full equivalents give 58 fixes with some generated evidence; this is not a count of fully closed gaps. Of the 57 original gaps, 23 remain open risk, 7 are not product and 7 are retired behavior.
+The new server test itself also passed this targeted strict typecheck (exit 0): `cd server && ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --strict test/legacy222.test.ts`. This supplements the source-only server project check. The original 38 mapped fixes plus 22 new mappings give 60 fixes with some generated evidence (32 F and 28 OF). Of the 57 original gaps, 21 remain open risks, all in OF, 7 concern tooling or tests and 7 cover retired behavior. Partial mappings retain the limits in their rows.
 
 ### Focused final pass limits
 
-The seven targeted F rows now have five new executable mappings (three explicitly partial) and two truthful open risks: 98399b8 asynchronous pin-read/session-transition ordering, and 4188aca incomplete older-key chain before catch-up. No fixed example was promoted to property coverage. Strongly related OF behaviors keep their existing explicit classifications; the new settings and usage tests do not certify retired transport or quarantine implementations.
+All seven targeted F rows now have executable mappings. Five are explicitly partial. The two additional properties exercise current behavior through simulated schedules. Related OF rows keep their individual classifications.
+
+- For `98399b8`, the historical session test interrupted a pending Worker read. Current [Ownsync.setUp](../plugin/src/app/main.ts) still reads membership before entering the local transition. The property crosses zero or two rotations with records delivered before or after interruption and four actions (unload, Leave, successful newer setup or failed newer setup). It holds the end-of-records frame until the action completes and checks the queue, rejection, database opens and erasures, saved settings and secret writes. Leave starts without an installed replica. The fixture uses fake IndexedDB, an in-memory host and a stubbed restart. It cannot establish native teardown or behavior after the first attempt has begun replacing local storage.
+- For `4188aca`, the old transport was replaced. Current [EngineConnection.connect](../plugin/src/engine/client/connection.ts) still requires older history before sending hello and since. Production enrollment and removal create two or three rotations. The invitation supplies the newest epoch and its anchor supplies the previous one. Each remaining required rotation record is omitted in turn. That response and a failed fetch occur in both orders, followed by a complete response. Each failure must close the engine socket without reading the cursor or checkpointing. The retry must restore every epoch, scan once, checkpoint and reach synced after enrollment. The fixture controls sockets and retry callbacks. Real backoff timing, restart between retries and the historical attachment transfer are outside this check.
 
 Worker tests bundle the complete production index with esbuild; only the Cloudflare DurableObject base class is replaced by a context holder. uploadSnapshot receives tiny real envelopes and synthetic preexisting size metadata; usage count receives a synthetic persisted flush timestamp and observes its flush callback. This checks production method decisions, not database persistence, native sockets, cryptographic strength or actual hibernation. The plugin settings property uses real definitions with synthetic membership/names; the Leave property uses real retryLeaveReports and isCurrentInstallation with synthetic current session/secret storage and mocked requestUrl, restoring the global navigator after every case.
 
-Final evidence: 36 plugin cases and 30 server cases pass (66 total); both package tsc checks and the separate strict server-test tsc command pass. No live apps, servers, dependency or policy changes, staging or commits.
+The pairing follow-up passed 22 of 22 cases and the plugin typecheck. Combined with the earlier legacy222 runs, the three suites account for 58 plugin cases and 30 server cases (88 total). The follow-up used simulated scheduling and no live apps or servers.
