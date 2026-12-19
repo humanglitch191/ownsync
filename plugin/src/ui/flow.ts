@@ -91,11 +91,7 @@ export class Flow<T> {
 	private failLoad(cursor: string | undefined, e: unknown, keepMessage: boolean) {
 		this.loading = false;
 		this.loadFailed = true;
-		if (!cursor) {
-			this.hasPage = false;
-			this.items = [];
-			this.next = undefined;
-		}
+		if (!cursor) this.resetPage();
 		if (!keepMessage) this.loadMessage = isOfflineError(e) ? OFFLINE : LOAD_FAILED;
 		this.redraw?.();
 	}
@@ -121,12 +117,10 @@ export class Flow<T> {
 	setList(list: List<T>) {
 		if (this.busy) return;
 		this.list = list;
-		this.hasPage = false;
+		this.resetPage();
 		this.asking = undefined;
 		this.actionMessage = "";
 		this.loadMessage = "";
-		this.items = [];
-		this.next = undefined;
 		return this.refresh();
 	}
 
@@ -174,12 +168,17 @@ export class Flow<T> {
 		this.redraw?.();
 	}
 
-	clearPage() {
-		this.loadSeq++;
-		this.loading = this.loadFailed = this.hasPage = false;
-		this.loadMessage = "";
+	private resetPage() {
+		this.hasPage = false;
 		this.items = [];
 		this.next = undefined;
+	}
+
+	clearPage() {
+		this.loadSeq++;
+		this.loading = this.loadFailed = false;
+		this.loadMessage = "";
+		this.resetPage();
 		this.asking = undefined;
 		this.redraw?.();
 	}
