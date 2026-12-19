@@ -28,7 +28,7 @@ type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
 };
 class EnrollmentDeferred extends Error {}
 type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView;
-    moving?:{file:TFile;path:string}};
+    typedFrom?:number;moving?:{file:TFile;path:string}};
 export class VaultSession extends Component {
     readonly client:VaultClient;
     readonly live:ReturnType<typeof createLiveLetters>;
@@ -47,7 +47,7 @@ export class VaultSession extends Component {
     // Keep the document's owner across startup, path changes and CM setState.
     private documents=new WeakMap<EditorView,{
         file:TFile|null;doc:Text;baseline:Text;pending:boolean;
-        watch?:{location:Location;copy:TypingCopy};
+        watch?:{location:Location;copy:TypingCopy;verified:boolean};
     }>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
     private storedWorkerVersion?: string;
@@ -187,6 +187,7 @@ export class VaultSession extends Component {
     }
     private move(loc:Location,path:string|null){
         loc.moving=undefined;
+        loc.typedFrom=undefined;
         if(loc.path && this.paths.get(loc.path)===loc){
             this.unindex(loc);
             this.paths.delete(loc.path);
@@ -223,6 +224,7 @@ export class VaultSession extends Component {
         const path=moved && moved.file.path===moved.path && !this.paths.has(moved.path) &&
             this.app.vault.getFileByPath(moved.path)===moved.file ? moved.path : loc.path;
         const views=path && loc.kind==='note'?noteEditors(this.app,path):undefined;
+        if(loc.typedFrom!==undefined && (views?.size!==1 || !loc.view || !views.has(loc.view)))loc.typedFrom=undefined;
         const cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
         return {value:cm?.state.doc.toString()??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
             generation:loc.generation,diskGeneration:loc.diskGeneration};
@@ -507,13 +509,21 @@ export class VaultSession extends Component {
                 }
             }
             this.setDisk(loc,value);loc.diskGeneration++;
-            if(loc.path && loc.kind==='note' && noteEditors(this.app,observed).size &&
-                !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
-                await local.outsideSave(value);
+            const editors=loc.path && loc.kind==='note'?noteEditors(this.app,observed):undefined;
+            if(editors?.size && !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
+                await local.outsideSave(value,generation=>{
+                    const view=loc.view,owner=view && this.documents.get(view);
+                    return kind==='modify' && observed===path && file.path===path && loc.path===path &&
+                        editors.size===1 && !!view && editors.has(view) && owner?.file===file &&
+                        this.app.vault.getFileByPath(path)===file && view.state.field(editorInfoField,false)?.file===file &&
+                        owner.watch?.location===loc && owner.doc===view.state.doc &&
+                        loc.typedFrom!==undefined && loc.typedFrom<=generation && generation<sample.generation;
+                });
             else {
-                const diskOnly=!editorOpen && (loc.kind!=='note' || !noteEditors(this.app,observed).size);
+                const diskOnly=!editorOpen && !editors?.size;
                 await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
             }
+            loc.typedFrom=undefined;
         });
         await this.client.flush(loc.item);
     }
@@ -656,7 +666,8 @@ export class VaultSession extends Component {
         const copy=new TypingCopy({write:async(...args)=>{
             try{await this.typing.write(...args);this.committed(copy)}
             catch(error){this.committed(copy,error);throw error}
-        }},loc.item,loc.inc,verified),watch={copy,location:loc};
+        }},loc.item,loc.inc,verified),watch={copy,location:loc,verified};
+        loc.typedFrom=undefined;
         owner.watch=watch;owner.pending=false;
         this.event(async()=>{const state=await (await this.client.item(loc.item)).state();if(!this.closed && this.documents.get(view)?.watch===watch)this.syncViews(state)});
         this.track(copy.attach(reference??doc,doc));
@@ -693,7 +704,12 @@ export class VaultSession extends Component {
                 const watch=owner.watch;
                 if(!watch)continue;
                 const loc=watch.location;
-                loc.generation++;loc.view=view;
+                // Only consecutive local edits in one verified document can
+                // account for a delayed save of a frozen intermediate value.
+                loc.generation++;
+                if(remote || !user || !watch.verified)loc.typedFrom=undefined;
+                else if(loc.view!==view || loc.typedFrom===undefined)loc.typedFrom=loc.generation;
+                loc.view=view;
                 this.track(watch.copy.track(tr));
                 if(!remote){
                     this.client.dirty(loc.item);this.event(()=>this.client.tick(loc.item));

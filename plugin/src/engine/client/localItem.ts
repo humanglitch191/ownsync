@@ -3,6 +3,11 @@ import type {Adapter, Answer, Header, MergeStrategy, State, WorkerLink, VersionK
 import {ClientDatabase} from './database.ts';
 
 interface SaveStamp {readonly session:string; readonly order:number; readonly generation:number}
+// Only the current base and the next frozen put can explain a late editor save.
+type Live = ItemSession & { snapshots?: {op:string; generation:number}[] };
+function plainNote<B extends Header,C>(s:State<B,C>){
+    return s.base.kind==='note' && !s.base.deleted && !s.intent && !s.placement && !s.replacement && !s.pins.length;
+}
 type Stored<B extends Header,C> = State<B,C> & {session?:string; lastReport?:number};
 
 interface Parts<B extends Header, C> {
@@ -21,7 +26,7 @@ interface Parts<B extends Header, C> {
 export class LocalItem<B extends Header, C> {
     private readonly key: string;
     private readonly session = crypto.randomUUID();
-    private live: ItemSession = {};
+    private live: Live = {};
     sample(){return this.parts.adapter.sample()}
     get missing() { return this.live.absence === "ask" }
     answerMissing(answer: "delete everywhere" | "bring back") {return this.turn(item=>item.answerMissing(answer))}
@@ -44,8 +49,8 @@ export class LocalItem<B extends Header, C> {
         return item;
     }
 
-    private async turn<R>(action: (item: Item<B,C>, state: Stored<B,C>) => R, opening=false, seed?:()=>B|undefined): Promise<R> {
-        let session: ItemSession, wrote=false;
+    private async turn<R>(action: (item: Item<B,C>, state: Stored<B,C>, session: Live) => R, opening=false, seed?:()=>B|undefined): Promise<R> {
+        let session: Live, wrote=false;
         const result=await this.db.update<Stored<B,C>,R>(this.key, old => {
             const draft = old ?? {base: seed?.()??this.initial, pins: [], writer: crypto.randomUUID().replace(/-/g,'')};
             if(opening){
@@ -62,7 +67,7 @@ export class LocalItem<B extends Header, C> {
             };
             const {device,link,adapter,merge,equal} = this.parts;
             session={...this.live};
-            const result = action(new Item(device,store,link,adapter,merge,equal,session),draft);
+            const result = action(new Item(device,store,link,adapter,merge,equal,session),draft,session);
             if(changed) {
                 const base=link.open(draft.base),same=equal ?? Object.is;
                 // During removal an observed empty file is evidence distinct from absence.
@@ -90,7 +95,25 @@ export class LocalItem<B extends Header, C> {
     captureDiskSave(): SaveStamp {
         return {session:this.session,order:++this.saveOrder,generation:this.parts.adapter.sample().generation};
     }
-    outsideSave(value:C){return this.turn(item=>item.outsideSave(value))}
+    outsideSave(value:C, sameEditor?:(generation:number)=>boolean){
+        return this.turn((item,state,session)=>{
+            // A host save can lag a later keystroke, even past our ACK. Only
+            // accept the exact frozen text, never an arbitrary prefix or a
+            // prior session's attempt. Do not mark the live generation saved.
+            const attempt=state.attempts?.[0];
+            if(sameEditor && typeof value==='string' && plainNote(state) && !session.absence &&
+                (!attempt || state.attempts?.length===1 && attempt.sending)){
+                const op=attempt?.mine===value ? attempt.put.op :
+                    this.parts.link.open(state.base)===value ? state.base.op : undefined;
+                if(session.snapshots?.some(s=>s.op===op && sameEditor(s.generation))){
+                    state.lastReport=this.saveOrder;
+                    item.diskSaved(value);
+                    return;
+                }
+            }
+            item.outsideSave(value);
+        });
+    }
     diskSaved(value: C, stamp?: SaveStamp) {
         const saved = structuredClone(value);
         return this.turn((item,state) => {
@@ -103,7 +126,18 @@ export class LocalItem<B extends Header, C> {
         const input = structuredClone({value, observed, release});
         return this.turn(item => item.replace(input.value, input.observed, op, input.release));
     }
-    freeze(force = false) { return this.turn(item => item.freeze(force)); }
+    freeze(force = false) {
+        return this.turn((item,state,session)=>{
+            const plain=!state.attempts?.length && !session.absence && plainNote(state);
+            item.freeze(force);
+            const attempt=state.attempts?.[0];
+            if(plain && attempt && session.generation!==undefined){
+                const base=session.snapshots?.find(s=>s.op===state.base.op);
+                const next={op:attempt.put.op,generation:session.generation};
+                session.snapshots=base?[base,next]:[next];
+            }
+        });
+    }
     enqueue() { return this.turn(item => item.enqueue()); }
     retry(placement?: {path: string | null; deleted: boolean}, at = this.parts.adapter.sample()) {
         const place = structuredClone(placement);
