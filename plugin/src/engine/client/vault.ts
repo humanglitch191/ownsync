@@ -429,7 +429,7 @@ export class VaultClient {
         for(let at=0;at<keys.length;){
             const rows=await this.settledRows(keys.slice(at,at+OPEN_ROWS));
             for(let i=0;i<rows.length;){
-                const run=await this.openTogether(keys.slice(at+i,at+rows.length),rows.slice(i),open);
+                const run=await this.openTogether(keys,at,rows,i,open);
                 for(const [n,path] of run.entries()){
                     const key=keys[at+i+n]!;
                     if(path===undefined)await alone(key);
@@ -505,17 +505,22 @@ export class VaultClient {
      * busy chain, or any row that is not a plain settled note ends the run and opens alone.
      * An item never opened here cannot have a newer row than the one just read, because
      * every writer of an item row goes through its session. */
-    private async openTogether(keys:string[],rows:(State<Opened,Value>|undefined)[],
+    private async openTogether(keys:string[],at:number,rows:(State<Opened,Value>|undefined)[],start:number,
         open:(item:string,action:()=>Promise<unknown>)=>Promise<void>):Promise<(string|null|undefined)[]>{
-        const run:Promise<string|null|undefined>[]=[],claimed=new Set<string>(),together=this.db.openings(keys);
-        for(const [n,stored] of rows.entries()){
-            const key=keys[n]!,text=settledText(stored,key,this.codec.vault);
-            if(!stored || text===undefined)break;
+        const run:Promise<string|null|undefined>[]=[],claimed=new Set<string>();
+        const batch:string[]=[];
+        let together:ClientDatabase;
+        for(let n=start;n<rows.length;n++){
+            // settledRows already checked each accepted row against its key.
+            const stored=rows[n];
+            if(!stored)break;
+            const text=stored.base.content as string;
             const {base}=stored,item=base.item,path=base.path!;
             let quiet=!claimed.has(path) && !this.tasks.has(item) && !this.current.has(item);
             try{quiet&&=this.adapter.settledFile?.(path,text)!==false}catch{quiet=false}
             if(!quiet)break;
             claimed.add(path);
+            batch.push(keys[at+n]!);
             run.push((async()=>{
                 let result:string|null|undefined=null;
                 await open(item,async()=>{
@@ -528,6 +533,8 @@ export class VaultClient {
                 return result;
             })());
         }
+        // serialize schedules its action on a promise, after the run is formed.
+        if(batch.length)together=this.db.openings(batch);
         return Promise.all(run);
     }
     /** The displaced-copy match the revived head can bring back: the copy's row

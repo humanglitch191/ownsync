@@ -140,19 +140,39 @@ export class ClientDatabase {
         return new Promise((resolve, reject) => {
             const tx = db.transaction('kv'), kv = tx.objectStore('kv'), rows: (T | undefined)[] = [];
             let held = 0;
-            const next = () => {
-                const key = keys[rows.length];
-                if (key === undefined) return;
-                const request = readRow<T>(kv, key);
-                request.onsuccess = () => {
-                    const row = request.result, weight = row === undefined ? undefined : weigh(row, key);
-                    if (rows.length && held + (weight ?? 0) > limit) return;
-                    held += weight ?? 0;
-                    rows.push(weight === undefined ? undefined : row);
-                    next();
-                };
+            const accept = (row: T | undefined, key: string) => {
+                const weight = row === undefined ? undefined : weigh(row, key);
+                if (rows.length && held + (weight ?? 0) > limit) return false;
+                held += weight ?? 0;
+                rows.push(weight === undefined ? undefined : row);
+                return true;
             };
-            next();
+            // A cursor lets IndexedDB prefetch consecutive records without giving JS
+            // a batch of unknown-size payloads. Recovery can omit keys, and another
+            // connection can insert or remove rows after the initial key scan.
+            if (keys.length && keys.every((key, i) => !i || key > keys[i-1]!)) {
+                const scan = kv.openCursor(IDBKeyRange.bound(keys[0]!, keys[keys.length-1]!));
+                scan.onsuccess = () => {
+                    const cursor = scan.result;
+                    while (rows.length < keys.length && (!cursor || keys[rows.length]! < cursor.key))
+                        rows.push(undefined);
+                    if (!cursor || rows.length === keys.length) return;
+                    const key = keys[rows.length]!;
+                    if (cursor.key !== key) {
+                        cursor.continue(key);
+                        return;
+                    }
+                    if (accept(cursor.value as T, key) && rows.length < keys.length) cursor.continue();
+                };
+            } else {
+                const next = () => {
+                    const key = keys[rows.length];
+                    if (key === undefined) return;
+                    const request = readRow<T>(kv, key);
+                    request.onsuccess = () => { if (accept(request.result, key)) next(); };
+                };
+                next();
+            }
             tx.onabort = () => reject(abortError(tx));
             tx.oncomplete = () => resolve(rows);
         });
@@ -166,13 +186,13 @@ export class ClientDatabase {
      * transaction of its own and gets its own answer. */
     openings(keys: Iterable<string>): ClientDatabase {
         const first = new Set(keys);
-        let ready: Joined[] = [], committing = false;
+        const ready: Joined[] = [];
+        let committing = false;
         const commit = async () => {
             committing = true;
             while (ready.length) {
-                const group = ready;
-                ready = [];
-                try { await this.commitTogether(group); }
+                const group = ready.splice(0);
+                try { await this.commitTogether(group, ready); }
                 catch {
                     for (const {key, change, resolve, reject} of group) await this.update(key, change).then(resolve, reject);
                 }
@@ -189,14 +209,22 @@ export class ClientDatabase {
         return Object.create(this, {update: {value: update}}) as ClientDatabase;
     }
 
-    private async commitTogether(group: Joined[]): Promise<void> {
+    private async commitTogether(group: Joined[], ready: Joined[]): Promise<void> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {
             const tx = db.transaction('kv', 'readwrite', {durability: 'strict'}), kv = tx.objectStore('kv');
             const settle: (() => void)[] = [];
-            for (const joined of group) {
+            const read = (joined: Joined) => {
                 const request = readRow<unknown>(kv, joined.key);
                 request.onsuccess = () => {
+                    // Disk callbacks arrive on separate turns. While the transaction
+                    // is active, include any newly ready siblings in both the reads
+                    // and the abort retry list. Never wait for another file.
+                    if (ready.length) {
+                        const arrived = ready.splice(0);
+                        group.push(...arrived);
+                        for (const sibling of arrived) read(sibling);
+                    }
                     // A throw here or in put() precedes any write for this key.
                     try {
                         const next = joined.change(request.result);
@@ -205,9 +233,10 @@ export class ClientDatabase {
                         settle.push(() => joined.resolve(next.result));
                     } catch (error) { settle.push(() => joined.reject(error)); }
                 };
-            }
+            };
             tx.onabort = () => reject(abortError(tx));
             tx.oncomplete = () => { for (const done of settle) done(); resolve(); };
+            for (const joined of group) read(joined);
         });
     }
 
