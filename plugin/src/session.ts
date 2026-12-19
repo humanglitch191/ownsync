@@ -11,7 +11,7 @@ import {storedPath,type Projection,type State} from './engine/item';
 import type {VaultKeys} from './keys';
 import {Files,ProjectionPort,inspectPath,failed,type Install} from './adapter/files';
 import {VaultInventory,vaultPathIncluded} from './adapter/inventory';
-import {noteEditors,openNotePaths,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
+import {StartupEditors,noteEditors,openNotePaths,hasOpenNote,hasReadingView,editNote} from './adapter/editor';
 import {TypingCopy,TypingStore} from './adapter/typingCopy';
 import {markdownStrategy} from './merge/markdown';
 import {createLiveLetters,createLiveSession,type LiveEditFrame,type ParagraphFrame} from './ui/live';
@@ -44,6 +44,8 @@ export class VaultSession extends Component {
     private files:Files;
     private inventory:VaultInventory;
     private buffered:(()=>Promise<void>)[]|undefined=[];
+    private startupEditors?:StartupEditors;
+    private focusBurst?:{path?:string;again:boolean};
     private closed=false;
     private joining=false;
     private undurable=new Set<string|TypingCopy>();
@@ -234,7 +236,8 @@ export class VaultSession extends Component {
         const moved=loc.moving;
         const path=moved && moved.file.path===moved.path && !this.paths.has(moved.path) &&
             this.app.vault.getFileByPath(moved.path)===moved.file ? moved.path : loc.path;
-        const views=path && loc.kind==='note'?noteEditors(this.app,path):undefined;
+        const views=path && loc.kind==='note' && this.startupEditors?.mayHave(this.app,path)!==false
+            ?noteEditors(this.app,path):undefined;
         if(loc.typedFrom!==undefined && (views?.size!==1 || !loc.view || !views.has(loc.view)))loc.typedFrom=undefined;
         let cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
         // A tab can switch while its modify event waits behind this very flush.
@@ -618,8 +621,17 @@ export class VaultSession extends Component {
             if(file instanceof TFolder)this.inventory.renameTree(from,to);
             else if(file instanceof TFile)this.inventory.rename(from,to);
             this.event(async()=>{
-                for(const [path,loc] of [...this.paths]){
-                    if(path!==from && (!(file instanceof TFolder)||!path.startsWith(from+'/')))continue;
+                // Snapshot a folder before move() mutates the index across awaits.
+                // A file has at most one binding, even in a very large vault.
+                const affected:[string,Location][]=[];
+                if(file instanceof TFolder){
+                    for(const [path,loc] of this.paths)
+                        if(path===from || path.startsWith(from+'/'))affected.push([path,loc]);
+                }else{
+                    const loc=this.paths.get(from);
+                    if(loc)affected.push([from,loc]);
+                }
+                for(const [path,loc] of affected){
                     const target=to+path.slice(from.length);
                     await this.client.serialize(loc.item,async()=>{
                         if(loc.path!==path)return;
@@ -667,15 +679,6 @@ export class VaultSession extends Component {
         const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
         const available=()=>!doc.hidden && (win?.navigator.onLine??navigator.onLine);
         const initial=online??available();
-        if(initial&&!this.closed)this.client.connect();
-        await this.client.openKnown();
-        const discovery=await inventoryOutcome;
-        if(!discovery.ok)throw discovery.error;
-        if(!this.joining)await enrollFiles();
-        while(this.buffered?.length)await this.buffered.shift()!();
-        this.buffered=undefined;
-        for(const view of noteEditors(this.app,path=>this.paths.get(path)?.kind==='note'))this.watch(view,view.state.doc);
-        if(this.closed)return;
         const focused=async()=>{
             const ids=new Set<string>();
             // keys() stays lazy unless a deferred tab has an unresolved embed.
@@ -685,9 +688,41 @@ export class VaultSession extends Component {
             }
             await this.client.focusItems(ids);
         };
-        this.registerEvent(workspace.on('file-open',()=>this.event(focused)));
-        this.registerEvent(workspace.on('layout-change',()=>this.event(focused)));
-        this.registerEvent(workspace.on('active-leaf-change',()=>this.event(focused)));
+        const changed=()=>{
+            this.startupEditors?.clear();
+            if(this.buffered || this.closed)return;
+            // Report a new active path immediately. Obsidian can then emit several
+            // notifications for the same tab. Read the final layout once more.
+            const path=workspace.activeEditor?.file?.path;
+            if(this.focusBurst && this.focusBurst.path===path){this.focusBurst.again=true;return}
+            const burst=this.focusBurst={path,again:false};
+            queueMicrotask(()=>{
+                if(this.focusBurst!==burst)return;
+                this.focusBurst=undefined;
+                if(burst.again)this.event(focused);
+            });
+            this.event(focused);
+        };
+        this.registerEvent(workspace.on('file-open',changed));
+        this.registerEvent(workspace.on('layout-change',changed));
+        this.registerEvent(workspace.on('active-leaf-change',changed));
+        this.registerEvent(workspace.on('window-open',changed));
+        this.registerEvent(workspace.on('window-close',changed));
+        const editors=this.startupEditors=new StartupEditors();
+        try{
+            if(initial&&!this.closed)this.client.connect();
+            await this.client.openKnown();
+            const discovery=await inventoryOutcome;
+            if(!discovery.ok)throw discovery.error;
+            if(!this.joining)await enrollFiles();
+        }finally{
+            editors.clear();
+            this.startupEditors=undefined;
+        }
+        while(this.buffered?.length)await this.buffered.shift()!();
+        this.buffered=undefined;
+        for(const view of noteEditors(this.app,path=>this.paths.get(path)?.kind==='note'))this.watch(view,view.state.doc);
+        if(this.closed)return;
         if(win){
             this.registerDomEvent(win,'offline',()=>this.client.disconnect());
             this.registerDomEvent(win,'online',()=>{
@@ -695,6 +730,7 @@ export class VaultSession extends Component {
             });
             this.registerDomEvent(doc,'visibilitychange',()=>{
                 const docs=new Set<Document>([doc]);workspace.iterateAllLeaves(leaf=>docs.add(leaf.view.containerEl.ownerDocument));
+                this.focusBurst=undefined;
                 if([...docs].every(d=>d.hidden)){
                     this.client.disconnect();this.event(()=>this.client.focusItems(new Set()));
                 }else if(win.navigator.onLine){this.client.connect();this.event(()=>this.client.syncPass());this.event(focused)}
@@ -768,6 +804,7 @@ export class VaultSession extends Component {
         return owner;
     }
     readonly extension=ViewPlugin.define(view=>{
+        this.startupEditors?.clear();
         // CM reuses Text.empty when setState opens another empty note.
         this.watch(view,view.state.doc,true);
         return {update:update=>{
@@ -822,6 +859,7 @@ export class VaultSession extends Component {
                 }
             }
         },destroy:()=>{
+            this.startupEditors?.clear();
             const owner=this.documents.get(view),loc=owner?.watch?.location;
             if(owner)owner.watch=undefined;
             if(loc)this.event(()=>this.client.flush(loc.item));
@@ -859,6 +897,8 @@ export class VaultSession extends Component {
         return true;
     }
     async stop(){
+        this.startupEditors?.clear();
+        this.startupEditors=undefined;
         this.closed=true;this.unload();this.client.disconnect();
         await this.client.settled();await Promise.allSettled(this.writes);await this.typing.close();await this.db.close();
     }

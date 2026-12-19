@@ -1,19 +1,73 @@
-import {editorInfoField, MarkdownView, parseLinktext, type App} from 'obsidian';
+import {editorInfoField, MarkdownView, parseLinktext, type App, type WorkspaceLeaf} from 'obsidian';
 import {Transaction} from '@codemirror/state';
 import {EditorView} from '@codemirror/view';
 import {spans} from '../merge/markdown.ts';
 import type {Install} from './files.ts';
 
-function* domEditors(app:App,docs:Set<Document>){
+function* domViews(docs:Set<Document>,frames?:Map<HTMLIFrameElement,Document|null>){
     for(const doc of docs){
-        for(const frame of Array.from(doc.querySelectorAll('iframe,frame'))){
-            const child=(frame as HTMLIFrameElement).contentDocument;
+        for(const frame of Array.from(doc.querySelectorAll<HTMLIFrameElement>('iframe,frame'))){
+            const child=frame.contentDocument;
+            frames?.set(frame,child);
             if(child)docs.add(child);
         }
         for(const el of Array.from(doc.querySelectorAll<HTMLElement>('.cm-editor'))){
-            const view=EditorView.findFromDOM(el),info=view?.state.field(editorInfoField,false);
-            if(view && info?.app===app && info.file?.path)yield {view,path:info.file.path};
+            const view=EditorView.findFromDOM(el);
+            if(view)yield view;
         }
+    }
+}
+
+function* domEditors(app:App,docs:Set<Document>){
+    for(const view of domViews(docs)){
+        const info=view.state.field(editorInfoField,false);
+        if(info?.app===app && info.file?.path)yield {view,path:info.file.path};
+    }
+}
+
+// During mapping, cache only the places where an editor could be. File getters,
+// modes, visibility and text can all change independently of workspace events.
+// A possible match still takes the ordinary full scan, including split views.
+export class StartupEditors {
+    private leaves:WorkspaceLeaf[]=[];
+    private views:EditorView[]=[];
+    private frames=new Map<HTMLIFrameElement,Document|null>();
+    private docs=new Set<Document>();
+    private observer?:MutationObserver;
+
+    clear(){
+        this.observer?.disconnect();
+        this.observer=undefined;
+        this.leaves=[];
+        this.views=[];
+        this.frames.clear();
+        this.docs.clear();
+    }
+
+    private changed(){
+        // A sample can run before the observer callback, or after a frame navigates
+        // without replacing its element in the parent document.
+        if(this.observer?.takeRecords().length)return true;
+        for(const [frame,doc] of this.frames)if(frame.contentDocument!==doc)return true;
+        return this.leaves.some(leaf=>!this.docs.has(leaf.view.containerEl.ownerDocument));
+    }
+
+    mayHave(app:App,path:string){
+        const ws=app.workspace;
+        if(typeof MutationObserver==='undefined' || ws.activeEditor?.file?.path===path)return true;
+        if(!this.observer || !this.docs.has(ws.rootSplit.doc) || this.changed()){
+            this.clear();
+            this.docs.add(ws.rootSplit.doc);
+            ws.iterateAllLeaves(leaf=>{
+                this.leaves.push(leaf);
+                this.docs.add(leaf.view.containerEl.ownerDocument);
+            });
+            this.views=Array.from(domViews(this.docs,this.frames));
+            this.observer=new MutationObserver(()=>this.clear());
+            for(const doc of this.docs)this.observer.observe(doc,{subtree:true,childList:true,attributeFilter:['class']});
+        }
+        return this.leaves.some(({view})=>view instanceof MarkdownView && view.file?.path===path) ||
+            this.views.some(view=>view.state.field(editorInfoField,false)?.file?.path===path);
     }
 }
 
