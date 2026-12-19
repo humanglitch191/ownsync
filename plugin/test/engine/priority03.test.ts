@@ -234,3 +234,93 @@ for(const failure of ['refused','transient'] as const)test('priority '+failure+'
         assert.equal(new Set(calls).size,1);
     }finally{bulk.release();await db.close()}
 });
+
+test('a failed first V1 checkpoint leaves later legacy edits recoverable in ordinary reconciliation',async t=>{
+    const name=crypto.randomUUID(),count=140,pending=count-2;
+    await legacy(name,count);
+    const old=await new Promise<IDBDatabase>((resolve,reject)=>{
+        const req=indexedDB.open(name,1);
+        req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+    });
+    const tx=old.transaction('kv','readwrite');
+    tx.objectStore('kv').put({...note(pending),mine:'unsent',disk:'unsent',dirty:true},key(pending));
+    await new Promise<void>((resolve,reject)=>{tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error)});
+    old.close();
+    const {db,v,reads,puts,problems}=host(name,new Map([[pending+'.md','unsent']]));
+    const proto=IDBObjectStore.prototype,put=proto.put;
+    let aborts=0;
+    t.mock.method(proto,'put',function(this:IDBObjectStore,...args:Parameters<typeof put>){
+        const result=put.apply(this,args);
+        if(this.name==='itemClaims' && args[1]==='through'){aborts++;this.transaction.abort()}
+        return result;
+    });
+    try{
+        const opening=v.openKnown((count-1)+'.md');
+        const pass=t.mock.method(v,'syncPass');
+        v['changeStatus']('synced');
+        await opening;await pass.mock.calls[0]!.result;await v.settled();
+        assert.equal(aborts,1);
+        assert.equal(reads[0],(count-1)+'.md');
+        assert.equal(new Set(reads).size,count);
+        assert.deepEqual(puts.map(p=>p.item),[id(pending)]);
+        assert.deepEqual(problems,[]);
+    }finally{await db.close()}
+});
+
+test('restart with an incomplete index publishes the active and hinted edits before either bulk scan',async t=>{
+    const name=crypto.randomUUID(),count=140,active=count-1,pending=count-2;
+    await legacy(name,count);
+    const interrupted=new ClientDatabase(name);
+    try{
+        assert.equal(await interrupted.uniquePathKey(id(0),active+'.md','active'),key(active));
+        await interrupted.indexNextPage();
+        await interrupted.update(key(pending),()=>({put:{...note(pending),mine:'queued',disk:'queued',dirty:true},result:null}));
+    }finally{await interrupted.close()}
+    const {db,v,reads,puts,problems}=host(name,new Map([[active+'.md','outside'],[pending+'.md','queued']]));
+    const bulk=gate(),pair=gate(),keys=db.keys.bind(db),send=v.connection.send.bind(v.connection);
+    db.keys=async(p,limit,after)=>{
+        if(p===prefix)await bulk.wait;
+        return keys(p,limit,after);
+    };
+    v.connection.send=frame=>{
+        const sent=send(frame);
+        if(puts.length===2)pair.release();
+        return sent;
+    };
+    const opening=v.openKnown(active+'.md'),pass=t.mock.method(v,'syncPass');
+    v['changeStatus']('synced');
+    try{
+        await beforeBulk(pair.wait);
+        assert.deepEqual(reads,[active+'.md',pending+'.md']);
+        assert.deepEqual(puts.map(p=>p.item),[id(active),id(pending)]);
+    }finally{
+        bulk.release();await opening;await pass.mock.calls[0]!.result;await v.settled();await db.close();
+    }
+    assert.deepEqual(problems,[]);
+});
+
+test('V1 reconciliation stays within the settled-note transaction budget',async t=>{
+    const name=crypto.randomUUID(),count=320;
+    await legacy(name,count);
+    const {v,db,reads,problems}=host(name,new Map());
+    try{
+        const proto=IDBDatabase.prototype,transaction=proto.transaction;
+        let all=0,writes=0;
+        const written=new WeakSet<IDBTransaction>();
+        t.mock.method(proto,'transaction',function(this:IDBDatabase,...args:Parameters<typeof transaction>){
+            all++;
+            return transaction.apply(this,args);
+        });
+        const put=IDBObjectStore.prototype.put;
+        t.mock.method(IDBObjectStore.prototype,'put',function(this:IDBObjectStore,...args:Parameters<typeof put>){
+            if(!written.has(this.transaction)){written.add(this.transaction);writes++}
+            return put.apply(this,args);
+        });
+        await v.openKnown();
+        assert.equal(reads.length,count);
+        assert.deepEqual(problems,[]);
+        t.diagnostic(count+' settled V1 items, '+all+' transactions, '+writes+' wrote');
+        assert.ok(all<=count/4);
+        assert.ok(writes<=count/8);
+    }finally{await db.close()}
+});

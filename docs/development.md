@@ -11,7 +11,9 @@ In `plugin/`, `npm run dev` watches the sources. A production `npm run build` re
 
 ## Testing a 0.3 upgrade
 
-Use a disposable profile for upgrade tests. Opening a device replica upgrades its local IndexedDB schema from version 1 to version 2 to index paths and pending work. The vault identity and typing copies use separate databases. An older client that explicitly opens version 1 gets a `VersionError` on the upgraded replica. Keep the upgraded client available to recover pending local work. Never clear the database to silence a version error.
+Use a disposable profile for upgrade tests. The device replica opens at IndexedDB version 3. Fresh replicas and existing version 2 replicas use native indexes on the item rows. Version 1 replicas start with an empty index in a separate store. Startup fills it in pages and records progress in the same transactions. Until indexing finishes, a lookup must also check unindexed rows for competing path claims. A first launch on a large replica can still take longer than a relaunch.
+
+Test both upgrade paths. Stop during mapping, reopen the active note, and check its identity, pending edits and any competing claims. Older builds that request version 1 or 2 receive a `VersionError` on an upgraded replica. Keep the upgraded client available to recover pending local work. Never clear the database to silence a version error. The vault identity and typing copies use separate databases.
 
 ## Experimental builds for 0.3
 

@@ -21,11 +21,73 @@ interface Joined {
 // Index authoritative fields so pre-upgrade rows also participate in collision checks.
 const claimFields = ['base.path', 'previousPath', 'placement.path', 'intent.base.path'];
 
+// Only V1 replicas use this compact projection. A subsequent write always
+// projects the item in the same transaction, including writes behind a checkpoint.
+const side = 'itemClaims';
+const itemEnd = 'item/\uffff';
+
+interface ClaimRow {
+    base?: {vault?: string; path?: string};
+    previousPath?: string;
+    placement?: {path?: string};
+    intent?: {base?: {path?: string}};
+    dirty?: boolean;
+    attempts?: unknown[];
+    replacement?: unknown;
+    pendingVault?: string;
+}
+
+function paths(row: ClaimRow | undefined) {
+    return [row?.base?.path, row?.previousPath, row?.placement?.path, row?.intent?.base?.path];
+}
+
+// Each entry starts empty. A string identifies the sole witnessed key, and
+// null records two distinct claimants. Keep no row contents between callbacks.
+type Witnesses = Map<string, string | null | undefined>;
+type LookupMode = 'lookup' | 'active' | 'pending';
+
+function scanClaims(kv: IDBObjectStore, through: string | undefined, vault: string, wanted: Witnesses, finish?: () => void) {
+    const scan = kv.openCursor(IDBKeyRange.bound(through ?? 'item/', itemEnd, through !== undefined));
+    scan.onsuccess = () => {
+        const cursor = scan.result;
+        if (!cursor) { finish?.(); return; }
+        const row = cursor.value as ClaimRow | undefined;
+        if (row?.base?.vault === vault) {
+            const key = String(cursor.key);
+            for (const path of paths(row)) {
+                if (path === undefined || !wanted.has(path)) continue;
+                const old = wanted.get(path);
+                wanted.set(path, old === undefined || old === key ? key : null);
+            }
+        }
+        cursor.continue();
+    };
+}
+
+function pending(row: ClaimRow) {
+    return row.dirty || row.attempts?.length || row.placement || row.intent || row.replacement;
+}
+
+function project(store: IDBObjectStore, key: string, row: ClaimRow | undefined) {
+    const vault = row?.base?.vault;
+    const claims = paths(row).filter((p): p is string => typeof p === 'string').map(path => [vault, path]);
+    store.put({claims, pendingVault: row && pending(row) ? vault : undefined}, key);
+}
+
+function writeScope(db: IDBDatabase, items: boolean) {
+    return items && db.objectStoreNames.contains(side) ? ['kv', side] : ['kv'];
+}
+
+function removeRow(kv: IDBObjectStore, key: string) {
+    kv.delete(key);
+    if (key.startsWith('item/') && kv.transaction.objectStoreNames.contains(side))
+        kv.transaction.objectStore(side).delete(key);
+}
+
 function putRow(kv: IDBObjectStore, key: string, value: unknown) {
     if (key.startsWith('item/') && value && typeof value === 'object') {
-        const row = value as {base?: {vault?: string}; dirty?: boolean; attempts?: unknown[];
-            placement?: unknown; intent?: unknown; replacement?: unknown; pendingVault?: string};
-        if (row.dirty || row.attempts?.length || row.placement || row.intent || row.replacement)
+        const row = value as ClaimRow;
+        if (pending(row))
             value = {...row, pendingVault: row.base?.vault};
         else if ('pendingVault' in row) {
             const {pendingVault, ...rest} = row;
@@ -33,6 +95,8 @@ function putRow(kv: IDBObjectStore, key: string, value: unknown) {
         }
     }
     kv.put(value, key);
+    if (key.startsWith('item/') && kv.transaction.objectStoreNames.contains(side))
+        project(kv.transaction.objectStore(side), key, value as ClaimRow | undefined);
 }
 
 /** Each callback runs inside the get success event of one strict read/write
@@ -43,9 +107,16 @@ export class ClientDatabase {
 
     constructor(name: string, factory: IDBFactory = indexedDB) {
         this.connection = new Promise((resolve, reject) => {
-            const request = factory.open(name, 2);
+            const request = factory.open(name, 3);
             request.onupgradeneeded = event => {
-                const kv = event.oldVersion ? request.transaction!.objectStore('kv') : request.result.createObjectStore('kv');
+                if (event.oldVersion === 2) return; // Already fully indexed.
+                if (event.oldVersion === 1) {
+                    const store = request.result.createObjectStore(side);
+                    store.createIndex('claims', 'claims', {multiEntry: true});
+                    store.createIndex('pendingVault', 'pendingVault');
+                    return;
+                }
+                const kv = request.result.createObjectStore('kv');
                 for (const field of claimFields) kv.createIndex(field, ['base.vault', field]);
                 kv.createIndex('pendingVault', 'pendingVault');
             };
@@ -63,7 +134,7 @@ export class ClientDatabase {
     }): Promise<R> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {
-            const tx = db.transaction('kv', 'readwrite', {durability: 'strict'});
+            const tx = db.transaction(writeScope(db, key.startsWith('item/')), 'readwrite', {durability: 'strict'});
             const kv = tx.objectStore('kv');
             let result: R, failure: unknown;
             tx.onabort = () => reject(abortError(tx, failure));
@@ -73,7 +144,7 @@ export class ClientDatabase {
                 try {
                     const next = change(request.result);
                     result = next.result;
-                    if (next.remove) kv.delete(key);
+                    if (next.remove) removeRow(kv, key);
                     else if ('put' in next) putRow(kv, key, next.put);
                 } catch (err) {
                     failure = err;
@@ -87,13 +158,13 @@ export class ClientDatabase {
     async removeIf<T>(key:string,related:string[],allowed:(row:T|undefined)=>boolean):Promise<boolean>{
         const db=await this.connection;
         return new Promise((resolve,reject)=>{
-            const tx=db.transaction('kv','readwrite',{durability:'strict'}),kv=tx.objectStore('kv');
+            const tx=db.transaction(writeScope(db,related.some(k=>k.startsWith('item/'))),'readwrite',{durability:'strict'}),kv=tx.objectStore('kv');
             const request=readRow<T>(kv,key);
             let removed=false,failure:unknown;
             request.onsuccess=()=>{
                 try{
                     if(!allowed(request.result))return;
-                    for(const k of related)kv.delete(k);
+                    for(const k of related)removeRow(kv,k);
                     removed=true;
                 }catch(e){failure=e;tx.abort()}
             };
@@ -143,8 +214,9 @@ export class ClientDatabase {
         });
     }
 
-    async uniquePathKey(vault: string, path: string): Promise<string | undefined> {
+    async uniquePathKey(vault: string, path: string, mode: LookupMode = 'lookup'): Promise<string | undefined> {
         const db = await this.connection;
+        if (db.objectStoreNames.contains(side)) return this.progressiveLookup(db, vault, path, mode);
         return new Promise((resolve, reject) => {
             const tx = db.transaction('kv'), kv = tx.objectStore('kv');
             const reads = claimFields.map(field => kv.index(field).getAllKeys([vault, path], 2));
@@ -157,11 +229,135 @@ export class ClientDatabase {
         });
     }
 
-    async pendingItemKeys(vault: string, limit: number): Promise<string[]> {
+    private pendingProofs?: {vault: string; paths: Witnesses};
+
+    private async progressiveLookup(db: IDBDatabase, vault: string, path: string, mode: LookupMode) {
+        // Unindexed rows only disappear or become indexed. Once we have scanned
+        // the suffix, this is the only legacy key that could still claim this
+        // path. Recheck it and all indexed claims in one snapshot on reuse.
+        type Proof = {vault: string; path: string; key?: string};
+        let witness: Proof | undefined;
+        const result = await new Promise<string | undefined>((resolve, reject) => {
+            const tx = db.transaction(['kv', side]), kv = tx.objectStore('kv'), store = tx.objectStore(side);
+            const indexed = store.index('claims').getAllKeys([vault, path], 2);
+            const progress = readRow<string>(store, 'through');
+            const proof = readRow<Proof>(store, 'lastPath');
+            let legacy: string | undefined, ambiguous = false;
+            const claims = (row: ClaimRow | undefined) => row?.base?.vault === vault && paths(row).includes(path);
+            proof.onsuccess = () => {
+                if (indexed.result.length > 1 || progress.result === itemEnd) return;
+                const saved = proof.result;
+                if (saved?.vault === vault && saved.path === path) legacy = saved.key;
+                else if (mode === 'pending') {
+                    const batch = this.pendingProofs;
+                    if (batch?.vault !== vault || !batch.paths.has(path) || batch.paths.get(path) === null) {
+                        ambiguous = true;
+                        return;
+                    }
+                    legacy = batch.paths.get(path) ?? undefined;
+                } else {
+                    const wanted: Witnesses = new Map([[path, undefined]]);
+                    scanClaims(kv, progress.result, vault, wanted, () => {
+                        const key = wanted.get(path);
+                        ambiguous = key === null;
+                        legacy = key ?? undefined;
+                        if (!ambiguous && mode === 'active') witness = {vault, path, key: legacy};
+                    });
+                    return;
+                }
+                if (legacy) {
+                    const candidate = readRow<ClaimRow>(kv, legacy);
+                    candidate.onsuccess = () => { if (!claims(candidate.result)) legacy = undefined; };
+                }
+            };
+            tx.onabort = () => reject(abortError(tx));
+            tx.oncomplete = () => {
+                const matches = new Set(indexed.result);
+                if (legacy) matches.add(legacy);
+                resolve(!ambiguous && matches.size === 1 ? String([...matches][0]) : undefined);
+            };
+        });
+        if (witness) {
+            // Keep only the last active path. A crash here just costs a rescan.
+            await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction(side, 'readwrite');
+                tx.objectStore(side).put(witness, 'lastPath');
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(abortError(tx));
+            });
+        }
+        return result;
+    }
+
+    private indexedAll = false;
+
+    /** One checkpoint per mapping page. Opening writes usually already cover
+     * these keys. Repair holes from authoritative rows under the write lock. */
+    async indexNextPage() {
         const db = await this.connection;
+        if (this.indexedAll || !db.objectStoreNames.contains(side)) return;
+        const count = 128;
+        this.indexedAll = await new Promise<boolean>((resolve, reject) => {
+            const tx = db.transaction(['kv', side], 'readwrite'), kv = tx.objectStore('kv'), store = tx.objectStore(side);
+            let complete = false;
+            const through = readRow<string>(store, 'through');
+            through.onsuccess = () => {
+                if (through.result === itemEnd) { complete = true; return; }
+                const range = IDBKeyRange.bound(through.result ?? 'item/', itemEnd, !!through.result);
+                const keys = kv.getAllKeys(range, count), indexed = store.getAllKeys(range, count);
+                indexed.onsuccess = () => {
+                    const covered = new Set(indexed.result);
+                    const missing = keys.result.filter(key => !covered.has(key));
+                    const repair = (n: number) => {
+                        const key = missing[n];
+                        if (key === undefined) {
+                            complete = keys.result.length < count;
+                            store.put(complete ? itemEnd : keys.result[count-1], 'through');
+                            return;
+                        }
+                        const row = readRow<ClaimRow>(kv, String(key));
+                        row.onsuccess = () => { project(store, String(key), row.result); repair(n+1); };
+                    };
+                    repair(0);
+                };
+            };
+            tx.oncomplete = () => resolve(complete);
+            tx.onabort = () => reject(abortError(tx));
+        });
+    }
+
+    async pendingItemKeys(vault: string, limit: number, priority?: {active?: string}): Promise<string[]> {
+        if (!(limit >= 1)) return [];
+        const db = await this.connection;
+        if (priority && db.objectStoreNames.contains(side)) {
+            // Recheck every candidate under its item chain later. One suffix scan
+            // establishes the possible unindexed owners for the entire batch.
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(['kv', side]), store = tx.objectStore(side);
+                const index = store.index('pendingVault'), count = Math.min(8, limit);
+                const through = readRow<string>(store, 'through');
+                const keys = index.getAllKeys(vault, count);
+                const rows = index.getAll(vault, count) as IDBRequest<{claims: [string, string][]}[]>;
+                const wanted: Witnesses = new Map();
+                rows.onsuccess = () => {
+                    if (through.result === itemEnd) return;
+                    for (const [i, row] of rows.result.entries()) {
+                        const path = row.claims[0]?.[1];
+                        if (path !== undefined && keys.result[i] !== priority.active) wanted.set(path, undefined);
+                    }
+                    if (wanted.size) scanClaims(tx.objectStore('kv'), through.result, vault, wanted);
+                };
+                tx.onabort = () => reject(abortError(tx));
+                tx.oncomplete = () => {
+                    this.pendingProofs = {vault, paths: wanted};
+                    resolve(keys.result.map(String));
+                };
+            });
+        }
         return new Promise((resolve, reject) => {
-            const tx = db.transaction('kv');
-            const read = tx.objectStore('kv').index('pendingVault').getAllKeys(vault, limit);
+            const store = db.objectStoreNames.contains(side) ? side : 'kv';
+            const tx = db.transaction(store);
+            const read = tx.objectStore(store).index('pendingVault').getAllKeys(vault, limit);
             tx.onabort = () => reject(abortError(tx));
             tx.oncomplete = () => resolve(read.result.map(String));
         });
@@ -258,7 +454,7 @@ export class ClientDatabase {
     private async commitTogether(group: Joined[], ready: Joined[]): Promise<void> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {
-            const tx = db.transaction('kv', 'readwrite', {durability: 'strict'}), kv = tx.objectStore('kv');
+            const tx = db.transaction(writeScope(db, true), 'readwrite', {durability: 'strict'}), kv = tx.objectStore('kv');
             const settle: (() => void)[] = [];
             const read = (joined: Joined) => {
                 const request = readRow<unknown>(kv, joined.key);
@@ -271,13 +467,15 @@ export class ClientDatabase {
                         group.push(...arrived);
                         for (const sibling of arrived) read(sibling);
                     }
-                    // A throw here or in put() precedes any write for this key.
+                    let next: ReturnType<Joined["change"]>;
                     try {
-                        const next = joined.change(request.result);
-                        if (next.remove) kv.delete(joined.key);
+                        next = joined.change(request.result);
+                    } catch (error) { settle.push(() => joined.reject(error)); return; }
+                    try {
+                        if (next.remove) removeRow(kv, joined.key);
                         else if ('put' in next) putRow(kv, joined.key, next.put);
                         settle.push(() => joined.resolve(next.result));
-                    } catch (error) { settle.push(() => joined.reject(error)); }
+                    } catch { tx.abort(); } // Retry separately, including any partially queued pair of writes.
                 };
             };
             tx.onabort = () => reject(abortError(tx));

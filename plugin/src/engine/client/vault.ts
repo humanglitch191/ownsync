@@ -392,7 +392,7 @@ export class VaultClient {
         const progress=this.mapping=new StartupProgress();
         try{
             if(activePath){
-                this.activeOpening=this.db.uniquePathKey(this.codec.vault,activePath)
+                this.activeOpening=this.db.uniquePathKey(this.codec.vault,activePath,'active')
                     .then(key=>key && this.openPriority(key,activePath)).catch(()=>undefined);
                 await this.activeOpening;
             }
@@ -413,7 +413,7 @@ export class VaultClient {
                 !b.path || row.intent || row.placement || row.replacement || row.pins.length ||
                 row.attempts?.some(a=>a.put.path!==b.path || a.put.deleted) ||
                 (activePath!==undefined ? b.path!==activePath : !row.dirty && !row.attempts?.length))return;
-            if(await this.db.uniquePathKey(this.codec.vault,b.path)!==key)return;
+            if(await this.db.uniquePathKey(this.codec.vault,b.path,activePath===undefined?'pending':'lookup')!==key)return;
             const siblings=await this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+',',2);
             if(siblings.length!==1 || siblings[0]!==key)return;
             checkPath(b.path);
@@ -459,7 +459,7 @@ export class VaultClient {
             });
         };
         const prefix='item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',';
-        let after:string|undefined;
+        let after:string|undefined,indexing=true;
         while(true){
             const keys=await this.db.keys(prefix,SCAN_ROWS,after);
             for(let at=0;at<keys.length;){
@@ -477,6 +477,9 @@ export class VaultClient {
                 at+=rows.length;
                 progress.advance(keys[at-1]!);
             }
+            // A failed optional checkpoint leaves the suffix authoritative. Let
+            // ordinary reconciliation finish, and retry the index on relaunch.
+            if(indexing)await this.db.indexNextPage().catch(()=>{indexing=false});
             if(keys.length<SCAN_ROWS)break;
             after=keys[keys.length-1];
         }
@@ -691,7 +694,7 @@ export class VaultClient {
             if(active)await priority(active);
             // Bound speculative work. The full pass below also handles old rows,
             // stale hints, complicated placements and additional pending items.
-            const hints=await this.db.pendingItemKeys(this.codec.vault,8).catch(()=>[]);
+            const hints=await this.db.pendingItemKeys(this.codec.vault,8,{active}).catch(()=>[]);
             for(const key of hints){
                 if(key!==active && await this.openPriority(key).catch(()=>undefined))await priority(key);
             }
