@@ -140,7 +140,9 @@ button.ownsync-avatar:focus-visible { box-shadow: none; outline: 2px solid var(-
 .ownsync-shown { white-space: pre-wrap; overflow-wrap: anywhere; }
 .ownsync-side { margin: var(--size-4-2) var(--size-4-3); }
 
-.setting-item-control.ownsync-resolve-actions { flex-wrap: wrap; }
+.setting-item-control.ownsync-resolve-actions,
+.setting-item-control.ownsync-status-actions { flex-wrap: wrap; }
+.is-phone .ownsync-status-actions button.mod-cta { flex-basis: 100%; }
 /* The banner sits above the note: same width as the text, each part a card, each side a scrolling box. */
 .ownsync-resolve { padding: var(--view-top-spacing-markdown, 0) var(--size-4-4) 0; max-width: calc(var(--file-line-width, 700px) + 2 * var(--size-4-4)); margin: var(--size-4-2) auto 0; }
 .ownsync-resolve-part { margin-top: var(--size-4-3); padding: var(--size-4-3) var(--size-4-4); border: 1px solid var(--background-modifier-border); border-radius: var(--radius-m); background: var(--background-primary-alt); }

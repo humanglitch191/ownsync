@@ -104,20 +104,25 @@ export class SessionScreens {
             return new ListModal(this.app,new Flow(gone(),say),tabs);
         });
     }
-    openTyping(){
+    openTyping(changed?:()=>void){
         const s=this.session,seen=new WeakMap<Unsaved,TypingReview>();
         this.modal('typing',()=>{
             const list=unsavedList({offers:()=>[],restore:async row=>{
-                const v=seen.get(row);return this.current()&&v&&await s.restoreTyping(v)?'done':'changed';
+                const v=seen.get(row);
+                if(!this.current()||!v||!await s.restoreTyping(v))return 'changed';
+                changed?.();return 'done';
             },discard:async row=>{
-                const v=seen.get(row);if(!this.current()||!v)return 'changed';await s.discardTyping(v.offer);return 'done';
+                const v=seen.get(row);if(!this.current()||!v)return 'changed';await s.discardTyping(v.offer);
+                changed?.();return 'done';
             }});
             list.load=async()=>{
                 const rows:Unsaved[]=[];
                 for(const v of await s.typingOffers()){
-                    const path=v.path;
+                    const path=v.offer.damaged?null:v.path;
                     const {offer}=v,preview=offer.damaged?.text??offer.missing.map(m=>(m.removed?'Remove: '+m.removed+'\n':'')+'Insert: '+m.inserted).join('\n');
-                    const row={session:String(offer.session),change:offer.change??0,name:path||'Damaged typing copy',path:path||null,saved:'On this device',text:preview,damaged:!!offer.damaged};
+                    const unverified=offer.damaged?.unverified;
+                    const name=unverified?'Typing copy from an unknown note':path||'Damaged typing copy';
+                    const row={session:String(offer.session),change:offer.change??0,name,path:path||null,saved:'On this device',text:preview,damaged:!!offer.damaged,unverified};
                     rows.push(row);seen.set(row,v);
                 }
                 return rows;

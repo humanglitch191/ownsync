@@ -1,17 +1,23 @@
 import {ChangeSet, Text, Transaction} from '@codemirror/state';
 import {markdownStrategy, spans} from '../merge/markdown.ts';
 
-interface Draft {session:string;item:string;incarnation:string;text:string;change:number}
+// Only TypingCopy, fed by the host's verified editor binding, marks the source.
+// Older builds could pair a valid note identity and base with another editor's text.
+const editorSource='verified-editor-v1';
+interface Draft {session:string;item:string;incarnation:string;text:string;change:number;source?:typeof editorSource}
 const survivingText=(draft:unknown)=>typeof draft==='string'?draft:
     draft&&typeof draft==='object'&&'text' in draft&&typeof draft.text==='string'?draft.text:undefined;
 const draftFields=(draft:unknown)=>draft!==null&&typeof draft==='object'?draft as Partial<Record<keyof Draft,unknown>>:undefined;
 const counter=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)?value:undefined;
 export type Missing = {start:number;removed:string;inserted:string};
-type Offer = {session:IDBValidKey;item?:string;incarnation?:string;change?:number;missing:Missing[];damaged?:{text?:string}};
+type Offer = {session:IDBValidKey;item?:string;incarnation?:string;change?:number;missing:Missing[];damaged?:{text?:string;unverified?:true}};
 
-// Only give recovery a version the person can open. Read its actual content
-// through the same opener used by recovery UI; an expired reference returns undefined.
+// The first entry is the current note. History can cover verified edits only.
+// Read through the recovery UI's opener. An expired reference returns undefined.
 interface RecoveryVersion {open():Promise<string|undefined>}
+async function openVersion(version:RecoveryVersion){
+    try{return await version.open()}catch{return undefined}
+}
 
 // Two rows per editor session. Base and draft change atomically, while the
 // unchanged reference consumes no writes on subsequent keystrokes.
@@ -68,26 +74,46 @@ export class TypingStore {
     }
     async savedCopies(){
         return (await this.rows()).flatMap(({draft,base})=>{
-            const text=survivingText(draft),item=draftFields(draft)?.item;
+            const text=survivingText(draft),fields=draftFields(draft);
+            const item=fields?.source===editorSource?fields.item:undefined;
             return text!==undefined && text!==base?[{item:typeof item==='string'?item:undefined,text}]:[];
         });
     }
     async offers(versions:(item:string,incarnation:string)=>Promise<readonly RecoveryVersion[]>):Promise<Offer[]>{
         const rows=await this.rows(), offers:Offer[]=[];
+        // VaultSession retains one reviewed screen per note. All drafts for that
+        // note must compare against the same screen, including copy-only rows.
+        const reviewed=new Map<string,readonly RecoveryVersion[]>();
         for(const {key,base,draft:raw} of rows){
-            const draft=draftFields(raw), item=draft?.item, incarnation=draft?.incarnation;
-            const offer:Offer={session:key,item:typeof item==='string'?item:undefined,incarnation:typeof incarnation==='string'?incarnation:undefined,change:counter(draft?.change),missing:[]};
+            const draft=draftFields(raw);
+            const offer:Offer={session:key,change:counter(draft?.change),missing:[]};
             if(!draft||key!==draft.session||typeof base!=='string'||typeof draft.text!=='string'||
                 typeof draft.item!=='string'||typeof draft.incarnation!=='string'||!Number.isSafeInteger(draft.change)){
                 offers.push({...offer,damaged:{text:survivingText(raw)}});continue;
             }
-            if(draft.text===base){await this.discard(offer);continue}
             const text=draft.text;
+            if(text===base){await this.discard({...offer,damaged:{text}});continue}
+            const id=JSON.stringify([draft.item,draft.incarnation]);
+            let sources=reviewed.get(id);
+            if(!sources){
+                const [current,...history]=await versions(draft.item,draft.incarnation).catch(()=>[]);
+                const value=current?await openVersion(current):undefined;
+                sources=[{open:async()=>value},...history];
+                reviewed.set(id,sources);
+            }
+            if(draft.source!==editorSource){
+                // Exact equality suppresses a notice, never deletes the copy. A
+                // merge or a history match cannot establish where it belongs.
+                if(await sources[0]!.open()!==text)offers.push({...offer,damaged:{text,unverified:true}});
+                continue;
+            }
+            offer.item=draft.item;
+            offer.incarnation=draft.incarnation;
             const diff=(value:string)=>spans(value,markdownStrategy(base,text,value).value)
                 .map(s=>({start:s.start,removed:value.slice(s.start,s.end),inserted:s.text}));
             let first:Missing[]|undefined,covered=false;
-            for(const version of await versions(draft.item,draft.incarnation).catch(()=>[])){
-                let value;try{value=await version.open()}catch{continue}
+            for(const version of sources){
+                const value=await openVersion(version);
                 if(typeof value!=='string')continue;
                 const missing=diff(value);
                 if(!missing.length){covered=true;break}
@@ -102,7 +128,7 @@ export class TypingStore {
         return this.update((bases,drafts)=>{
             const row=drafts.get(offer.session);
             row.onsuccess=()=>{const draft:unknown=row.result;if(counter(draftFields(draft)?.change)===offer.change&&
-                (offer.damaged?survivingText(draft)===offer.damaged.text:Number.isSafeInteger(offer.change))){
+                (offer.damaged?survivingText(draft)===offer.damaged.text:Number.isSafeInteger(offer.change)&&draftFields(draft)?.source===editorSource)){
                 drafts.delete(offer.session);bases.delete(offer.session);
             }};
         });
@@ -117,7 +143,7 @@ export class TypingCopy {
     private stored?:Text;
     private pending?:{base:Text;doc:Text;change:number};
     private writing?:Promise<void>;
-    constructor(private store:Pick<TypingStore,'write'>,private item:string,private incarnation:string){}
+    constructor(private store:Pick<TypingStore,'write'>,private item:string,private incarnation:string,private verified=true){}
     // An editor can already be dirty when the host starts watching it. The
     // host supplies its known reference and takes both samples before it yields.
     attach(reference:Text,live:Text):Promise<void>{
@@ -152,7 +178,7 @@ export class TypingCopy {
                 try{
                     const text=p.doc.toString();
                     const base=p.doc.eq(p.base)?text:this.stored?.eq(p.base)?undefined:p.base.toString();
-                    await this.store.write({item:this.item,incarnation:this.incarnation,session:this.session,change:p.change,text},base,()=>p.base.toString());
+                    await this.store.write({source:this.verified?editorSource:undefined,item:this.item,incarnation:this.incarnation,session:this.session,change:p.change,text},base,()=>p.base.toString());
                     this.stored=p.base;
                 }catch(e){if(!this.pending)throw e}
             }

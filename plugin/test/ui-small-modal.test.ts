@@ -117,3 +117,38 @@ test("destructive actions use the warning style on 1.11.4 and destructive CTA on
 		["mod-warning"], ["mod-destructive", "mod-cta"],
 	]);
 });
+
+test("Unsaved typing keeps the full unverified copy without offering either Restore action", async () => {
+	const { SessionScreens } = jiti("../src/ui/sessionScreens.ts") as typeof import("../src/ui/sessionScreens");
+	const text = "Shared line from desktop and Android\n<raw> 📝";
+	const offer = { session: "old", change: 1, damaged: { text, unverified: true }, missing: [] };
+	const discarded: unknown[] = [];
+	const session = {
+		typingOffers: async () => discarded.length ? [] : [{ offer, path: "Renamed.md" }],
+		discardTyping: async (row: unknown) => { discarded.push(row); },
+	};
+	const screens = new SessionScreens({} as never, session as never, () => true, () => false);
+	let refreshes = 0;
+	screens.openTyping(() => { refreshes++; });
+	await tick();
+	const content = screens["modals"].get("typing")!.contentEl as unknown as FakeElType;
+	const buttons = () => content.all().filter(e => e.tag === "button");
+	assert.deepEqual(buttons().map(b => b.text), ["Discard"]);
+	assert.ok(content.all().every(e => !e.text.includes("Renamed.md")));
+	assert.ok(content.all().some(e => e.text.includes("Copy the text you need into a new note")));
+	const details = content.all().find(e => e.tag === "details")!;
+	details.open = true;
+	details.ontoggle!();
+	await tick();
+	assert.equal(content.all().find(e => e.tag === "textarea")?.value, text);
+	assert.deepEqual(buttons().map(b => b.text), ["Discard", "Select text"]);
+	buttons()[0]!.onclick!();
+	assert.deepEqual(discarded, []);
+	assert.equal(refreshes, 0);
+	assert.deepEqual(buttons().map(b => b.text), ["Cancel", "Discard"]);
+	buttons()[1]!.onclick!();
+	await tick();
+	assert.deepEqual(discarded, [offer]);
+	assert.equal(refreshes, 1);
+	screens.close();
+});

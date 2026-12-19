@@ -285,7 +285,7 @@ export default class OwnsyncPlugin extends Plugin {
     openSnapshotsModal(){return this.screens?this.screens.recovery('snapshots'):say('Set up Ownsync to view vault snapshots.')}
     private openList(name:string){
         if(name==='missingFiles')this.screens?.openMissing();
-        else if(name==='unsavedOffers')this.screens?.openTyping();
+        else if(name==='unsavedOffers')this.screens?.openTyping(()=>this.refreshStatus());
         else if(name==='clashes')this.screens?.openClashes();
     }
     private localHistory?:Modal;

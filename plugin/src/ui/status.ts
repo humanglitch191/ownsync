@@ -434,6 +434,7 @@ export class StatusModal extends FlowModal<StatusFlow> {
 		emptyBody(bodyEl, () => {
 			const head = new Setting(bodyEl)
 				.setDesc(summary.explanation + (summary.actionHint ? " " + summary.actionHint : ""));
+			head.controlEl.addClass("ownsync-status-actions");
 			setIcon(head.nameEl.createSpan(), summary.icon);
 			head.nameEl.createSpan({ text: " " + summary.headline });
 			if (summary.canRetry) {

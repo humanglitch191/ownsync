@@ -141,6 +141,8 @@ test("StatusModal and status bar: one action at a time, Download, Try now, Show 
 	const firstHeadName = content.all().find(e => e.classes.includes("setting-item-name"))!;
 	assert.equal(firstHeadName.children[0]!.attrs["data-icon"], "wifi-off");
 	assert.equal(firstHeadName.children[1]!.text, " Offline");
+	const actions = content.all().find(e => e.classes.includes("ownsync-status-actions"));
+	assert.deepEqual(actions?.children.map(b => b.text), ["Try now", "Review clashes", "Show diagnostics"]);
 	const buttons = () => content.all().filter(e => e.tag === "button");
 	assert.ok(content.all().some(e => e.text === "big.bin"));
 	assert.ok(content.all().some(e => e.text === "OldPhone"));

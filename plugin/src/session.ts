@@ -1,7 +1,7 @@
 import {Component,TFile,TFolder,editorInfoField,type App,type TAbstractFile} from 'obsidian';
 import {FILE_BYTES} from '../../server/src/itemsHistory';
 import {hex,sha256} from '../../protocol/ownsync';
-import {Transaction,Text} from '@codemirror/state';
+import {Transaction,type Text} from '@codemirror/state';
 import {EditorView,ViewPlugin} from '@codemirror/view';
 import {VaultClient,type VaultAdapter} from './engine/client/vault';
 import {publishInventory} from './engine/client/inventory';
@@ -43,7 +43,12 @@ export class VaultSession extends Component {
     private joining=false;
     private undurable=new Set<string|TypingCopy>();
     private writes=new Set<Promise<void>>();
-    private copies=new WeakMap<EditorView,{location:Location;copy:TypingCopy}>();
+    // editorInfoField.file is a live getter, even on a transaction's startState.
+    // Keep the document's owner across startup, path changes and CM setState.
+    private documents=new WeakMap<EditorView,{
+        file:TFile|null;doc:Text;baseline:Text;pending:boolean;
+        watch?:{location:Location;copy:TypingCopy};
+    }>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
     private storedWorkerVersion?: string;
     rememberWorkerVersion(worker: string | undefined) {
@@ -105,7 +110,7 @@ export class VaultSession extends Component {
             }
         },device,budget,owner,version);
         const send=(frame:unknown,view:EditorView)=>{
-            const loc=this.copies.get(view)?.location;
+            const loc=this.documents.get(view)?.watch?.location;
             if(loc && !this.closed && view.state.field(editorInfoField,false)?.file?.path===loc.path)
                 this.event(async()=>{await this.client.relay(loc.item,frame)});
         };
@@ -625,37 +630,78 @@ export class VaultSession extends Component {
         this.writes.add(promise);
         void promise.catch(()=>{}).finally(()=>this.writes.delete(promise));
     }
-    private watch(view:EditorView,doc:Text){
+    private watch(view:EditorView,doc:Text,reset=false){
         const info=view.state.field(editorInfoField,false);
-        const loc=info?.app===this.app && info.file && this.app.vault.getFileByPath(info.file.path)===info.file?this.paths.get(info.file.path):undefined;
-        if(!loc||loc.kind!=='note'||this.closed){this.copies.delete(view);return}
-        const current=this.copies.get(view);
-        if(current?.location===loc)return current;
+        const file=info?.app===this.app?info.file:null;
+        if(this.closed)return;
+        const loc=file && this.app.vault.getFileByPath(file.path)===file?this.paths.get(file.path):undefined;
+        let owner=this.documents.get(view);
+        if(!owner || reset || owner.doc!==doc || (file===owner.file && loc && owner.watch && owner.watch.location!==loc)){
+            // Keep the original baseline while startup or a late file getter
+            // catches up, even if the user has already started typing.
+            owner={file,doc,baseline:doc,pending:!!owner};
+            this.documents.set(view,owner);
+        }else if(owner.file!==file){
+            // Even identical notes must not exchange ownership on metadata alone.
+            if(owner.file && !owner.pending)return;
+            owner.file=file;
+        }
+        // A native rename moves the same TFile before paths catches up.
+        if(!loc||loc.kind!=='note'||owner.watch)return owner;
+        const reference=typeof loc.disk==='string'?view.state.toText(loc.disk):undefined;
+        const verified=reference?.eq(owner.baseline)??false;
+        if(owner.pending && !verified)return owner;
+        // A dirty first attachment may be a real draft or a stale editor.
+        // Preserve the full text but never authorize Restore from it.
         const copy=new TypingCopy({write:async(...args)=>{
             try{await this.typing.write(...args);this.committed(copy)}
             catch(error){this.committed(copy,error);throw error}
-        }},loc.item,loc.inc),watch={copy,location:loc};
-        this.copies.set(view,watch);
-        this.event(async()=>{const state=await (await this.client.item(loc.item)).state();if(!this.closed && this.copies.get(view)===watch)this.syncViews(state)});
-        this.track(copy.attach(typeof loc.disk==='string'?Text.of(loc.disk.split('\n')):doc,doc));
-        return watch;
+        }},loc.item,loc.inc,verified),watch={copy,location:loc};
+        owner.watch=watch;owner.pending=false;
+        this.event(async()=>{const state=await (await this.client.item(loc.item)).state();if(!this.closed && this.documents.get(view)?.watch===watch)this.syncViews(state)});
+        this.track(copy.attach(reference??doc,doc));
+        return owner;
     }
     readonly extension=ViewPlugin.define(view=>{
-        this.watch(view,view.state.doc);
+        // CM reuses Text.empty when setState opens another empty note.
+        this.watch(view,view.state.doc,true);
         return {update:update=>{
-            const watch=this.watch(view,update.startState.doc);
-            if(!watch||!update.docChanged)return;
-            const loc=watch.location;
-            loc.generation++;loc.view=view;
+            if(!update.docChanged){this.watch(view,update.state.doc);return}
             for(const tr of update.transactions){
+                if(!tr.docChanged)continue;
+                const remote=tr.annotation(Transaction.remote);
+                // A whole-document load can precede the file getter. Preserve
+                // explicit pastes, deletions, undo and incoming sync changes.
+                const user=tr.annotation(Transaction.userEvent);
+                let load=!remote && !user;
+                if(load)tr.changes.iterGaps(()=>{load=false});
+                if(load){
+                    this.watch(view,tr.newDoc);
+                    continue;
+                }
+                const owner=this.watch(view,tr.startState.doc);
+                if(!owner){
+                    // A final keystroke can still belong to the outgoing document.
+                    const old=this.documents.get(view);
+                    if(old?.doc===tr.startState.doc && user && !remote){
+                        old.doc=tr.newDoc;
+                        if(old.watch)this.track(old.watch.copy.track(tr));
+                    }else this.watch(view,tr.newDoc);
+                    continue;
+                }
+                owner.doc=tr.newDoc;
+                const watch=owner.watch;
+                if(!watch)continue;
+                const loc=watch.location;
+                loc.generation++;loc.view=view;
                 this.track(watch.copy.track(tr));
-                if(tr.docChanged&&!tr.annotation(Transaction.remote)){
+                if(!remote){
                     this.client.dirty(loc.item);this.event(()=>this.client.tick(loc.item));
                 }
             }
         },destroy:()=>{
-            const loc=this.copies.get(view)?.location;
-            this.copies.delete(view);
+            const owner=this.documents.get(view),loc=owner?.watch?.location;
+            if(owner)owner.watch=undefined;
             if(loc)this.event(()=>this.client.flush(loc.item));
         }};
     });

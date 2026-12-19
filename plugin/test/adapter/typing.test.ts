@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
+import {fileURLToPath} from 'node:url';
+import {createJiti} from 'jiti';
 import {EditorState,Transaction} from '@codemirror/state';
 import {TypingCopy,TypingStore} from '../../src/adapter/typingCopy.ts';
 
@@ -72,10 +74,88 @@ async function alter(name:string,storeName:string,fn:(s:IDBObjectStore)=>void){
         r.onerror=()=>reject(r.error);
     });
 }
+test('legacy text stays available for manual copying without trusting the recorded note',async t=>{
+    const name=crypto.randomUUID(),db=store(name);
+    t.after(()=>db.close());
+    const base='Before rename edited',wrong='Shared line from desktop and Android',genuine=base+' and more';
+    const old={item:'renamed',incarnation:'v',change:1};
+    await db.offers(async()=>[]);
+    await alter(name,'bases',s=>{s.put(base,'a');s.put(base,'b')});
+    await alter(name,'drafts',s=>{
+        s.put({...old,session:'a',text:wrong},'a');
+        s.put({...old,session:'b',text:genuine},'b');
+    });
+    await db.close();
+    // History matches, but the current note does not.
+    const rows=await db.offers(readable(base,wrong,genuine));
+    assert.deepEqual(rows.map(o=>o.damaged),[{unverified:true,text:wrong},{unverified:true,text:genuine}]);
+    assert.ok(rows.every(o=>!o.item && !o.incarnation && !o.missing.length));
+    assert.deepEqual(await db.savedCopies(),[{item:undefined,text:wrong},{item:undefined,text:genuine}]);
+    await db.close();
+    assert.deepEqual(await db.offers(async()=>[]),rows);
+    await db.discard(rows[0]!);
+    assert.deepEqual(await db.offers(async()=>[]),[rows[1]]);
+});
+
+test('only an exact readable current note suppresses a legacy notice and the text stays recoverable',async t=>{
+    const db=store(crypto.randomUUID()),text='saved\r\n';
+    t.after(()=>db.close());
+    await db.write({session:'legacy',item:'i',incarnation:'v',text,change:1},'');
+    assert.deepEqual(await db.offers(readable(text)),[]);
+    await db.close();
+    assert.deepEqual(await db.savedCopies(),[{item:undefined,text}]);
+    const expired=async()=>[{open:async()=>{throw Error('unreadable')}},{open:async()=>text}];
+    for(const versions of [readable('saved\n'),readable(text+'later'),expired,async()=>{throw Error('offline')}]){
+        const [row]=await db.offers(versions);
+        assert.deepEqual(row?.damaged,{unverified:true,text});
+        assert.equal(row?.item,undefined);
+    }
+});
+
+test('unknown source and an attested edit for the same item never share a restore target',async t=>{
+    const name=crypto.randomUUID(),db=store(name);
+    t.after(()=>db.close());
+    const old={item:'note',incarnation:'v',session:'s',change:1,text:'old typing'};
+    await db.write(old,'base');
+    await alter(name,'drafts',s=>s.put({...old,source:'unknown'},'s'));
+    const copy=new TypingCopy(db,'note','v');
+    await copy.track(EditorState.create({doc:'base'}).update({changes:{from:4,insert:'!'}}));
+    await db.close();
+    const stub=fileURLToPath(new URL('../leave-obsidian.cjs',import.meta.url));
+    const jiti=createJiti(import.meta.url,{alias:{obsidian:stub},tryNative:false});
+    const {VaultSession}=jiti('../../src/session.ts') as typeof import('../../src/session');
+    const path='Renamed.md',replaced:string[]=[];
+    let reads=0;
+    const session:InstanceType<typeof VaultSession>=Object.assign(Object.create(VaultSession.prototype),{
+        typing:db,paths:new Map([[path,{kind:'note',inc:'v'}]]),pathOf:()=>path,
+        review:async()=>{
+            reads++;
+            return {screen:{value:'base',generation:1,diskGeneration:1},state:{base:{op:'one',content:'base'}}};
+        },
+        client:{replace:async(_item:string,target:string)=>{replaced.push(target);return true}},
+    });
+    const reviews=await session.typingOffers();
+    assert.equal(reviews.length,2);
+    const unverified=reviews.find(r=>r.offer.session==='s')!,legacy=unverified.offer;
+    assert.equal(legacy.item,undefined);
+    assert.equal(unverified.path,'');
+    assert.deepEqual(legacy.damaged,{unverified:true,text:old.text});
+    assert.equal(await session.restoreTyping(unverified),false);
+    assert.deepEqual(replaced,[]);
+    assert.equal(reads,1);
+    const verified=reviews.find(r=>r.offer.item==='note')!;
+    assert.deepEqual(verified.offer.missing,[{start:4,removed:'',inserted:'!'}]);
+    assert.equal(await session.restoreTyping(verified),true);
+    assert.deepEqual(replaced,['base!']);
+    await db.write({...old,text:'more typing'},'base');
+    await db.discard(legacy);
+    assert.deepEqual((await db.offers(readable('base!'))).map(o=>o.damaged?.text),['more typing']);
+});
+
 test('a lost base and a malformed draft each expose their remaining data alongside healthy offers',async()=>{
     const name=crypto.randomUUID(),db=store(name);
     await db.write({session:'a',item:'damaged',incarnation:'v',text:'base + typing',change:1},'base');
-    await db.write({session:'b',item:'healthy',incarnation:'v',text:'B!',change:1},'B');
+    await db.write({source:'verified-editor-v1',session:'b',item:'healthy',incarnation:'v',text:'B!',change:1},'B');
     await alter(name,'bases',s=>s.delete('a'));
     await alter(name,'drafts',s=>s.put({text:'surviving fragment'},'c'));
     const rows=await db.offers(readable('B'));
@@ -97,7 +177,7 @@ test('copying resumes in the same editor after another window upgrades the datab
 });
 test('a cached string or expired history entry cannot dispose of a typing offer',async()=>{
     const db=store(crypto.randomUUID());
-    await db.write({session:'a',item:'i',incarnation:'v',text:'typed',change:1},'');
+    await db.write({source:'verified-editor-v1',session:'a',item:'i',incarnation:'v',text:'typed',change:1},'');
     // @ts-expect-error Raw cached history text is not an openable version.
     const cached=await db.offers(async()=>['typed']);assert.equal(cached.length,0);
     let opened=false;const expired={open:async()=>{opened=true;throw Error('pruned')}};

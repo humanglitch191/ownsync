@@ -35,7 +35,7 @@ test("an action runs on exactly what was shown, once, and claims nothing before 
 	await tick();
 	assert.equal(r.flow.busy, false);
 	assert.deepEqual(r.flow.items.map(o => o.session), ["s2"]);
-	assert.match(r.flow.message, /^Restored\./);
+	assert.match(r.flow.message, /^Restore queued\./);
 });
 
 test("discarding asks first; cancel, a change in between, and another item run nothing", async () => {
@@ -114,7 +114,7 @@ test("a window closed while an action runs: the result is told, a reopened windo
 	r.answers[0]!.resolve("done");
 	await tick();
 	assert.equal(r.told.length, 1);
-	assert.match(r.told[0]!, /^Restored\./);
+	assert.match(r.told[0]!, /^Restore queued\./);
 	assert.equal(r.draws(), before);
 	assert.equal(redraws, 0);
 	await r.press(0, [note(1)]);
@@ -161,7 +161,7 @@ test("failed load uses LOAD_FAILED and never overwrites a restore result", async
 	await flow.refresh();
 	assert.equal(flow.loadFailed, false);
 	await flow.press(flow.list.each[1]!, flow.items);
-	assert.equal(flow.message, "Restored. The text before it stays in History.");
+	assert.equal(flow.message, "Restore queued. Your text will appear after sync. The previous version stays in History.");
 	assert.equal(flow.loadFailed, true);
 });
 
@@ -196,7 +196,7 @@ test("successful retry clears load text while preserving an earlier action resul
 	r.answers[0]!.resolve("done");
 	await action;
 	const actionMessage = r.flow.message;
-	assert.match(actionMessage, /^Restored\./);
+	assert.match(actionMessage, /^Restore queued\./);
 	r.flow.list.load = async () => { throw Error("broken read"); };
 	await r.flow.refresh();
 	assert.equal(r.flow.message, LOAD_FAILED);
