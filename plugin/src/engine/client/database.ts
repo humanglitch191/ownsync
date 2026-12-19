@@ -68,6 +68,23 @@ function pending(row: ClaimRow) {
     return row.dirty || row.attempts?.length || row.placement || row.intent || row.replacement;
 }
 
+interface Projection {
+    vault: string | undefined;
+    paths: (string | undefined)[];
+    pending: boolean;
+}
+
+// Snapshot only the scalar projection inputs before a callback can mutate its row.
+function projection(row: unknown): Projection | undefined {
+    if (!row || typeof row !== 'object') return undefined;
+    const claim = row as ClaimRow;
+    return {vault: claim.base?.vault, paths: paths(claim), pending: !!pending(claim)};
+}
+
+function sameProjection(a: Projection, b: Projection) {
+    return a.vault === b.vault && a.pending === b.pending && a.paths.every((path, i) => path === b.paths[i]);
+}
+
 function project(store: IDBObjectStore, key: string, row: ClaimRow | undefined) {
     const vault = row?.base?.vault;
     const claims = paths(row).filter((p): p is string => typeof p === 'string').map(path => [vault, path]);
@@ -84,7 +101,7 @@ function removeRow(kv: IDBObjectStore, key: string) {
         kv.transaction.objectStore(side).delete(key);
 }
 
-function putRow(kv: IDBObjectStore, key: string, value: unknown) {
+function putRow(kv: IDBObjectStore, key: string, value: unknown, before?: Projection) {
     if (key.startsWith('item/') && value && typeof value === 'object') {
         const row = value as ClaimRow;
         if (pending(row))
@@ -95,8 +112,11 @@ function putRow(kv: IDBObjectStore, key: string, value: unknown) {
         }
     }
     kv.put(value, key);
-    if (key.startsWith('item/') && kv.transaction.objectStoreNames.contains(side))
-        project(kv.transaction.objectStore(side), key, value as ClaimRow | undefined);
+    if (key.startsWith('item/') && kv.transaction.objectStoreNames.contains(side)) {
+        const after = projection(value);
+        if (!(before && after && sameProjection(before, after)))
+            project(kv.transaction.objectStore(side), key, value as ClaimRow | undefined);
+    }
 }
 
 /** Each callback runs inside the get success event of one strict read/write
@@ -124,9 +144,26 @@ export class ClientDatabase {
             request.onsuccess = () => {
                 const db = request.result;
                 db.onversionchange = () => db.close();
-                resolve(db);
+                if (!db.objectStoreNames.contains(side)) { resolve(db); return; }
+                // Remember a durable complete projection once. A missing or
+                // unreadable marker keeps every write projecting.
+                try {
+                    const tx = db.transaction(side);
+                    let complete = false;
+                    const through = readRow<string>(tx.objectStore(side), 'through');
+                    through.onsuccess = () => { complete = through.result === itemEnd; };
+                    tx.oncomplete = () => { if (complete) this.indexedAll = true; resolve(db); };
+                    tx.onabort = () => resolve(db);
+                } catch { resolve(db); }
             };
         });
+    }
+
+    // The final checkpoint commits atomically with its claims. Only then can
+    // the old item tell us what is already indexed without another read.
+    private snapshot(db: IDBDatabase, key: string, old: unknown) {
+        if (!this.indexedAll || !key.startsWith('item/') || !db.objectStoreNames.contains(side)) return undefined;
+        return projection(old);
     }
 
     async update<T, R>(key: string, change: (old: T | undefined) => {
@@ -142,10 +179,11 @@ export class ClientDatabase {
             const request = readRow<T>(kv,key);
             request.onsuccess = () => {
                 try {
+                    const before = this.snapshot(db, key, request.result);
                     const next = change(request.result);
                     result = next.result;
                     if (next.remove) removeRow(kv, key);
-                    else if ('put' in next) putRow(kv, key, next.put);
+                    else if ('put' in next) putRow(kv, key, next.put, before);
                 } catch (err) {
                     failure = err;
                     tx.abort();
@@ -467,13 +505,14 @@ export class ClientDatabase {
                         group.push(...arrived);
                         for (const sibling of arrived) read(sibling);
                     }
-                    let next: ReturnType<Joined["change"]>;
+                    let next: ReturnType<Joined["change"]>, before: Projection | undefined;
                     try {
+                        before = this.snapshot(db, joined.key, request.result);
                         next = joined.change(request.result);
                     } catch (error) { settle.push(() => joined.reject(error)); return; }
                     try {
                         if (next.remove) removeRow(kv, joined.key);
-                        else if ('put' in next) putRow(kv, joined.key, next.put);
+                        else if ('put' in next) putRow(kv, joined.key, next.put, before);
                         settle.push(() => joined.resolve(next.result));
                     } catch { tx.abort(); } // Retry separately, including any partially queued pair of writes.
                 };
