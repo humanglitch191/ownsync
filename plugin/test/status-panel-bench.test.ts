@@ -55,7 +55,7 @@ class CountingDatabase extends ClientDatabase{
         else this.otherTx++;
         return super.update<T,R>(key,change);
     }
-    async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
+    async keys(prefix:string,...page:[limit?:number,after?:string]){this.keysScans++;return super.keys(prefix,...page)}
     reset(){this.keysScans=0;this.stateReads=0;this.sizePausedReads=0;this.otherTx=0}
 }
 

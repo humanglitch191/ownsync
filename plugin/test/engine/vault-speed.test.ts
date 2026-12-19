@@ -10,10 +10,10 @@ import type {VaultKeys} from "../../src/keys";
 class CountedDatabase extends ClientDatabase {
     scans:string[]=[];
     onScan?:(prefix:string)=>void;
-    async keys(prefix:string){
+    async keys(prefix:string,...page:[limit?:number,after?:string]){
         this.scans.push(prefix);
         this.onScan?.(prefix);
-        return super.keys(prefix);
+        return super.keys(prefix,...page);
     }
 }
 
@@ -102,8 +102,8 @@ test(`recovery applies a receipt committed during a scan (${when})`,async t=>{
     const startUnsynced=when==="catching up" || when==="offline";
     if(startUnsynced)v["changeStatus"](when);
     const read=db.keys.bind(db);
-    db.keys=async prefix=>{
-        const captured=await read(prefix);
+    db.keys=async (prefix,...page)=>{
+        const captured=await read(prefix,...page);
         if(startUnsynced || prefix===v["prefix"]+when){
             db.keys=read;
             if(!startUnsynced)v["changeStatus"]("catching up");

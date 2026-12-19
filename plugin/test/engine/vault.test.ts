@@ -1023,7 +1023,7 @@ class GateDatabase extends ClientDatabase{
         if(key.startsWith('item/'))this.itemReads++;
         return super.update<T,R>(key,change);
     }
-    async keys(prefix:string){this.keysScans++;return super.keys(prefix)}
+    async keys(prefix:string,...page:[limit?:number,after?:string]){this.keysScans++;return super.keys(prefix,...page)}
 }
 function gateRig(merge:(base:Value,mine:Value)=>{value:Value;hunks:readonly unknown[]}=
     ()=>assert.fail('unexpected merge')){

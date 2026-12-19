@@ -24,11 +24,11 @@ function fixture(content:Value,bytes:Uint8Array,budget=1000){
     const paths=new Map(),editors:{view:object;getViewState():{type:string;state:{file:string}}}[]=[],doc={querySelectorAll:()=>[]};
     let reads=0,mtime=file.stat.mtime,afterRead=()=>{};
     const session=Object.assign(Object.create(VaultSession.prototype),{
-        joining:true,paths,byItem:new Map(),byDisk:new Map(),budget:new OpenBudget(budget),
+        joining:true,paths,byItem:new Map(),byDisk:new Map(),warmNotes:0,warmNoteBytes:0,budget:new OpenBudget(budget),
         app:{vault:{configDir:'.obsidian',getFileByPath:()=>file,adapter:{stat:async()=>({type:'file',size:bytes.length,mtime})}},
             workspace:{rootSplit:{doc},iterateAllLeaves:(visit:(leaf:object)=>void)=>editors.forEach(visit)}},
         files:{read:async()=>{reads++;afterRead();return bytes}},
-        client:{codec:{stageAttachment:()=>assert.fail('a comparison staged a file')}},
+        client:{codec:{vault:hex(new Uint8Array(16)),stageAttachment:()=>assert.fail('a comparison staged a file')}},
     }) as {joinCandidate:(h:Opened,loc:{path:string|null;disk?:Value})=>Promise<undefined|(()=>Value|undefined)>};
     const loc:{path:string|null;disk?:Value}={path:null};
     function editor(text:string){
