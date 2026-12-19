@@ -132,9 +132,9 @@ export class ClientDatabase {
     }
 
     /** Rows for the leading keys, in order, from one read-only snapshot. `weigh` must not
-     * throw; a row it cannot weigh is reported as undefined and not kept. Reading stops
-     * before the row that would pass the limit, so only that one is ever held beyond it.
-     * The first is always answered. */
+     * throw. An unweighable row is reported as undefined and discarded. The limit
+     * bounds rows retained in JavaScript, with one extra row allowed for weighing.
+     * The first key is always answered. The browser may prefetch additional cursor rows. */
     async rows<T>(keys: readonly string[], limit: number, weigh: (row: T, key: string) => number | undefined): Promise<(T | undefined)[]> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {

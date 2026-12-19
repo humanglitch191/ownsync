@@ -202,3 +202,24 @@ test('failed startup also releases document observers',async t=>{
     }),/mapping failed/);
     assert.equal(h.observed.size,0);
 });
+
+test('stopping during the first item lookup installs no workspace listeners',async t=>{
+    const {session,events,start}=host(t);
+    let release!:(ids:string[])=>void,failInventory!:(error:Error)=>void;
+    const ids=new Promise<string[]>(resolve=>{release=resolve});
+    const inventory=new Promise<void>((_,reject)=>{failInventory=reject});
+    const lookup=t.mock.fn(()=>ids),openKnown=t.mock.fn(async()=>{});
+    Object.assign(session,{unload(){},writes:new Set(),typing:{close(){}},db:{close(){}}});
+    Object.assign(session.client,{itemIds:lookup,disconnect(){},settled:async()=>{}});
+    Object.assign(session['inventory'],{refresh:()=>inventory});
+    const starting=start(openKnown);
+    assert.equal(lookup.mock.callCount(),1);
+    await session.stop();
+    release([]);
+    await Promise.resolve();
+    failInventory(Error('late discovery failure'));
+    await starting;
+    assert.equal(events.size,0);
+    assert.equal(openKnown.mock.callCount(),0);
+    assert.equal(session.client.afterCatchUp,undefined);
+});

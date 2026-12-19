@@ -667,6 +667,8 @@ export class VaultSession extends Component {
             if(outcome.ok)await enrollFiles();
         };
         this.joining=!(await this.client.itemIds(false,1)).length;
+        // inventoryOutcome already handles a late failure after stop() unloads us.
+        if(this.closed)return;
         if(this.joining)this.client.afterCatchUp=async()=>{
             if(this.closed)return;
             this.client.afterCatchUp=undefined;this.joining=false;
