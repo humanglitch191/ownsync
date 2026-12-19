@@ -27,7 +27,8 @@ type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
     durability(error:unknown):void;
 };
 class EnrollmentDeferred extends Error {}
-type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView};
+type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView;
+    moving?:{file:TFile;path:string}};
 export class VaultSession extends Component {
     readonly client:VaultClient;
     readonly live:ReturnType<typeof createLiveLetters>;
@@ -168,10 +169,29 @@ export class VaultSession extends Component {
     private included(path:string){
         return vaultPathIncluded(this.app.vault.configDir,path);
     }
+    private detach(item:string){
+        const previous=this.byItem.get(item);
+        if(!previous)return;
+        const owner=this.paths.get(previous);
+        if(owner?.item===item)this.move(owner,null);
+        else{
+            // An inconsistent reverse lookup must never evict another item.
+            this.byItem.delete(item);
+            for(const old of this.paths.values())if(old.item===item)this.move(old,null);
+        }
+    }
     private move(loc:Location,path:string|null){
-        this.unindex(loc);
-        if(loc.path && this.paths.get(loc.path)===loc)this.paths.delete(loc.path);
-        if(path)this.paths.set(path,loc);
+        loc.moving=undefined;
+        if(loc.path && this.paths.get(loc.path)===loc){
+            this.unindex(loc);
+            this.paths.delete(loc.path);
+        }
+        if(path){
+            // A cached incarnation can project without reattaching. Only one
+            // path may route saves through client.item(id) at a time.
+            this.detach(loc.item);
+            this.paths.set(path,loc);
+        }
         loc.path=path;
         this.index(loc);
     }
@@ -192,7 +212,12 @@ export class VaultSession extends Component {
         if(loc.path&&typeof disk==='object')this.byDisk.set(`${disk.hash}:${disk.size}`,loc.path);
     }
     private sample(loc:Location){
-        const views=loc.path && loc.kind==='note'?noteEditors(this.app,loc.path):undefined;
+        // A native rename can move the editor before its queued placement runs.
+        // Sample that editor so outsideSave can preserve both versions.
+        const moved=loc.moving;
+        const path=moved && moved.file.path===moved.path && !this.paths.has(moved.path) &&
+            this.app.vault.getFileByPath(moved.path)===moved.file ? moved.path : loc.path;
+        const views=path && loc.kind==='note'?noteEditors(this.app,path):undefined;
         const cm=loc.view && views?.has(loc.view)?loc.view:views?.values().next().value;
         return {value:cm?.state.doc.toString()??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
             generation:loc.generation,diskGeneration:loc.diskGeneration};
@@ -261,21 +286,26 @@ export class VaultSession extends Component {
         if(path && !this.included(path))throw Error('Unavailable vault path');
         const loc:Location={item:h.item,inc:h.incarnation,kind:h.kind,path:null,disk:undefined,generation:0,diskGeneration:0};
         // A reopened port replaces its previous path binding.
-        for(const old of this.paths.values())if(old.item===h.item)this.move(old,null);
+        this.detach(h.item);
         if(path && this.paths.has(path))throw Error('Occupied path: '+path);
         if(stored)this.move(loc,path??null);
         const localNote=!stored && !h.rev && h.kind==='note' ? path : null;
         const file=localNote && this.app.vault.getFileByPath(localNote);
         const disk=path?await this.read(path,h.kind,owner,stored?.disk??stored?.base.content):undefined;
+        // A later open may have replaced this reservation while the read was pending.
+        if(path && stored && this.paths.get(path)!==loc)throw Error('Path changed during open: '+path);
         this.setDisk(loc,disk);
         // A native save retries enrollment. Bind only when startup can see that same text.
         const bind=localNote ? ()=>{
-            if(this.closed || this.paths.has(localNote) || !file || this.app.vault.getFileByPath(localNote)!==file ||
+            if(this.closed || this.paths.has(localNote) || this.byItem.has(h.item) || !file || this.app.vault.getFileByPath(localNote)!==file ||
                 disk===undefined || [...noteEditors(this.app,localNote)].some(view=>view.state.doc.toString()!==disk))
                 throw new EnrollmentDeferred();
             this.move(loc,localNote);
         }:undefined;
-        if(!bind)this.move(loc,path??null);
+        if(!stored && !bind && path){
+            if(this.paths.has(path) || this.byItem.has(h.item))throw Error('Path changed during open: '+path);
+            this.move(loc,path);
+        }
         const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
             conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal);
         const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
@@ -424,32 +454,61 @@ export class VaultSession extends Component {
         await this.client.serialize(loc.item,async()=>{
             if(this.paths.get(path)!==loc||this.closed||this.client.pausedForDisk(loc.item))return;
             const local=await this.client.item(loc.item);
-            const condition=await inspectPath(this.app.vault.adapter,path);
-            if(condition==='missing' && kind==='delete'){
-                const sample=this.sample(loc);await local.diskRemoved(sample);
-                this.move(loc,null);this.setDisk(loc,undefined);
-            }else if(condition==='present'){
-                const editorOpen=loc.kind==='note' && noteEditors(this.app,path).size>0;
-                const sample=this.sample(loc),stamp=local.captureDiskSave(),value=await this.read(path,loc.kind,undefined,loc.disk);
-                if(value===undefined)return;
-                const previous=loc.disk;
-                if(previous===undefined){
-                    const intent=(await local.state()).intent;
-                    if(intent && !intent.installed && intent.base.path===path && !equal(value,intent.target)){
-                        this.move(loc,null);
-                        await this.enroll(file);
-                        return;
-                    }
+            if(this.paths.get(path)!==loc)return;
+            const adapter=this.app.vault.adapter;
+            if(kind==='delete'){
+                const condition=await inspectPath(adapter,path);
+                if(condition==='missing'){
+                    await local.diskRemoved(this.sample(loc));
+                    this.move(loc,null);this.setDisk(loc,undefined);
                 }
-                this.setDisk(loc,value);loc.diskGeneration++;
-                if(loc.path && loc.kind==='note' && noteEditors(this.app,path).size &&
-                    !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
-                    await local.outsideSave(value);
-                else {
-                    const diskOnly=!editorOpen && (loc.kind!=='note' || !noteEditors(this.app,path).size);
-                    await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
+                if(condition!=='present')return;
+            }
+            const editorOpen=loc.kind==='note' && noteEditors(this.app,path).size>0;
+            const sample=this.sample(loc),stamp=local.captureDiskSave();
+            let observed=path,value:Value|undefined,missing:Error|undefined;
+            try{
+                const condition=kind==='delete'?'present':await inspectPath(adapter,path);
+                if(condition==='present'){
+                    if(kind!=='modify'||file.path===path)value=await this.read(path,loc.kind,undefined,loc.disk);
+                }else if(condition!=='missing')return;
+            }catch(error){
+                const code=(error as NodeJS.ErrnoException|null)?.code;
+                if(code!=='ENOENT' && !(code===undefined && error instanceof Error && error.message==='Unverified file'))throw error;
+                missing=error instanceof Error?error:new Error(String(error));
+            }
+            // The native rename can complete during any stat or read, before
+            // the queued rename handler can update the binding.
+            if(kind==='modify' && loc.kind==='note' && file.path!==path){
+                observed=file.path;
+                const moved=()=>this.paths.get(path)===loc && !this.paths.has(observed) &&
+                    file.path===observed && this.app.vault.getFileByPath(observed)===file;
+                const changed=missing??Error('Path changed during save: '+path);
+                if(!this.included(observed) || !moved())throw changed;
+                const {mtime,size}=file.stat;
+                if(await inspectPath(adapter,observed)!=='present' || !moved())throw changed;
+                value=await this.read(observed,loc.kind,undefined,loc.disk);
+                if(value===undefined || !moved() || file.stat.mtime!==mtime || file.stat.size!==size)throw changed;
+                loc.moving={file,path:observed};
+            }else if(missing)throw missing;
+            if(value===undefined)return;
+            const previous=loc.disk;
+            if(previous===undefined){
+                const intent=(await local.state()).intent;
+                if(intent && !intent.installed && intent.base.path===path && !equal(value,intent.target)){
+                    this.move(loc,null);
+                    await this.enroll(file);
+                    return;
                 }
-            }else return;
+            }
+            this.setDisk(loc,value);loc.diskGeneration++;
+            if(loc.path && loc.kind==='note' && noteEditors(this.app,observed).size &&
+                !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
+                await local.outsideSave(value);
+            else {
+                const diskOnly=!editorOpen && (loc.kind!=='note' || !noteEditors(this.app,observed).size);
+                await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
+            }
         });
         await this.client.flush(loc.item);
     }
@@ -526,14 +585,15 @@ export class VaultSession extends Component {
         if(!this.joining)await enrollFiles();
         while(this.buffered?.length)await this.buffered.shift()!();
         this.buffered=undefined;
-        for(const loc of this.paths.values())if(loc.path && loc.kind==='note')for(const view of noteEditors(this.app,loc.path))this.watch(view,view.state.doc);
+        for(const view of noteEditors(this.app,path=>this.paths.get(path)?.kind==='note'))this.watch(view,view.state.doc);
         const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
         const focused=async()=>{
-            const known:string[]=[];
-            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note')known.push(loc.path);
-            const open=openNotePaths(this.app,known);
             const ids=new Set<string>();
-            for(const loc of this.paths.values())if(loc.path&&loc.kind==='note'&&open.has(loc.path))ids.add(loc.item);
+            // keys() stays lazy unless a deferred tab has an unresolved embed.
+            for(const path of openNotePaths(this.app,this.paths.keys())){
+                const loc=this.paths.get(path);
+                if(loc?.kind==='note')ids.add(loc.item);
+            }
             await this.client.focusItems(ids);
         };
         this.registerEvent(workspace.on('file-open',()=>this.event(focused)));
