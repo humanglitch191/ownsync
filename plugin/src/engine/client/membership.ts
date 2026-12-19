@@ -1,3 +1,4 @@
+import { checkpointQuery } from "../../../../server/src/checkpointCapability";
 import { hex } from "../../../../protocol/ownsync";
 import { decodeServer, encodeClient } from "../../../../server/src/wire";
 import type { Stored } from "../../keys";
@@ -8,7 +9,7 @@ export const vaultUrl = (host: string, vaultId: Uint8Array) => `${host.replace(/
 export function fetchRecords(host: string, vaultId: Uint8Array, moveSignal?: AbortSignal): Promise<{ records: Stored[]; recovery: Uint8Array }> {
 	return new Promise((resolve, reject) => {
 		moveSignal?.throwIfAborted();
-		const ws = new WebSocket(vaultUrl(host, vaultId) + (moveSignal ? "?engine=2&move=read" : "?engine=2"));
+		const ws = new WebSocket(vaultUrl(host, vaultId) + checkpointQuery("read") + (moveSignal ? "&move=read" : ""));
 		ws.binaryType = "arraybuffer";
 		const records: Stored[] = [];
 		const stop = () => {

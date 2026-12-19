@@ -3,6 +3,7 @@
 // and the updates since, so its storage stays near the size of the vault, not of its history. Attachment
 // chunks are kept apart, once per name.
 
+import { CHECKPOINT_ACK, checkpointOffer, type CheckpointOffer } from "./checkpointCapability";
 import { DurableObject } from "cloudflare:workers";
 import { VaultMove, MoveError, type MoveRequest } from "./move";
 import { MAX_ENVELOPE } from "./wire";
@@ -33,7 +34,7 @@ const MOVE_RESERVED_WRITES = 25_000;
 
 // token: hex hash of the token this socket said hello with; null before hello. device: the short ID its status gave.
 // listFrom: when this socket's full list of current versions began (DESIGN.md section 10), until its last frame.
-type Session = { moveReader?: boolean; engine?: boolean; engineLive?: boolean; epoch?: number; multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
+type Session = { checkpointOffer?: CheckpointOffer; moveReader?: boolean; engine?: boolean; engineLive?: boolean; epoch?: number; multipart?: boolean; deviceUpdates?: boolean; waitingMultipart?: string; stagingUpdate?: boolean; token: string | null; live: boolean; device?: string; listFrom?: number; table?: string; subscribed?: boolean; tableLive?: boolean; migrationWrites?: number };
 // Plan 023 Phase 1: the frames a non-engine vault still serves after hello. Everything else in the legacy
 // dispatch is a pre-engine write and closes with refuseUpdate. `status` is kept beyond what the current
 // plugin sends: it books a device like the /names and /leave HTTP reports (the dashboard's device list
@@ -130,6 +131,7 @@ export class Vault extends DurableObject<Env> {
 	private moved = false;
 	private engineEpoch = 0;
 	private migrated = false;
+	private checkpointNotes = false;
 	private multipart = false;
 	private migrationNeedsWrites?: number;
 	private migrationFailureDay?: number; // Best effort: reporting a failed write must not require another write.
@@ -153,7 +155,10 @@ export class Vault extends DurableObject<Env> {
 			const phase = this.move.state().phase;
 			this.frozen = phase === "frozen";
 			this.moved = phase === "waiting" || phase === "finished";
-			if (engine) this.openEngine(engine.value);
+			if (engine) {
+				this.openEngine(engine.value);
+				this.checkpointNotes = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'checkpointNotes'").toArray().length;
+			}
 			this.multipart = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'multipart'").toArray().length;
 			this.migrated = !!this.sql.exec("SELECT 1 FROM settings WHERE key = 'attachmentTable'").toArray().length;
 		}
@@ -185,7 +190,7 @@ export class Vault extends DurableObject<Env> {
 
 	private engineFence = (ws: WebSocket) => {
 		const s = this.sessionOf(ws);
-		return this.items && !this.deleted && s.engine && s.token && s.token === this.token && s.epoch === this.engineEpoch ? this.engineEpoch : null;
+		return this.items && !this.deleted && (!this.checkpointNotes || s.checkpointOffer) && s.engine && s.token && s.token === this.token && s.epoch === this.engineEpoch ? this.engineEpoch : null;
 	};
 
 	private schema(): void {
@@ -326,7 +331,7 @@ export class Vault extends DurableObject<Env> {
 		if (req.headers.get("Upgrade") !== "websocket") return Response.json({ error: "expected websocket" }, { status: 426, headers: { "X-Ownsync-Table": "1" } });
 		const { 0: client, 1: server } = new WebSocketPair();
 		this.ctx.acceptWebSocket(server);
-		server.serializeAttachment({ token: null, live: false, moveReader, engine: !moveReader && itemEngineOffered(req), multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
+		server.serializeAttachment({ token: null, live: false, checkpointOffer: checkpointOffer(url), moveReader, engine: !moveReader && itemEngineOffered(req), multipart: new URL(req.url).searchParams.has("multipart"), deviceUpdates: new URL(req.url).searchParams.has("deviceUpdates") } satisfies Session);
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
@@ -645,6 +650,7 @@ export class Vault extends DurableObject<Env> {
 		// Not asked for an owner code: the vault must not be created again.
 		if (this.deleted) return ws.close(CLOSE.deleted, "this vault was deleted");
 		try {
+			if (this.checkpointNotes && !session.checkpointOffer) return ws.close(CLOSE.updateNeeded, "Update needed");
 			if (!!this.frozen !== !!session.moveReader) return ws.close(1013, "Move in progress");
 			const bytes = new Uint8Array(msg);
 			this.count(1 / 20);
@@ -707,10 +713,13 @@ export class Vault extends DurableObject<Env> {
 				// Held while it awaits the owner object, or the device's next frames would arrive before it is let in.
 				const refused = await this.ctx.blockConcurrencyWhile(async () => {
 					if (this.deleted) return CLOSE.deleted;
+					if (this.checkpointNotes && !session.checkpointOffer) return CLOSE.updateNeeded;
 					return this.admit(ws, f.token, f.owner, !!session.engine);
 				});
+				if (refused === CLOSE.updateNeeded) return ws.close(refused, "Update needed");
 				if (refused) return ws.close(refused, refused === CLOSE.notOwner ? "owner code needed" : "unauthorized");
 				if (!!session.engine !== !!this.items) return ws.close(CLOSE.updateNeeded, this.items ? "Update needed" : "Vault requires migration");
+				if (this.checkpointNotes && (session.checkpointOffer === "sync" || session.checkpointOffer === "create")) ws.send(CHECKPOINT_ACK);
 				if (this.items || this.frozen || session.moveReader) return;
 				if (this.multipart && !session.multipart) return this.refuseUpdate(ws);
 				this.cleanAbandonedParts();
@@ -1110,14 +1119,23 @@ export class Vault extends DurableObject<Env> {
 		if (this.token === null) {
 			if (!ownerCode || !(await owner(this.env).create(ownerCode).catch(() => false))) return CLOSE.notOwner;
 			this.schema();
+			const checkpoints = engine && this.sessionOf(ws).checkpointOffer === "create";
 			this.ctx.storage.transactionSync(() => {
-				this.write("INSERT OR IGNORE INTO auth (id, token_hash) VALUES (0, ?)", hash);
+				this.write("INSERT INTO auth (id, token_hash) VALUES (0, ?)", hash);
 				if (engine) {
 					new ItemStore(this.ctx.storage).init();
 					this.write("INSERT INTO settings VALUES('engineEpoch',0)");
+					if (checkpoints) this.write("INSERT INTO settings VALUES('checkpointNotes',1)");
 				}
 			});
+			this.token = toHex(hash);
+			this.checkpointNotes = checkpoints;
 			if (engine) this.openEngine(0);
+			if (checkpoints) {
+				for (const peer of this.ctx.getWebSockets()) {
+					if (!this.sessionOf(peer).checkpointOffer) peer.close(CLOSE.updateNeeded, "Update needed");
+				}
+			}
 			if (this.name) await owner(this.env).vaultCreated(this.name);
 		}
 		const stored = this.sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM auth").one().token_hash;
@@ -1558,6 +1576,8 @@ export class Vault extends DurableObject<Env> {
 	}
 
 	private sendRecords(ws: WebSocket, from: number): void {
+		// Append also pushes records to peers that have not sent a message since wake.
+		if (this.checkpointNotes && !this.sessionOf(ws).checkpointOffer) return ws.close(CLOSE.updateNeeded, "Update needed");
 		if (this.token === null) return void ws.send(encodeServer({ t: "records", recovery: new Uint8Array(0) })); // no vault (yet): no records
 		for (const r of this.sql.exec<{ number: number; blob: ArrayBuffer }>("SELECT number, blob FROM records WHERE number >= ? ORDER BY number", from)) {
 			ws.send(encodeServer({ t: "record", number: r.number, blob: new Uint8Array(r.blob) }));

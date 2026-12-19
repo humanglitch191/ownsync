@@ -1,4 +1,7 @@
 import 'fake-indexeddb/auto';
+import '../sim.ts';
+import { VaultKeys } from '../../src/keys';
+import { IdbStore } from '../../src/idbStore';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -19,7 +22,7 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
     const main=join(root,'main.js');
     const original=existsSync(main)?readFileSync(main):undefined;
     const run=(args:string[])=>spawnSync(process.execPath,['esbuild.config.mjs',...args],{
-        cwd:root,env:{...process.env,OWNSYNC_OPEN_BYTES:'67108864'},encoding:'utf8',
+        cwd:root,env:{...process.env,OWNSYNC_OPEN_BYTES:'41943040'},encoding:'utf8',
     });
     const builds=new Map<string,Buffer>();
     for(const variant of ['complete','daily']){
@@ -51,8 +54,18 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
     assert.notEqual(run(['--variant=daily']).status,0);
     assert.notEqual(run(['--variant=daily','--outfile=main.js']).status,0);
     assert.notEqual(run(['--variant=typo']).status,0);
+    const experimental=join(scratch,'checkpoint.cjs');
+    for(const args of [[],['--outfile=./main.js'],['--outfile='+experimental,'--metafile=main.js'],
+        ['--outfile='+experimental,'--metafile='+experimental]]) {
+        const denied=run(['--checkpoint-notes',...args]);
+        assert.notEqual(denied.status,0);
+        assert.match(denied.stderr,/separate --(outfile|metafile)/);
+        assert.equal(existsSync(experimental),false);
+    }
+    const candidate=run(['--checkpoint-notes','--outfile='+experimental]);
+    assert.equal(candidate.status,0,candidate.stderr);
     assert.deepEqual(existsSync(main)?readFileSync(main):undefined,original);
-    assert.equal(readdirSync(scratch).length,8);
+    assert.equal(readdirSync(scratch).length,9);
 
     // Execute the actual minified daily artifact with Obsidian's test host.
     const module={exports:{} as {default:new (...args:unknown[])=>any}};
@@ -81,4 +94,38 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
     check.close();
     await request(indexedDB.deleteDatabase(legacyName));
     await request(indexedDB.deleteDatabase('ownsync-engine:packaging03:'+vault));
+
+    // Capture the first connection URL produced by each actual packaged owner session.
+    const identity='ownsync-engine:packaging03:'+vault;
+    const saved=await VaultKeys.prepare(vault,new Map([[0,new Uint8Array(32)]]),{});
+    const store=new IdbStore(identity);
+    await store.replaceReplica(saved.state);
+    await store.close();
+    const urls:string[]=[];
+    class Capture { constructor(url:string){urls.push(url)} }
+    const realSocket=globalThis.WebSocket;
+    globalThis.WebSocket=Capture as unknown as typeof WebSocket;
+    t.after(()=>{globalThis.WebSocket=realSocket});
+    for(const [bytes,mode] of [[builds.get('complete')!,'sync'],[readFileSync(experimental),'create']] as const){
+        const packaged={exports:{} as typeof module.exports};
+        new Function('require','module','exports',bytes.toString())(
+            (name:string)=>name==='obsidian'?host:require(name),packaged,packaged.exports);
+        const instance=new packaged.exports.default();
+        instance.app={appId:'packaging03',vault:{},loadLocalStorage:()=>null,
+            secretStorage:{getSecret:(id:string)=>id==='ownsync-owner-code'?'aa'.repeat(32):saved.ring}};
+        instance.settings={createdHere:vault};
+        instance.manifest={version:'0.3.0'};
+        instance.setSession=(session:{transport:{connect():void};keys:VaultKeys})=>{
+            session.transport.connect();
+            if(mode==='create'){
+                const Transport=session.transport.constructor as new(...args:unknown[])=>{connect():void};
+                new Transport('https://never-connect.invalid',session.keys,{status(){}},new Uint8Array(32),undefined,false).connect();
+                assert.equal(new URL(urls.pop()!).searchParams.get('checkpointNotes'),'sync');
+            }
+            throw Error('Captured packaged connection');
+        };
+        await assert.rejects(instance.start('https://never-connect.invalid',vault),/Captured packaged connection/);
+        assert.equal(new URL(urls.pop()!).searchParams.get('checkpointNotes'),mode);
+    }
+    await IdbStore.erase(identity);
 });

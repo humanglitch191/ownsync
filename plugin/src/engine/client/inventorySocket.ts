@@ -1,3 +1,4 @@
+import { checkpointQuery } from "../../../../server/src/checkpointCapability";
 import {MissingOpening} from "./inventory";
 import {encodeClient} from "../../../../server/src/wire";
 import {decodeItemServer, decodeRotationAnswer, encodeItemClient, encodeRotation, isItemServerFrame} from "../../../../server/src/itemsCodec";
@@ -27,7 +28,7 @@ export class InventorySocket {
     static async use<T>(host:string,keys:VaultKeys,budget:OpenBudget,action:(session:InventorySocket)=>Promise<T>,signal?:AbortSignal){
         const token=await keys.token();
         signal?.throwIfAborted();
-        const ws=new WebSocket(vaultUrl(host,keys.vaultId)+"?engine=2");
+        const ws=new WebSocket(vaultUrl(host,keys.vaultId)+checkpointQuery("read"));
         const session=new InventorySocket(ws,budget);
         const cancel=()=>session.close();
         signal?.addEventListener("abort",cancel,{once:true});

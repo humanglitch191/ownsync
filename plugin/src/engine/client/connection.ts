@@ -1,5 +1,6 @@
 // Transport for already sealed engine packets. The caller owns its durable outbox,
 // verifies incoming items, and commits each callback before its promise resolves.
+import { CHECKPOINT_ACK, checkpointQuery } from "../../../../server/src/checkpointCapability";
 import { CLOSE, SHORT_ID_BYTES, decodeServer, encodeClient } from "../../../../server/src/wire";
 import { decodeItemServer, encodeItemClient, isItemServerFrame, type ItemClientFrame, type ItemServerFrame } from "../../../../server/src/itemsCodec";
 import { fetchRecords, vaultUrl } from "./membership";
@@ -7,6 +8,8 @@ import { MAX_BACKOFF_MS, retryDailyLimit } from "../../dailyLimit";
 import type { Stored, VaultKeys } from "../../keys";
 
 const backoff = (failures: number) => Math.min(100 * 2 ** failures, MAX_BACKOFF_MS);
+declare const OWNSYNC_CREATE_CHECKPOINT_VAULT: boolean;
+const buildCreatesCheckpointVault = typeof OWNSYNC_CREATE_CHECKPOINT_VAULT !== "undefined" && OWNSYNC_CREATE_CHECKPOINT_VAULT;
 
 // The first Worker release whose engine dispatch accepts the legacy `status` frame (the dashboard's device
 // list). An older one closes the whole socket on it, so it goes only to a Worker the names reply has shown.
@@ -41,6 +44,7 @@ export class EngineConnection {
 	private failures = 0;
 	private ready = false;
 	private caughtUp = false;
+	private checkpointAcknowledged = false;
 	private helloSent = false;
 	private statusSent = false;
 	private offered?: number;
@@ -48,7 +52,11 @@ export class EngineConnection {
 	private writeFailures = 0;
 	private state: Status = "offline";
 
-	constructor(private host: string, private keys: VaultKeys, private sink: ConnectionSink, private owner?: Uint8Array, private report?: DeviceReport) {}
+	constructor(private host: string, private keys: VaultKeys, private sink: ConnectionSink, private owner?: Uint8Array, private report?: DeviceReport, private createCheckpointVault = buildCreatesCheckpointVault) {}
+
+	canSendCheckpointNotes(): boolean {
+		return this.checkpointAcknowledged && this.ready && this.socket?.readyState === WebSocket.OPEN;
+	}
 
 	epoch() { return this.keys.epoch; }
 	canWrite(epoch: number) {
@@ -111,6 +119,7 @@ export class EngineConnection {
 		this.opening=undefined;
 		const ws = this.socket;
 		this.socket = undefined;
+		this.checkpointAcknowledged = false;
 		this.ready = this.caughtUp = this.helloSent = this.statusSent = false;
 		this.offered = undefined;
 		ws?.close();
@@ -156,7 +165,7 @@ export class EngineConnection {
 	connect() {
 		if (this.socket) return;
 		window.clearTimeout(this.retry);
-		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + "?engine=2");
+		const ws = new WebSocket(vaultUrl(this.host, this.keys.vaultId) + checkpointQuery(this.owner && this.createCheckpointVault ? "create" : "sync"));
 		this.socket = ws;
 		ws.binaryType = "arraybuffer";
 		this.setStatus("connecting");
@@ -166,6 +175,11 @@ export class EngineConnection {
 		ws.onmessage = e => {
 			receiving = receiving.then(async () => {
 				if (ws !== this.socket) return;
+				if (e.data === CHECKPOINT_ACK) {
+					if (!this.helloSent || this.caughtUp) throw Error("Unexpected checkpoint acknowledgement");
+					this.checkpointAcknowledged = true;
+					return;
+				}
 				const bytes = new Uint8Array(e.data as ArrayBuffer);
 				if (!isItemServerFrame(bytes)) {
 					const f = decodeServer(bytes);
