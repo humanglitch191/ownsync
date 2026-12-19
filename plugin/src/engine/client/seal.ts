@@ -1,3 +1,4 @@
+import {applyNoteSplice, escapedNoteBytes, MIN_CHECKPOINT_UNITS, noteSplice, packCheckpointNote, validSplice} from "./noteSplice.ts";
 import {openLegacyChunk, validLegacy, type LegacyVersion} from "./legacyChunk.ts";
 import {visiblePath} from "../../core/table/path.ts";
 import * as P from "../../../../protocol/ownsync.ts";
@@ -31,6 +32,8 @@ type SnapshotPacket={id:string;epoch:number;refs:{item:string;rev:number}[];name
 export type OpenSnapshot=(packet:SnapshotPacket,fetch:Fetch,retained?:number)=>Promise<string[]>;
 type Keys = Pick<VaultKeys, "vaultId" | "epoch" | "keyFor" | "state">;
 type Coordinates = Pick<Head,"item"|"inc"|"op"|"rev"|"path"|"deleted"|"epoch">;
+type NoteCheckpoint = Pick<Head,"item"|"inc"|"epoch"|"rev"|"op"|"chunks"> & {origin:number; bytes:number; text:string};
+type NoteWriteMode = "legacy" | "checkpoint" | "checkpoint-or-splice";
 const text = new TextEncoder(), utf8 = new TextDecoder("utf-8", {fatal:true,ignoreBOM:true});
 const json = (v: unknown) => text.encode(JSON.stringify(v));
 function parse(v: Uint8Array): unknown {
@@ -116,6 +119,10 @@ class AuthenticationFailure extends Error {constructor(){super("Ciphertext authe
 const id = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
 const tag = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
 const nat = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+function checkpointOpenBytes(length:number, manifest:number) {
+    // Checkpoint bytes, UTF-16 decode/parse and splice result, plus one sealed and plain piece.
+    return Math.max(8*(length+manifest)+2*Math.min(length,P.PART_SIZE)+CHUNK_OVERHEAD,2*(length+6*manifest));
+}
 const empty = (kind: string): Value => kind === "note" ? "" : {hash:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",size:0,chunks:[]};
 function assemblyBytes(ref:Attachment){
     const piece=Math.min(ref.size,pieceSize(ref));
@@ -161,6 +168,12 @@ type LiveCheck = (epoch:number, wire:Head, slot:number,owner?:symbol)=>Promise<b
 export class ItemSeal {
     private sizes=new WeakMap<Opened,number>();
     private admitted=new WeakMap<Opened,number>();
+    // One confirmed checkpoint and one ACK candidate, evictable under the shared host budget.
+    private checkpoint?: NoteCheckpoint;
+    private pendingCheckpoint?: NoteCheckpoint;
+    private readonly pendingOwner = {};
+    private noteGeneration = 0;
+    private deltaOpenBytes = new WeakMap<WirePut,number>();
     readonly vault: string;
     private get budget(){return this.allowance.bytes}
     constructor(private keys: Keys, private local: Chunks, readonly allowance: OpenBudget, private permits?:LiveCheck) {
@@ -274,7 +287,8 @@ export class ItemSeal {
     private fields(c: Coordinates, kind: string, slot: number, names: string[]) {
         return [c.item,c.inc,kind,c.rev,c.op,c.path,c.deleted,slot,names];
     }
-    private async encodeHead(original: Opened, c: Coordinates, slot: number, send: Upload, inline: number): Promise<Content> {
+    private async encodeHead(original: Opened, c: Coordinates, slot: number, send: Upload, inline: number,
+        candidate?:(base:NoteCheckpoint)=>void, reuseCheckpoint=false): Promise<Content> {
         validHead(original);
         const attachments: string[] = [];
         let h = original;
@@ -290,31 +304,67 @@ export class ItemSeal {
             }
             h = {...original,content:{hash:original.content.hash,size:original.content.size,chunks:attachments}};
         }
+        let checkpointNote = !!candidate && !slot && typeof h.content === "string" &&
+            h.content.length >= MIN_CHECKPOINT_UNITS;
+        if (checkpointNote && typeof h.content === "string") {
+            if (h.content.length > FILE_BYTES) throw new TooLarge();
+            const base = reuseCheckpoint ? this.checkpoint : undefined;
+            if (base && base.item === c.item && base.inc === c.inc && base.epoch === c.epoch && base.rev === c.rev - 1) {
+                const splice = noteSplice(base.text, h.content);
+                if (splice) {
+                    const meta = packCheckpointNote(h,base.bytes,splice);
+                    if (meta.length + 28 <= inline && base.bytes + meta.length * 6 <= FILE_BYTES &&
+                        checkpointOpenBytes(base.bytes,meta.length) <= this.budget) {
+                        this.allowance.check(meta.length * 3);
+                        const chunks = base.chunks.slice();
+                        candidate?.({...base, rev:c.rev, op:c.op});
+                        return {head:await this.encrypt("head", c.epoch, this.fields(c,h.kind,slot,chunks),meta), chunks};
+                    }
+                }
+            }
+            const bytes=json({...h,content:""}).length+escapedNoteBytes(h.content);
+            if (bytes > FILE_BYTES) throw new TooLarge();
+            const encodeBytes=3*bytes+2*h.content.length+3*Math.min(bytes,P.PART_SIZE);
+            // The legacy writer can still save a note outside the optimization's working set.
+            checkpointNote=Math.max(encodeBytes,checkpointOpenBytes(bytes,0)) <= this.budget;
+            if (checkpointNote) this.allowance.check(encodeBytes);
+        }
         if(typeof h.content==="string")this.allowance.check(h.content.length);
         const payload = json(h);
         this.allowance.check(payload.length);
         const encode = (bytes: Uint8Array, names: string[]) =>
             this.encrypt("head",c.epoch,this.fields(c,h.kind,slot,names),bytes);
-        if (payload.length+29<=inline) return {head:await encode(P.concat(Uint8Array.of(0),payload),attachments),chunks:attachments};
+        if (!checkpointNote && payload.length+29<=inline) return {head:await encode(P.concat(Uint8Array.of(0),payload),attachments),chunks:attachments};
         const chunks: string[] = [];
         for (let i=0; i<payload.length; i+=P.PART_SIZE) {
             if (chunks.length + attachments.length >= MAX_MARK) throw RangeError("Too many chunks for a version");
             chunks.push(await this.upload(payload.subarray(i,i+P.PART_SIZE),c.epoch,send));
         }
         const bodyCount = chunks.length;
+        if (checkpointNote && typeof h.content === "string") {
+            candidate?.({...c, origin:c.rev, bytes:payload.length, text:h.content, chunks:chunks.slice()});
+        }
         chunks.push(...attachments);
         return {head:await encode(P.concat(Uint8Array.of(1),json([bodyCount,payload.length])),chunks),chunks};
     }
-    put(p:Put<Opened>,send:Upload){return this.allowance.run(()=>this.encodePut(p,send))}
-    private async encodePut(p: Put<Opened>, send: Upload): Promise<WirePut> {
+    put(p:Put<Opened>,send:Upload,mode:NoteWriteMode="legacy"){
+        const generation=this.noteGeneration;
+        return this.allowance.run(()=>this.encodePut(p,send,mode,generation));
+    }
+    private async encodePut(p: Put<Opened>, send: Upload, mode:NoteWriteMode, generation:number): Promise<WirePut> {
+        this.discardNotePut(p.op);
         const h = p.head, c = {item:h.item,inc:h.incarnation,op:h.op,rev:h.rev,epoch:h.epoch,path:await this.pathTag(h.path),deleted:h.deleted};
         if (h.vault !== this.vault || p.op !== h.op || p.inc !== c.inc || p.item !== h.item ||
             p.expect+1 !== h.rev || p.deleted !== h.deleted || p.epoch !== h.epoch || p.path !== h.path)
             throw Error("Inconsistent frozen attempt");
         // Reserve all fixed fields and the chunk lists in the actual wire encoder.
         const inline = Math.max(0, Math.floor((MAX_ENVELOPE - 256 - 16*p.release.length)/(1+p.keep.length)));
+        let candidate:NoteCheckpoint|undefined;
         const build = async (limit: number) => {
-            const first = await this.encodeHead(h,c,0,send,limit), keep: Content[] = [];
+            candidate = undefined;
+            const first = await this.encodeHead(h,c,0,send,limit,
+                mode==="legacy" ? undefined : base=>{candidate=base}, mode==="checkpoint-or-splice");
+            const keep: Content[] = [];
             for (const k of p.keep) {
                 if (k.vault!==h.vault || k.item!==h.item || k.incarnation!==h.incarnation || k.kind!==h.kind) throw Error("Mismatched kept item");
                 keep.push(await this.encodeHead(k,c,keep.length+1,send,limit));
@@ -325,12 +375,52 @@ export class ItemSeal {
         const length = (v: Awaited<ReturnType<typeof build>>) => 116 + 16*v.release.length +
             [v,...v.keep].reduce((n,e)=>n+8+e.head.length+32*e.chunks.length,0);
         const first = await build(Math.min(inline,MAX_CHUNK));
-        if (length(first) <= MAX_ENVELOPE) return first;
-        const small = await build(0);
-        if (length(small) > MAX_ENVELOPE) throw RangeError("Put exceeds frame capacity");
-        return small;
+        const wire = length(first) <= MAX_ENVELOPE ? first : await build(0);
+        if (length(wire) > MAX_ENVELOPE) throw RangeError("Put exceeds frame capacity");
+        if (candidate && candidate.origin!==c.rev)
+            this.deltaOpenBytes.set(wire,checkpointOpenBytes(candidate.bytes,wire.head.length-28));
+        if (candidate && generation===this.noteGeneration) this.remember(candidate,true);
+        return wire;
     }
-    open(c:Head,slot:number,fetch:Fetch,owner?:symbol){return this.allowance.run(()=>this.decode(c,slot,fetch),owner)}
+    isCheckpointDelta(wire:WirePut){return this.deltaOpenBytes.has(wire)}
+    canReopenDelta(wire:WirePut){return (this.deltaOpenBytes.get(wire)??0) <= this.budget}
+    clearNoteCheckpoints(){
+        this.noteGeneration++;
+        this.allowance.release(this);
+        this.allowance.release(this.pendingOwner);
+        this.checkpoint=undefined;
+        this.pendingCheckpoint=undefined;
+    }
+    discardNotePut(op:string){
+        if (this.pendingCheckpoint?.op===op) {
+            this.allowance.release(this.pendingOwner);
+            this.pendingCheckpoint=undefined;
+        }
+    }
+    private remember(base:NoteCheckpoint,pending=false) {
+        const size = 2 * base.text.length + 128 * base.chunks.length + 512;
+        if (size > this.budget) return;
+        const evict=()=>{if (pending) this.pendingCheckpoint=undefined; else this.checkpoint=undefined};
+        try {this.allowance.cache(pending?this.pendingOwner:this,size,evict)}
+        catch(e){evict();if(e instanceof TooLarge)return;throw e}
+        if (pending) this.pendingCheckpoint=base; else this.checkpoint=base;
+    }
+    // Call only after the ordinary Worker OK matches the durable in-flight attempt.
+    // Interleaved writes may evict this one-entry optimization; a miss costs a checkpoint.
+    hasPendingNotePut(op:string){return this.pendingCheckpoint?.op===op}
+    confirmNotePut(accepted:Pick<Opened,"op"|"rev"|"epoch"|"item"|"incarnation">) {
+        const pending=this.pendingCheckpoint;
+        if (!pending || pending.op!==accepted.op || pending.rev!==accepted.rev || pending.item!==accepted.item ||
+            pending.inc!==accepted.incarnation || pending.epoch!==accepted.epoch || pending.epoch!==this.keys.epoch) return false;
+        this.allowance.release(this.pendingOwner);
+        this.pendingCheckpoint=undefined;
+        this.remember(pending);
+        return this.checkpoint===pending;
+    }
+    open(c:Head,slot:number,fetch:Fetch,owner?:symbol){
+        const generation=this.noteGeneration;
+        return this.allowance.run(()=>this.decode(c,slot,fetch,false,generation),owner);
+    }
     retainOpened(owner:symbol,h:Opened){
         const bytes=this.sizes.get(h);
         if(bytes===undefined)throw Error("Unknown decoded item size");
@@ -362,14 +452,46 @@ export class ItemSeal {
             return {kind,content};
         });
     }
-    private async decode(c: Head, slot: number, fetch: Fetch,recoverContent=false): Promise<Opened> {
+    private async decode(c: Head, slot: number, fetch: Fetch,recoverContent=false,generation=this.noteGeneration): Promise<Opened> {
         if (!id(c.item) || !id(c.inc) || !id(c.op) || !nat(c.epoch) || !nat(c.rev) || !c.rev || !nat(slot) ||
             !tag(c.path) || typeof c.deleted !== "boolean" || c.chunks.length > MAX_MARK || !c.chunks.every(tag)) throw Error("Invalid wire coordinates");
         let body: Uint8Array, kind = "note";
         try {body = await this.decrypt("head",c.epoch,this.fields(c,kind,slot,c.chunks),c.head,this.budget+1)}
         catch (e) {if(!(e instanceof AuthenticationFailure))throw e;kind = "attachment"; body = await this.decrypt("head",c.epoch,this.fields(c,kind,slot,c.chunks),c.head,this.budget+1)}
-        let count = 0;
-        if (body[0] === 1) {
+        let count = 0, size = 0, origin = c.rev, checkpointBytes = 0;
+        let h: unknown, checkpointText: string | undefined;
+        if (body[0] === 2) {
+            if (slot || kind !== "note" || c.deleted) throw Error("Invalid checkpoint coordinates");
+            this.allowance.check(body.length * 3);
+            const manifest = parse(body.subarray(1));
+            if (!Array.isArray(manifest) || manifest.length !== 3) throw Error("Invalid checkpoint manifest");
+            const [header, length, splice] = manifest as unknown[];
+            validHead(header,recoverContent);
+            if (header.content !== "" || !validSplice(splice) || !nat(length) || !length ||
+                length + body.length * 6 > FILE_BYTES || splice[0] > length-splice[1] || c.chunks.length !== Math.ceil(length/P.PART_SIZE))
+                throw Error("Invalid checkpoint manifest");
+            // Account for the raw checkpoint, UTF-16 parse, splice result and sealed/decrypted piece.
+            this.allowance.check(checkpointOpenBytes(length,body.length));
+            const cached = this.checkpoint;
+            if (cached && cached.item === c.item && cached.inc === c.inc && cached.epoch === c.epoch &&
+                cached.origin < c.rev && cached.bytes === length && cached.chunks.length === c.chunks.length &&
+                cached.chunks.every((name,i) => name === c.chunks[i])) {
+                checkpointText = cached.text;
+                origin = cached.origin;
+            } else {
+                const base = parse(await this.readBody(c,fetch,length));
+                validHead(base,true);
+                if (base.vault !== this.vault || base.item !== c.item || base.incarnation !== c.inc ||
+                    base.epoch !== c.epoch || base.rev >= c.rev || typeof base.content !== "string")
+                    throw Error("Wrong checkpoint identity");
+                checkpointText = base.content;
+                origin = base.rev;
+            }
+            h = {...header, content:applyNoteSplice(checkpointText,splice)};
+            count = c.chunks.length;
+            checkpointBytes = length;
+            size = length + body.length * 6;
+        } else if (body[0] === 1) {
             const manifest = parse(body.subarray(1));
             if (!Array.isArray(manifest) || manifest.length!==2) throw Error("Invalid chunk manifest");
             const pieces: unknown = manifest[0], length: unknown = manifest[1];
@@ -378,18 +500,16 @@ export class ItemSeal {
             if (!length || typeof pieces!=="number" || pieces!==Math.ceil(length/P.PART_SIZE) || pieces>c.chunks.length)
                 throw Error("Invalid manifest length");
             this.allowance.check(Math.max(length*3,length+Math.min(length,P.PART_SIZE)+body.length));
-            const raw = new Uint8Array(length);
-            let offset = 0;
-            for (; count<pieces; count++) {
-                const part = await this.download(c.chunks[count]!,c.epoch,fetch,length-offset);
-                if (part.length!==Math.min(P.PART_SIZE,length-offset)) throw Error("Wrong body chunk size");
-                raw.set(part,offset); offset+=part.length;
-            }
-            body=raw;
+            body = await this.readBody(c,fetch,length);
+            count = pieces;
+            checkpointBytes = length;
         } else if (body[0] === 0) body=body.subarray(1);
         else throw Error("Unknown item representation");
-        this.allowance.check(body.length*3); // plain bytes and their decoded UTF-16 representation
-        const h = parse(body);
+        if (h === undefined) {
+            this.allowance.check(body.length*3); // plain bytes and their decoded UTF-16 representation
+            h = parse(body);
+            size = body.length;
+        }
         validHead(h,recoverContent);
         if(!recoverContent && !slot && !h.deleted && h.path===null)throw new InvalidPath("Missing live path");
         if (h.vault!==this.vault || h.kind!==kind || h.item!==c.item || h.incarnation!==c.inc ||
@@ -412,8 +532,24 @@ export class ItemSeal {
             await this.assemble(ref);
             await this.local.received?.epoch?.(ref,c.epoch);
         }
-        this.sizes.set(h,body.length*2);
+        if (generation===this.noteGeneration && !slot && !recoverContent && checkpointBytes && typeof h.content === "string" &&
+            checkpointBytes <= FILE_BYTES && h.content.length >= MIN_CHECKPOINT_UNITS) {
+            const value = checkpointText ?? h.content;
+            this.remember({item:c.item, inc:c.inc, epoch:c.epoch, rev:c.rev, op:c.op, origin, bytes:checkpointBytes,
+                chunks:c.chunks.slice(), text:value});
+        }
+        this.sizes.set(h,size*2);
         return h;
+    }
+    private async readBody(c:Head, fetch:Fetch, length:number) {
+        const raw = new Uint8Array(length);
+        for (let offset=0; offset<length; offset+=P.PART_SIZE) {
+            const expected = Math.min(P.PART_SIZE,length-offset);
+            const part = await this.download(c.chunks[offset/P.PART_SIZE]!,c.epoch,fetch,expected);
+            if (part.length !== expected) throw Error("Wrong body chunk size");
+            raw.set(part,offset);
+        }
+        return raw;
     }
     async sealRelay(item: string, value: unknown) {
         if (!id(item)) throw Error("Invalid relay item");

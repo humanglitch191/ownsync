@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as v from "./ownsync.ts";
+import {applyNoteSplice, noteSplice, packCheckpointNote, validSplice} from "../plugin/src/engine/client/noteSplice.ts";
 
 const FILE = new URL("./vectors.json", import.meta.url);
 const UPDATE = process.env.UPDATE_VECTORS === "1";
@@ -57,7 +58,21 @@ const rotationBytes = await v.encodeRecord(rotation, keys, I.nonce);
 const rotationHash = await v.recordHash(rotationBytes);
 const wrapArgs = { vmk: I.vmk1, vaultId: I.vaultId, epoch: 1, recordHash: rotationHash, ephemeral: eph };
 
+// A 0.2 chunked JSON checkpoint and a representation-2 head referencing its only
+// chunk. Regenerate the large source from this formula instead of pinning 256 KiB.
+const noteBase = {vault:inputs.vaultId,item:inputs.docId,incarnation:inputs.deviceA,epoch:0,rev:1,
+	kind:"note",version:1,path:"Research.md",deleted:false,content:"a".repeat(262144),last:{},op:inputs.deviceB};
+const noteEdit = {...noteBase, rev:2, content:"a".repeat(131072)+"🐳\r\n"+"a".repeat(131072), op:inputs.deviceC};
+const rawNote = new TextEncoder().encode(JSON.stringify(noteBase));
+const noteChunk = v.hex(await v.hmac(await v.engineKey(I.vmk0,I.vaultId,"chunk-name"),await v.sha256(rawNote)));
+const notePath = v.hex(await v.tablePathKey(await v.engineKey(I.vmk0,I.vaultId,"path"),noteBase.path));
+const deltaBody = packCheckpointNote(noteEdit,rawNote.length,noteSplice(noteBase.content,noteEdit.content)!);
+const deltaAAD = new TextEncoder().encode(JSON.stringify(["ownsync/engine",1,"head",noteBase.vault,0,
+	noteEdit.item,noteEdit.incarnation,"note",2,noteEdit.op,notePath,false,0,[noteChunk]]));
+const deltaHead = v.concat(I.nonce,await v.sealAead(await v.engineKey(I.vmk0,I.vaultId,"head"),I.nonce,deltaBody,deltaAAD));
+
 const outputs: Hex = {
+	noteCheckpointChunk:noteChunk, noteCheckpointPath:notePath, noteSpliceBody:v.hex(deltaBody), noteSpliceHead:v.hex(deltaHead),
 	sealKeyA: v.hex(await v.sealKey(I.vmk0, I.vaultId, A.id)),
 	nameKey: v.hex(await v.nameKey(I.vmk0, I.vaultId)),
 	authToken: v.hex(await v.authToken(I.vmk0, I.vaultId)),
@@ -99,6 +114,17 @@ if (UPDATE) writeFileSync(FILE, JSON.stringify({ inputs, outputs }, null, "\t") 
 
 test("outputs match the committed vectors", () => {
 	assert.deepEqual(outputs, UPDATE ? outputs : stored.outputs);
+});
+
+test("the checkpoint note vector reconstructs the edit from its full JSON checkpoint", async () => {
+	const sealed = O.noteSpliceHead;
+	const raw = await v.openAead(await v.engineKey(I.vmk0,I.vaultId,"head"),sealed.subarray(0,12),sealed.subarray(12),deltaAAD);
+	assert.deepEqual(raw,O.noteSpliceBody);
+	assert.equal(raw[0],2);
+	const [header,length,splice] = JSON.parse(new TextDecoder().decode(raw.subarray(1)));
+	assert.equal(length,rawNote.length);
+	assert.ok(validSplice(splice));
+	assert.deepEqual({...header,content:applyNoteSplice(noteBase.content,splice)},noteEdit);
 });
 
 test("envelope opens, and only in its own vault, document and header", async () => {

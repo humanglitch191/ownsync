@@ -9,7 +9,7 @@ import {InventorySocket} from "./inventorySocket.ts";
 import {MissingOpening,readInventory} from "./inventory";
 import type {openHeadList} from "./headList";
 import {ClientDatabase} from "./database.ts";
-import {LocalItem} from "./localItem.ts";
+import {LocalItem,type NoteResidency} from "./localItem.ts";
 import {conflictName} from "../../core/places";
 import {ItemSeal,openedLink,OpenBudget,TooLarge,InvalidPath,checkPath,checkNames,type OpenSnapshot,type Attachment,type Opened,type Value} from "./seal.ts";
 
@@ -40,7 +40,7 @@ export interface VaultAdapter {
     committed?(item:string,error?:unknown):void;
     presented?(item:string,local:Local):Promise<void>;
     readAttachment?(ref:Attachment):Promise<Uint8Array|undefined>;
-    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol, shared?:boolean): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
+    attach(h: Opened, readAttachment:(ref:Attachment)=>Promise<Uint8Array>, stored?:State<Opened,Value>, owner?:symbol, shared?:boolean): Promise<{disk:Value | undefined; adapter:Adapter<Opened,Value>; merge:MergeStrategy<Value>; path?:string|null; residency?:NoteResidency<Opened,Value>; join?:()=>Value|undefined; bind?:()=>void; unbind?:()=>void}>;
     status(value:Status):void;
     problem(item:string|undefined, error:unknown):void;
     presenceDetails?(item:string):{name:string;position?:unknown};
@@ -127,7 +127,7 @@ export class VaultClient {
     // item -> the dispatched put and the composite session key that sent it,
     // transient until disconnect or an answer. A reply is answered by the session
     // that dispatched the put, even when a newer incarnation of the item opened since.
-    private inflight = new Map<string,{op:string;key:string}>();
+    private inflight = new Map<string,{op:string;key:string;delta?:boolean}>();
     private noRoom=new Set<string>();
     private failed = new Set<string>();
     private blocked = new Set<string>();
@@ -147,6 +147,7 @@ export class VaultClient {
     private unopenedItems=new Set<string>();
     private settledOnce=false;
     private mapping?:StartupProgress;
+    private activeOpening?:Promise<string|undefined>;
     private generation=0;
     private status:Status="offline";
     private statusRevision=0;
@@ -248,6 +249,7 @@ export class VaultClient {
     async settled(){while(this.tasks.size)await Promise.all(this.tasks.values())}
     connect(){this.connection.connect()}
     disconnect(){
+        this.codec.clearNoteCheckpoints();
         for(const edit of this.clocks.values())this.cancelTick(edit);
         this.clearPresenceWake();this.recoveryAsked.clear();this.transportScope.abort();this.connection.disconnect();
     }
@@ -267,6 +269,7 @@ export class VaultClient {
             if(s!=="connecting")this.transportScope.abort();
             this.generation++;
             this.inflight.clear();
+            this.codec.clearNoteCheckpoints();
             for(const waiter of this.waiting.values())waiter.reject(Error("Connection changed"));
             this.waiting.clear();
             this.peers.clear();
@@ -295,6 +298,7 @@ export class VaultClient {
         return {vault:this.codec.vault,item:itemPart(item),incarnation:itemPart(incarnation),kind,
             version:1,rev:0,epoch:this.keys.epoch,op:"0".repeat(32),path:null,deleted:true,last:{},content:null};
     }
+    private commitReporter(item:string){return (error?:unknown)=>this.adapter.committed?.(item,error)}
     private open(h:Opened,owner?:symbol,stored?:State<Opened,Value>,attached?:(path:string|null)=>void,together?:ClientDatabase):Promise<Local> {
         const key=h.item+"/"+h.incarnation;
         this.current.set(h.item,key);
@@ -307,7 +311,7 @@ export class VaultClient {
             }
             const parts=await this.adapter.attach(h,ref=>this.codec.attachment(ref,owner),stored,owner,together!==undefined);
             const local=await LocalItem.open(together??this.db,{device:this.display,initialBase:this.initial(h.item,h.incarnation,h.kind),
-                committed:e=>this.adapter.committed?.(h.item,e),link:this.link,merge:parts.merge,adapter:parts.adapter,equal},parts.disk,()=>{
+                committed:this.commitReporter(h.item),residency:parts.residency,link:this.link,merge:parts.merge,adapter:parts.adapter,equal},parts.disk,()=>{
                 parts.bind?.();
                 if(!parts.join)return;
                 this.codec.checkOpened(h);
@@ -384,9 +388,38 @@ export class VaultClient {
     }
     get sessionId(){return this.screen}
     present(item:string){return [...this.peers.get(item)??[]].filter(([,peer])=>peer.expires>Date.now()).map(([id])=>id)}
-    async openKnown(){
+    async openKnown(activePath?:string,afterPriority?:()=>void){
         const progress=this.mapping=new StartupProgress();
-        try{await this.openStored(progress)}finally{progress.end()}
+        try{
+            if(activePath){
+                this.activeOpening=this.db.uniquePathKey(this.codec.vault,activePath)
+                    .then(key=>key && this.openPriority(key,activePath)).catch(()=>undefined);
+                await this.activeOpening;
+            }
+            afterPriority?.();
+            await this.openStored(progress);
+        }finally{progress.end()}
+    }
+    /** Hints only select candidates. Attach under the normal item chain, after
+     * confirming the identity and ruling out any order-dependent ownership. */
+    private async openPriority(key:string,activePath?:string){
+        if(!key.startsWith('item/'))return;
+        const {item,inc}=storedIdentity(key);
+        if(key!=='item/'+JSON.stringify([this.codec.vault,item,inc]))return;
+        return this.serialize(item,async()=>{
+            const row=await this.storedState(item,key), b=row?.base;
+            if(!row || !b || b.item!==item || b.incarnation!==inc || b.vault!==this.codec.vault ||
+                b.version!==1 || b.kind!=='note' || b.deleted || !(b.rev>0) || typeof b.content!=='string' ||
+                !b.path || row.intent || row.placement || row.replacement || row.pins.length ||
+                row.attempts?.some(a=>a.put.path!==b.path || a.put.deleted) ||
+                (activePath!==undefined ? b.path!==activePath : !row.dirty && !row.attempts?.length))return;
+            if(await this.db.uniquePathKey(this.codec.vault,b.path)!==key)return;
+            const siblings=await this.db.keys('item/'+JSON.stringify([this.codec.vault,item]).slice(0,-1)+',',2);
+            if(siblings.length!==1 || siblings[0]!==key)return;
+            checkPath(b.path);
+            await this.open(b,undefined,row);
+            return key;
+        });
     }
     /** Leading rows in order, with undefined for any that is not a plain settled note. A
      * failed scan, such as one unreadable row, answers for the first alone. */
@@ -425,21 +458,27 @@ export class VaultClient {
                 opened(key,base,path);
             });
         };
-        const keys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
-        for(let at=0;at<keys.length;){
-            const rows=await this.settledRows(keys.slice(at,at+OPEN_ROWS));
-            for(let i=0;i<rows.length;){
-                const run=await this.openTogether(keys,at,rows,i,open);
-                for(const [n,path] of run.entries()){
-                    const key=keys[at+i+n]!;
-                    if(path===undefined)await alone(key);
-                    else opened(key,rows[i+n]!.base,path);
+        const prefix='item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',';
+        let after:string|undefined;
+        while(true){
+            const keys=await this.db.keys(prefix,SCAN_ROWS,after);
+            for(let at=0;at<keys.length;){
+                const rows=await this.settledRows(keys.slice(at,at+OPEN_ROWS));
+                for(let i=0;i<rows.length;){
+                    const run=await this.openTogether(keys,at,rows,i,open);
+                    for(const [n,path] of run.entries()){
+                        const key=keys[at+i+n]!;
+                        if(path===undefined)await alone(key);
+                        else opened(key,rows[i+n]!.base,path);
+                    }
+                    i+=run.length;
+                    if(i<rows.length)await alone(keys[at+i++]!);
                 }
-                i+=run.length;
-                if(i<rows.length)await alone(keys[at+i++]!);
+                at+=rows.length;
+                progress.advance(keys[at-1]!);
             }
-            at+=rows.length;
-            progress.advance(keys[at-1]!);
+            if(keys.length<SCAN_ROWS)break;
+            after=keys[keys.length-1];
         }
         for(const [path,key] of pending){
             const item=storedIdentity(key).item;
@@ -544,6 +583,7 @@ export class VaultClient {
     private async readDisplacedCopy(copyItem:string,copyKey:string,content:Value|null){
         const copy=await this.storedItem(copyItem,copyKey);
         if(!copy||copy.missing)return undefined;
+        await copy.warm();
         const stored=(await copy.state()).base.content;
         return stored===content && copy.sample().value===content?copy:undefined;
     }
@@ -585,10 +625,16 @@ export class VaultClient {
             return {put:s,result:undefined};
         });
     }
-    async item(item:string):Promise<Local>{
+    async item(item:string,expose=true):Promise<Local>{
         const local=await this.storedItem(item);
         if(!local)throw Error("Item is unavailable");
+        await local.warm(expose);
         return local;
+    }
+    async review(item:string){
+        const local=await this.storedItem(item);
+        if(!local)throw Error("Item is unavailable");
+        return local.review();
     }
     async answerMissing(item:string,answer:"delete everywhere"|"bring back",expected?:{op:string;path:string},absent?:()=>Promise<boolean>){
         return this.serialize(item,async()=>{
@@ -628,6 +674,28 @@ export class VaultClient {
             !this.tasks.size && !this.touchedItems.size && !this.unopenedItems.size;
         if(!full && idle() && !(await this.db.keys(inbox)).length && idle() &&
             !(await this.db.keys(this.prefix+"snapshot/")).length && idle())return;
+        const attempted=new Set<string>();
+        if(full && this.mapping){
+            const priority=async(key:string)=>{
+                const {item,inc}=storedIdentity(key);
+                try{
+                    await this.serialize(item,async()=>{
+                        if(this.current.get(item)!==item+'/'+inc)return;
+                        attempted.add(key);
+                        this.touchedItems.add(item);
+                        await this.drain(item);await this.publish(item);
+                    });
+                }catch(error){this.adapter.problem(item,error)}
+            };
+            const active=await this.activeOpening;
+            if(active)await priority(active);
+            // Bound speculative work. The full pass below also handles old rows,
+            // stale hints, complicated placements and additional pending items.
+            const hints=await this.db.pendingItemKeys(this.codec.vault,8).catch(()=>[]);
+            for(const key of hints){
+                if(key!==active && await this.openPriority(key).catch(()=>undefined))await priority(key);
+            }
+        }
         const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
         const paused=new Set(full ? (await this.db.keys(this.prefix+"oversize/")).map(k=>k.slice(k.lastIndexOf("/")+1)) : []);
         const pendingKeys=await this.db.keys(inbox);
@@ -688,6 +756,10 @@ export class VaultClient {
         const mapping=full?this.mapping:undefined, quiet:string[]=[];
         for(const item of ids){
             const keys=rows.get(item);
+            // The early attempt was this item's pass, including a refused send
+            // or transient failure. Keep its mark for the next connection.
+            if(keys?.length===1 && attempted.has(keys[0]!) && !inboxItems.has(item) &&
+                revision===this.statusRevision)continue;
             if(mapping && keys?.length===1 && !inboxItems.has(item) && !paused.has(item) &&
                 !this.touchedItems.has(item) && !this.unopenedItems.has(item))quiet.push(keys[0]!);
             else recoverItem(item);
@@ -757,7 +829,7 @@ export class VaultClient {
             this.touchedItems.has(item) || this.unopenedItems.has(item) || this.inflight.has(item) || this.clocks.has(item) ||
             this.focused.has(item) || this.failed.has(item) || this.blocked.has(item) || this.noRoom.has(item) ||
             this.oversized.has(item))return false;
-        try{return local.sample().value===text}catch{return false}
+        try{return local.sampleRow(row!).value===text}catch{return false}
     }
     // Run inside the item's chain. The shared mark belongs to every incarnation,
     // including one that has yet to open successfully.
@@ -810,6 +882,17 @@ export class VaultClient {
                 if(!local)return;
                 const head=f.t==="refused"?f.head:null;
                 if(head && head.item!==item)throw Error("Wrong refusal item");
+                if(f.t==="refused"){
+                    this.codec.discardNotePut(f.op);
+                    // Retry the exact frozen CAS once with complete content. Its old head may
+                    // itself reference the missing piece, so opening that head cannot repair it.
+                    if(f.reason==="chunk" && flight[1].delta && this.inflight.get(item)===flight[1]){
+                        this.codec.clearNoteCheckpoints();
+                        this.inflight.delete(item);
+                        await this.publish(item,true,flight[1].key,undefined,f.op);
+                        return;
+                    }
+                }
                 const other=!!head && head.inc!==(await local.state()).base.incarnation;
                 // A same-incarnation head we cannot apply leaves the put in
                 // flight, as an opening failure does. Keep its durable attempt.
@@ -826,6 +909,11 @@ export class VaultClient {
                             if(h.op!==f.op || h.rev!==f.rev)throw Error("Clash readback does not match");
                             await this.adopt(local,h,owner);
                         }else await local.receive({kind:"ok",op:f.op,rev:f.rev},()=>{if(attempt)this.codec.checkLive(attempt.put.epoch)});
+                        if(attempt && this.codec.hasPendingNotePut(f.op) && this.inflight.get(item)===flight[1]){
+                            const {base}=await local.state();
+                            if(base.op===f.op && base.rev===f.rev && base.epoch===attempt.put.epoch)
+                                this.codec.confirmNotePut(base);
+                        }
                     }
                     else {
                         // A head from another incarnation of this item id can never apply to
@@ -1190,7 +1278,7 @@ export class VaultClient {
             }
         });
     }
-    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item),confirmed?:string):Promise<void> {
+    private async publish(item:string,recheckUnchanged=true,key=this.current.get(item),confirmed?:string,fullOp?:string):Promise<void> {
         if(this.noRoom.has(item) || this.failed.has(item) || await this.sizePaused(item))return;
         const local=key===undefined?undefined:await this.sessions.get(key); if(!local)return;
         const state=await local.state(), rev=state.placement?.fetchRevision;
@@ -1227,7 +1315,7 @@ export class VaultClient {
             // Dispatch has consumed the failed verification. Recheck the recovered no-op once.
             const before=intent.sample, live=local.sample();
             if(live.generation===before.generation && live.diskGeneration===before.diskGeneration && live.value===before.value)
-                return this.publish(item,false,key,confirmed);
+                return this.publish(item,false,key,confirmed,fullOp);
         }
         await local.finish();
         await this.adapter.presented?.(item,local);
@@ -1243,7 +1331,7 @@ export class VaultClient {
             ref.stage && (await this.db.keys(this.prefix+"chunk/"+ref.stage+"/")).length))await this.attachmentWritten(item,ref);
         await local.freeze();
         if(rev===undefined && (await local.state()).placement?.fetchRevision!==undefined &&
-            (this.status==="synced" || this.status==="daily limit"))return this.publish(item,true,key);
+            (this.status==="synced" || this.status==="daily limit"))return this.publish(item,true,key,confirmed,fullOp);
         if(this.status!=="synced" || this.inflight.has(item) || this.blocked.has(item))return;
         let p=await local.enqueue();
         if(p && p.epoch!==this.keys.epoch){
@@ -1256,11 +1344,23 @@ export class VaultClient {
         // gated sweeps, and the settle clear runs before this pass's tasks.
         this.touchedItems.add(item);
         const generation=this.generation;
-        let wire;
-        try{wire=await this.codec.put(p,piece=>this.upload(piece))}
-        catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
-        if(generation===this.generation && this.connection.send({t:"put",...wire}))
-            this.inflight.set(item,{op:p.op,key:item+"/"+p.inc});
+        const allowed=()=>this.connection.canSendCheckpointNotes?.()===true;
+        const checkpoint=p.head.kind==="note" && allowed();
+        try{
+            const mode=checkpoint ? (fullOp===p.op ? "checkpoint" : "checkpoint-or-splice") : "legacy";
+            let wire=await this.codec.put(p,piece=>this.upload(piece),mode);
+            if(generation!==this.generation || !this.connection.canWrite(p.epoch)){
+                this.codec.discardNotePut(p.op);
+                return;
+            }
+            if(checkpoint && (!allowed() || !this.codec.canReopenDelta(wire))){
+                this.codec.discardNotePut(p.op);
+                wire=await this.codec.put(p,piece=>this.upload(piece));
+            }
+            if(generation===this.generation && this.connection.canWrite(p.epoch) && this.connection.send({t:"put",...wire}))
+                this.inflight.set(item,{op:p.op,key:item+"/"+p.inc,delta:this.codec.isCheckpointDelta(wire)});
+            else this.codec.discardNotePut(p.op);
+        }catch(e){if(e instanceof TooLarge){await this.pauseSize(item);return}throw e}
     }
     // All three entry points use the core's guarded, copy-first replacement.
     async replace(item:string,value:Value,screen:Sample<Value>,op:string,release:VersionKey[]=[]){

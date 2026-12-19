@@ -10,6 +10,13 @@ function plainNote<B extends Header,C>(s:State<B,C>){
 }
 type Stored<B extends Header,C> = State<B,C> & {session?:string; lastReport?:number};
 
+export interface NoteResidency<B extends Header,C> {
+    cold():boolean;
+    settled(row:State<B,C>):void;
+    restore(row:State<B,C>):void;
+    sample(row:State<B,C>):Sample<C>;
+}
+
 interface Parts<B extends Header, C> {
     committed?(error?:unknown):void;
     device: string;
@@ -18,6 +25,7 @@ interface Parts<B extends Header, C> {
     adapter: Adapter<B, C>;
     merge: MergeStrategy<C>;
     equal?: (a: C, b: C) => boolean;
+    residency?:NoteResidency<B,C>;
 }
 
 /** A session on one durable item. Never retain a synchronous Item between
@@ -27,14 +35,32 @@ export class LocalItem<B extends Header, C> {
     private readonly key: string;
     private readonly session = crypto.randomUUID();
     private live: Live = {};
+    private exposed=false;
     sample(){return this.parts.adapter.sample()}
+    sampleRow(row:State<B,C>){
+        if(!this.parts.residency?.cold())return this.sample();
+        if((row as Stored<B,C>).session!==this.session)throw Error('Local item session superseded');
+        return this.parts.residency.sample(row);
+    }
+    review(){
+        return this.db.update<Stored<B,C>,{state:State<B,C>;screen:Sample<C>;missing:boolean}>(this.key,row=>{
+            if(!row || row.session!==this.session)throw Error('Local item session superseded');
+            return {result:{state:row,screen:this.sampleRow(row),missing:this.missing}};
+        });
+    }
+    async warm(expose=false){
+        // A public handle can be sampled synchronously for the rest of its life.
+        if(expose)this.exposed=true;
+        if(this.parts.residency?.cold())await this.db.update<Stored<B,C>,void>(this.key,row=>{
+            if(!row || row.session!==this.session)throw Error('Local item session superseded');
+            this.parts.residency!.restore(row);
+            return {result:undefined};
+        });
+    }
     get missing() { return this.live.absence === "ask" }
     answerMissing(answer: "delete everywhere" | "bring back") {return this.turn(item=>item.answerMissing(answer))}
     private saveOrder = 0;
-    private readonly initial: B;
-
-    private constructor(private readonly db: ClientDatabase, private readonly parts: Parts<B,C>) {
-        const h = this.initial = structuredClone(parts.initialBase);
+    private constructor(private readonly db: ClientDatabase, private readonly parts: Omit<Parts<B,C>,'initialBase'>,h:B) {
         this.key = 'item/' + JSON.stringify([h.vault,h.item,h.incarnation]);
     }
 
@@ -42,22 +68,25 @@ export class LocalItem<B extends Header, C> {
      * The host serializes its disk observations and supplies the same sample
      * generation it would use for an ordinary guarded projection. */
     static async open<B extends Header,C>(db: ClientDatabase, parts: Parts<B,C>, disk: C | undefined, join?:()=>{base:B;disk:C}|undefined) {
-        const item = new LocalItem(db,parts);
+        const {initialBase,...ports}=parts, initial=structuredClone(initialBase);
+        const item = new LocalItem(db,ports,initial);
         const observation = structuredClone(disk);
         let adopted:{base:B;disk:C}|undefined;
-        await item.turn(core=>core.startup(adopted?.disk??observation),true,()=> (adopted=join?.())?.base);
+        await item.turn(core=>core.startup(adopted?.disk??observation),()=> (adopted=join?.())?.base??initial,true);
         return item;
     }
 
-    private async turn<R>(action: (item: Item<B,C>, state: Stored<B,C>, session: Live) => R, opening=false, seed?:()=>B|undefined): Promise<R> {
-        let session: Live, wrote=false;
+    private async turn<R>(action: (item: Item<B,C>, state: Stored<B,C>, session: Live) => R, seed?:()=>B, rest=false): Promise<R> {
+        let session: Live, wrote=false, settled:Stored<B,C>|undefined;
         const result=await this.db.update<Stored<B,C>,R>(this.key, old => {
-            const draft = old ?? {base: seed?.()??this.initial, pins: [], writer: crypto.randomUUID().replace(/-/g,'')};
-            if(opening){
+            const draft = old ?? (seed && {base: seed(), pins: [], writer: crypto.randomUUID().replace(/-/g,'')});
+            if(!draft)throw Error('Local item session superseded');
+            if(seed){
                 draft.session=this.session;
                 draft.lastReport=0;
             }else if(draft.session!==this.session)throw Error('Local item session superseded');
-            let changed = opening || !old;
+            if(this.parts.residency?.cold())this.parts.residency.restore(draft);
+            let changed = !!seed || !old;
             const store = {
                 read: () => draft,
                 transaction(change: (state: State<B,C>) => void) {
@@ -76,10 +105,12 @@ export class LocalItem<B extends Header, C> {
                 if(draft.mine!==undefined && same(draft.mine,base)) delete draft.mine;
             }
             wrote=changed;
+            if(rest && this.parts.residency)settled=draft;
             return changed ? {put: draft, result} : {result};
         }).catch(error=>{this.parts.committed?.(error);throw error});
         if(wrote)this.parts.committed?.();
         this.live=session!;
+        if(settled && !this.missing && !this.exposed)this.parts.residency!.settled(settled);
         return result;
     }
 
@@ -138,9 +169,9 @@ export class LocalItem<B extends Header, C> {
                 const next={op:attempt.put.op,generation:session.generation};
                 session.snapshots=base?[base,next]:[next];
             }
-        });
+        },undefined,true);
     }
-    enqueue() { return this.turn(item => item.enqueue()); }
+    enqueue() { return this.turn(item => item.enqueue(),undefined,true); }
     retry(placement?: {path: string | null; deleted: boolean}, at = this.parts.adapter.sample()) {
         const place = structuredClone(placement);
         const sample = structuredClone(at);

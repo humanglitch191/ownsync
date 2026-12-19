@@ -17,6 +17,24 @@ interface Joined {
     reject: (error: unknown) => void;
 }
 
+// These are the possible path claims in attach(), including an interrupted move.
+// Index authoritative fields so pre-upgrade rows also participate in collision checks.
+const claimFields = ['base.path', 'previousPath', 'placement.path', 'intent.base.path'];
+
+function putRow(kv: IDBObjectStore, key: string, value: unknown) {
+    if (key.startsWith('item/') && value && typeof value === 'object') {
+        const row = value as {base?: {vault?: string}; dirty?: boolean; attempts?: unknown[];
+            placement?: unknown; intent?: unknown; replacement?: unknown; pendingVault?: string};
+        if (row.dirty || row.attempts?.length || row.placement || row.intent || row.replacement)
+            value = {...row, pendingVault: row.base?.vault};
+        else if ('pendingVault' in row) {
+            const {pendingVault, ...rest} = row;
+            value = rest;
+        }
+    }
+    kv.put(value, key);
+}
+
 /** Each callback runs inside the get success event of one strict read/write
  * transaction. There is no await between reading the old row and replacing it.
  * The returned promise publishes the result only on transaction completion. */
@@ -25,8 +43,12 @@ export class ClientDatabase {
 
     constructor(name: string, factory: IDBFactory = indexedDB) {
         this.connection = new Promise((resolve, reject) => {
-            const request = factory.open(name, 1);
-            request.onupgradeneeded = () => request.result.createObjectStore('kv');
+            const request = factory.open(name, 2);
+            request.onupgradeneeded = event => {
+                const kv = event.oldVersion ? request.transaction!.objectStore('kv') : request.result.createObjectStore('kv');
+                for (const field of claimFields) kv.createIndex(field, ['base.vault', field]);
+                kv.createIndex('pendingVault', 'pendingVault');
+            };
             request.onerror = () => reject(request.error ?? Error("Local database open failed"));
             request.onsuccess = () => {
                 const db = request.result;
@@ -52,7 +74,7 @@ export class ClientDatabase {
                     const next = change(request.result);
                     result = next.result;
                     if (next.remove) kv.delete(key);
-                    else if ('put' in next) kv.put(next.put, key);
+                    else if ('put' in next) putRow(kv, key, next.put);
                 } catch (err) {
                     failure = err;
                     tx.abort();
@@ -121,11 +143,35 @@ export class ClientDatabase {
         });
     }
 
-    async keys(prefix: string, limit?: number): Promise<string[]> {
+    async uniquePathKey(vault: string, path: string): Promise<string | undefined> {
+        const db = await this.connection;
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('kv'), kv = tx.objectStore('kv');
+            const reads = claimFields.map(field => kv.index(field).getAllKeys([vault, path], 2));
+            tx.onabort = () => reject(abortError(tx));
+            tx.oncomplete = () => {
+                const claims = new Set(reads.flatMap(read => read.result));
+                const [key] = claims;
+                resolve(claims.size === 1 && typeof key === 'string' ? key : undefined);
+            };
+        });
+    }
+
+    async pendingItemKeys(vault: string, limit: number): Promise<string[]> {
         const db = await this.connection;
         return new Promise((resolve, reject) => {
             const tx = db.transaction('kv');
-            const keys = tx.objectStore('kv').getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'), limit);
+            const read = tx.objectStore('kv').index('pendingVault').getAllKeys(vault, limit);
+            tx.onabort = () => reject(abortError(tx));
+            tx.oncomplete = () => resolve(read.result.map(String));
+        });
+    }
+
+    async keys(prefix: string, limit?: number, after?:string): Promise<string[]> {
+        const db = await this.connection;
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('kv');
+            const keys = tx.objectStore('kv').getAllKeys(IDBKeyRange.bound(after??prefix, prefix + '\uffff',after!==undefined), limit);
             tx.onabort = () => reject(abortError(tx));
             tx.oncomplete = () => resolve(keys.result.map(String));
         });
@@ -229,7 +275,7 @@ export class ClientDatabase {
                     try {
                         const next = joined.change(request.result);
                         if (next.remove) kv.delete(joined.key);
-                        else if ('put' in next) kv.put(next.put, joined.key);
+                        else if ('put' in next) putRow(kv, joined.key, next.put);
                         settle.push(() => joined.resolve(next.result));
                     } catch (error) { settle.push(() => joined.reject(error)); }
                 };

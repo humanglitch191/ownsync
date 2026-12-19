@@ -9,6 +9,25 @@ Node >= 22.18 is required (CI uses 26; `.nvmrc` pins 26). Install `plugin/` firs
 
 In `plugin/`, `npm run dev` watches the sources. A production `npm run build` requires a positive integer `OWNSYNC_OPEN_BYTES`. It is the release opening allowance in bytes. Releases use 41943040 (40 MiB), enough to open an attachment up to the default 20 MiB Largest attachment. The build writes `main.js` and bundles the lazy move reader inside it. The installed package also needs `manifest.json` and `styles.css`.
 
+## Testing a 0.3 upgrade
+
+Use a disposable profile for upgrade tests. Opening a device replica upgrades its local IndexedDB schema from version 1 to version 2 to index paths and pending work. The vault identity and typing copies use separate databases. An older client that explicitly opens version 1 gets a `VersionError` on the upgraded replica. Keep the upgraded client available to recover pending local work. Never clear the database to silence a version error.
+
+## Experimental builds for 0.3
+
+Use a disposable vault and a separate output file for each variant. Run these commands in `plugin/` after the normal typecheck.
+
+```sh
+out=$(mktemp -d)
+export OWNSYNC_OPEN_BYTES=41943040
+node esbuild.config.mjs --variant=daily --outfile="$out/daily.js"
+node esbuild.config.mjs --checkpoint-notes --outfile="$out/checkpoints.js"
+```
+
+The daily variant omits the legacy migration reader. Use the complete build to migrate an old vault before switching to this variant. The default release includes the reader.
+
+The checkpoint variant requests the [checkpoint note format](PROTOCOL.md#optional-checkpoint-notes-in-03) when creating a new vault. This is a permanent format choice on a supporting Worker. Every device that joins that vault needs a compatible client, including devices returning after being offline. Keep the Worker compatible for the lifetime of that vault. Ordinary 0.3 builds can join a checkpoint vault. Installing the variant on an existing vault leaves its format unchanged.
+
 ## Releasing
 
 `node scripts/sync-manifest.mjs 0.2.7` sets the version in `plugin/manifest.json` and `plugin/package.json`, updates `server/src/dashboard.ts`, and updates `manifest.json` and `versions.json` at the root. Commit, then sign and tag with `scripts/sign-release.sh` and push the tag: the release workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` with build provenance, where Obsidian's plugin browser picks them up.

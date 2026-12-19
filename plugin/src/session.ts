@@ -4,6 +4,7 @@ import {hex,sha256} from '../../protocol/ownsync';
 import {Transaction,type Text} from '@codemirror/state';
 import {EditorView,ViewPlugin} from '@codemirror/view';
 import {VaultClient,type VaultAdapter} from './engine/client/vault';
+import type {NoteResidency} from './engine/client/localItem';
 import {publishInventory} from './engine/client/inventory';
 import {ClientDatabase} from './engine/client/database';
 import {OpenBudget,TooLarge,checkPath,validVaultPath,type Opened,type Value,type Attachment} from './engine/client/seal';
@@ -20,6 +21,10 @@ import {conflictName} from './core/places';
 import type {WaitingItem} from './ui/status';
 
 const equal=(a:Value,b:Value)=>typeof a==='string'||typeof b==='string'?a===b:a.hash===b.hash&&a.size===b.size;
+const mergeValues=(b:Value,m:Value,r:Value)=>typeof b==='string'&&typeof m==='string'&&typeof r==='string'
+    ?markdownStrategy(b,m,r):keepBoth(b,m,r);
+// Charge UTF-16 bytes. Visible editors and private work keep their exact observations.
+const WARM_NOTE_BYTES=2<<20, WARM_NOTES=1024;
 type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
     deviceName():string;
     notice(n:NonNullable<State<Opened,Value>['notices']>[number]):Promise<void>;
@@ -28,6 +33,7 @@ type UI=Pick<VaultAdapter,'status'|'problem'|'itemStatus'> & {
 };
 class EnrollmentDeferred extends Error {}
 type Location={path:string|null;disk:Value|undefined;generation:number;diskGeneration:number;item:string;inc:string;kind:string;view?:EditorView;
+    cold?:{op:string;rev:number;path:string}; waking?:Promise<void>; warmBytes?:number;
     // At most the latest verified document for this location, until its host
     // report, a guarded disk installation, a newer editor or a binding change.
     pendingEditor?:{file:TFile;doc:Text};
@@ -41,6 +47,8 @@ export class VaultSession extends Component {
     // Shadow indexes of paths and loc.disk: every mutation must maintain them (see move and setDisk).
     private byItem=new Map<string,string>();
     private byDisk=new Map<string,string>();
+    private warmNoteBytes=0;
+    private warmNotes=0;
     private files:Files;
     private inventory:VaultInventory;
     private buffered:(()=>Promise<void>)[]|undefined=[];
@@ -53,7 +61,7 @@ export class VaultSession extends Component {
     // editorInfoField.file is a live getter, even on a transaction's startState.
     // Keep the document's owner across startup, path changes and CM setState.
     private documents=new WeakMap<EditorView,{
-        file:TFile|null;doc:Text;baseline:Text;pending:boolean;
+        file:TFile|null;doc:Text;baseline:Text;pending:boolean;warming?:boolean;
         watch?:{location:Location;copy:TypingCopy;verified:boolean};
     }>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
@@ -148,10 +156,7 @@ export class VaultSession extends Component {
             if(await this.client.itemStatus(id)!=='too large for this device')ids.push(id);
         return ids;
     }
-    async review(item:string){
-        const local=await this.client.item(item),state=await local.state();
-        return {state,screen:local.sample(),missing:local.missing};
-    }
+    review(item:string){return this.client.review(item)}
     quarantined(){return this.client.quarantinedDeliveries()}
     recoverQuarantined(item:string,seq:number){return this.client.recoverUnreadable(item,seq)}
     dropQuarantined(item:string,seq:number){return this.client.dropQuarantined(item,seq)}
@@ -200,7 +205,10 @@ export class VaultSession extends Component {
     private move(loc:Location,path:string|null){
         loc.moving=undefined;
         loc.typedFrom=undefined;
-        if(!path)loc.pendingEditor=undefined;
+        if(!path){
+            loc.pendingEditor=undefined;
+            this.releaseWarmBytes(loc);
+        }
         if(loc.path && this.paths.get(loc.path)===loc){
             this.unindex(loc);
             this.paths.delete(loc.path);
@@ -224,13 +232,21 @@ export class VaultSession extends Component {
         if(loc.path&&typeof loc.disk==='object'&&this.byDisk.get(`${loc.disk.hash}:${loc.disk.size}`)===loc.path)
             this.byDisk.delete(`${loc.disk.hash}:${loc.disk.size}`);
     }
+    private releaseWarmBytes(loc:Location){
+        if(loc.warmBytes!==undefined){
+            this.warmNoteBytes-=loc.warmBytes;this.warmNotes--;loc.warmBytes=undefined;
+        }
+    }
     private setDisk(loc:Location,disk:Value|undefined){
+        this.releaseWarmBytes(loc);
         if(loc.path&&typeof loc.disk==='object'&&this.byDisk.get(`${loc.disk.hash}:${loc.disk.size}`)===loc.path)
             this.byDisk.delete(`${loc.disk.hash}:${loc.disk.size}`);
         loc.disk=disk;
+        loc.cold=undefined;
         if(loc.path&&typeof disk==='object')this.byDisk.set(`${disk.hash}:${disk.size}`,loc.path);
     }
-    private sample(loc:Location){
+    private sample(loc:Location,baseline?:string){
+        if(loc.cold && baseline===undefined)throw Error('Note observation needs its durable base');
         // A native rename can move the editor before its queued placement runs.
         // Sample that editor so outsideSave can preserve both versions.
         const moved=loc.moving;
@@ -260,7 +276,7 @@ export class VaultSession extends Component {
         // Undo can leave nothing for Obsidian to write on close. While the
         // editor is open a delayed save may still move disk away from it.
         if(!cm && loc.pendingEditor && text===loc.disk)loc.pendingEditor=undefined;
-        return {value:text??loc.disk??(loc.kind==='note'?'':this.client.emptyAttachment()),
+        return {value:text??loc.disk??baseline??(loc.kind==='note'?'':this.client.emptyAttachment()),
             generation:loc.generation,diskGeneration:loc.diskGeneration};
     }
     private openingReads:((lock:symbol)=>Promise<void>)[]=[];
@@ -372,11 +388,44 @@ export class VaultSession extends Component {
             if(this.paths.has(path) || this.byItem.has(h.item))throw Error('Path changed during open: '+path);
             this.move(loc,path);
         }
-        const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
-            conflictName(rejected??original??'Recovered',h.item),intent=>this.write(loc,intent),equal);
         const join=stored?undefined:await this.joinCandidate(h,loc,owner).catch(()=>undefined);
-        return {disk,path:loc.path,adapter,join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:(b:Value,m:Value,r:Value)=>
-            typeof b==='string'&&typeof m==='string'&&typeof r==='string'?markdownStrategy(b,m,r):keepBoth(b,m,r)};
+        return {disk,path:loc.path,...this.ports(loc),join,bind,unbind:join||bind?()=>this.move(loc,null):undefined,merge:mergeValues};
+    }
+    // Long-lived ports close over the location only. The attach frame also holds
+    // the input row, disk observation, and any pending join or recovery operands.
+    private ports(loc:Location){
+        const adapter=new ProjectionPort<Opened,Value>(()=>this.sample(loc),(original,rejected)=>
+            conflictName(rejected??original??'Recovered',loc.item),intent=>this.write(loc,intent),equal);
+        if(loc.kind!=='note')return {adapter};
+        const baseText=(row:State<Opened,Value>)=>{
+            const b=row.base,cold=loc.cold;
+            if(!cold || b.vault!==this.client.codec.vault || b.kind!=='note' ||
+                b.item!==loc.item || b.incarnation!==loc.inc || b.op!==cold.op ||
+                b.rev!==cold.rev || b.path!==cold.path || b.deleted || typeof b.content!=='string')
+                throw Error('Stored note changed while inactive');
+            return b.content;
+        };
+        const residency:NoteResidency<Opened,Value>={
+            cold:()=>!!loc.cold,
+            restore:row=>{if(loc.cold)this.setDisk(loc,baseText(row))},
+            sample:row=>this.sample(loc,baseText(row)),
+            settled:row=>{
+                this.releaseWarmBytes(loc);
+                const b=row.base,path=loc.path;
+                if(!path || b.path!==path || b.deleted || !b.rev || typeof b.content!=='string' ||
+                    this.paths.get(path)!==loc || loc.disk!==b.content || loc.pendingEditor || loc.view || loc.waking ||
+                    row.dirty || row.intent || row.placement || row.replacement || row.mine!==undefined ||
+                    row.disk!==undefined || row.pins.length || row.attempts?.length || row.notices?.length)return;
+                const bytes=2*b.content.length;
+                if(this.warmNotes<WARM_NOTES && this.warmNoteBytes+bytes<=WARM_NOTE_BYTES){
+                    this.warmNoteBytes+=bytes;this.warmNotes++;loc.warmBytes=bytes;return;
+                }
+                if(this.startupEditors?.mayHave(this.app,path)!==false && hasOpenNote(this.app,path))return;
+                loc.cold={op:b.op,rev:b.rev,path};
+                loc.disk=undefined;
+            }
+        };
+        return {adapter,residency};
     }
     private async write(loc:Location,q:Projection<Opened,Value>):Promise<Install>{
         const {vault}=this.app,from=loc.path,to=q.base.path;
@@ -520,7 +569,7 @@ export class VaultSession extends Component {
         if(!loc){if(kind!=='delete')await this.enroll(file);return}
         await this.client.serialize(loc.item,async()=>{
             if(this.paths.get(path)!==loc||this.closed||this.client.pausedForDisk(loc.item))return;
-            const local=await this.client.item(loc.item);
+            const local=await this.client.item(loc.item,false);
             if(this.paths.get(path)!==loc)return;
             const adapter=this.app.vault.adapter;
             if(kind==='delete'){
@@ -635,7 +684,7 @@ export class VaultSession extends Component {
                     const target=to+path.slice(from.length);
                     await this.client.serialize(loc.item,async()=>{
                         if(loc.path!==path)return;
-                        await (await this.client.item(loc.item)).retry(this.included(target)?{path:target,deleted:false}:{path:null,deleted:true});
+                        await (await this.client.item(loc.item,false)).retry(this.included(target)?{path:target,deleted:false}:{path:null,deleted:true});
                         this.move(loc,this.included(target)?target:null);
                     });
                     await this.client.flush(loc.item);
@@ -649,11 +698,16 @@ export class VaultSession extends Component {
         // The walk runs alongside the connection and openKnown(); enrollment
         // waits for a complete snapshot instead of delaying the socket. A failed
         // walk is rethrown after openKnown so the normal startup retry remains.
-        const inventoryOutcome=this.inventory.refresh().then(()=>({ok:true} as const),(error:unknown)=>{
+        const discover=()=>this.inventory.refresh().then(()=>({ok:true} as const),(error:unknown)=>{
             const failure=error instanceof Error?error:new Error('Vault discovery failed');
             if(!(error instanceof Error))(failure as Error&{cause?:unknown}).cause=error;
             return {ok:false,error:failure} as const;
         });
+        // A flat root listing can visit every file before IndexedDB gets its
+        // first turn. Start that walk after checking a visible active note.
+        const activeFile=this.app.workspace.getActiveFile?.();
+        let inventoryOutcome=activeFile?.extension.toLowerCase()==='md'?undefined:discover();
+        const inventory=()=>inventoryOutcome??=discover();
         let enrolling:Promise<void>|undefined;
         const enrollFiles=()=>enrolling??=(async()=>{
             for(const file of this.inventory.files()){
@@ -663,7 +717,7 @@ export class VaultSession extends Component {
             }
         })();
         const enrollAfterDiscovery=async()=>{
-            const outcome=await inventoryOutcome;
+            const outcome=await inventory();
             if(outcome.ok)await enrollFiles();
         };
         this.joining=!(await this.client.itemIds(false,1)).length;
@@ -713,8 +767,9 @@ export class VaultSession extends Component {
         const editors=this.startupEditors=new StartupEditors();
         try{
             if(initial&&!this.closed)this.client.connect();
-            await this.client.openKnown();
-            const discovery=await inventoryOutcome;
+            const activePath=workspace.activeEditor?.file?.path??activeFile?.path;
+            await this.client.openKnown(activePath,()=>{void inventory()});
+            const discovery=await inventory();
             if(!discovery.ok)throw discovery.error;
             if(!this.joining)await enrollFiles();
         }finally{
@@ -782,6 +837,34 @@ export class VaultSession extends Component {
         // document without its disk text. Keep the original baseline instead: the next
         // update, or the end of start(), compares it with the text that was read.
         if(this.buffered && unread.has(loc))return owner;
+        if(loc.cold){
+            // Save the editor's original baseline above. A keystroke can arrive
+            // before the durable read finishes, including in another split.
+            if(!loc.waking){
+                loc.waking=this.client.item(loc.item,false).then(()=>{}).finally(()=>{loc.waking=undefined});
+            }
+            if(!owner.warming){
+                owner.warming=true;
+                const opening=owner;
+                this.track(loc.waking.catch(error=>this.ui.problem(loc.item,error)).then(async()=>{
+                    opening.warming=false;
+                    if(!loc.cold && !this.closed && this.documents.get(view)===opening && file &&
+                        loc.path===file.path && this.paths.get(file.path)===loc && noteEditors(this.app,file.path).has(view)){
+                        this.watch(view,view.state.doc);
+                        if(opening.watch){
+                            if(opening.watch.verified && !opening.baseline.eq(opening.doc))
+                                this.event(()=>this.client.flush(loc.item));
+                            return;
+                        }
+                    }
+                    // The split closed or switched documents before its read.
+                    // Preserve intervening typing as a reviewable unverified copy.
+                    if(!opening.baseline.eq(opening.doc))
+                        await this.typingCopy(loc,false).attach(opening.baseline,opening.doc);
+                }));
+            }
+            return owner;
+        }
         const reference=typeof loc.disk==='string'?view.state.toText(loc.disk):undefined;
         const verified=reference?.eq(owner.baseline)??false;
         if(owner.pending && !verified)return owner;
@@ -795,15 +878,19 @@ export class VaultSession extends Component {
         }
         // A dirty first attachment may be a real draft or a stale editor.
         // Preserve the full text but never authorize Restore from it.
+        const copy=this.typingCopy(loc,verified),watch={copy,location:loc,verified};
+        loc.typedFrom=undefined;
+        owner.watch=watch;owner.pending=false;
+        this.event(async()=>{const state=await (await this.client.item(loc.item,false)).state();if(!this.closed && this.documents.get(view)?.watch===watch)this.syncViews(state)});
+        this.track(copy.attach(reference??doc,doc));
+        return owner;
+    }
+    private typingCopy(loc:Location,verified:boolean){
         const copy=new TypingCopy({write:async(...args)=>{
             try{await this.typing.write(...args);this.committed(copy)}
             catch(error){this.committed(copy,error);throw error}
-        }},loc.item,loc.inc,verified),watch={copy,location:loc,verified};
-        loc.typedFrom=undefined;
-        owner.watch=watch;owner.pending=false;
-        this.event(async()=>{const state=await (await this.client.item(loc.item)).state();if(!this.closed && this.documents.get(view)?.watch===watch)this.syncViews(state)});
-        this.track(copy.attach(reference??doc,doc));
-        return owner;
+        }},loc.item,loc.inc,verified);
+        return copy;
     }
     readonly extension=ViewPlugin.define(view=>{
         this.startupEditors?.clear();
@@ -864,6 +951,7 @@ export class VaultSession extends Component {
             this.startupEditors?.clear();
             const owner=this.documents.get(view),loc=owner?.watch?.location;
             if(owner)owner.watch=undefined;
+            if(loc?.view===view){loc.view=undefined;loc.typedFrom=undefined}
             if(loc)this.event(()=>this.client.flush(loc.item));
         }};
     });
