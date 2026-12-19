@@ -140,9 +140,9 @@ export class ItemStore {
 		this.metrics?.(cursor.rowsRead, cursor.rowsWritten, "SELECT refs FROM engine_snapshots");
 		return { pins, pendingCut };
 	}
-	private size(c: Content, file: boolean) {
+	private size(c: Content, file: boolean, sharedSizes?: Map<string, number>) {
 		if (!c.head.length || c.head.length > MAX_ENVELOPE || c.chunks.length > MAX_MARK) throw new ContentTooLarge();
-		const sizes = this.chunkSizes(c.chunks);
+		const sizes = sharedSizes ?? this.chunkSizes(c.chunks);
 		let size = 0;
 		for (const id of c.chunks) {
 			const s = sizes.get(id);
@@ -178,8 +178,12 @@ export class ItemStore {
 				if ((old?.rev ?? 0) !== p.expect || (old && old.inc !== p.inc)) return rejected("rev");
 				const pathChanged = !old || old.path !== p.path || !!old.deleted !== p.deleted;
 				if (!p.deleted && pathChanged && this.query("SELECT item FROM engine_heads WHERE path=? AND deleted=0 AND item<>?", p.path, p.item).length) return rejected("path");
-				const size = this.size(p, true);
-				const keptSizes = Array.from(p.keep, c => this.size(c, true));
+				// Conflict copies commonly share chunks with the proposed head. Fetch each
+				// chunk size once, while keeping every content and missing-chunk check.
+				// Preserve the decoder's lazy list for large conflict sets.
+				const sharedSizes = p.keep.length && p.keep.length <= 4 ? this.chunkSizes([...new Set([p, ...p.keep].flatMap(c => c.chunks))]) : undefined;
+				const size = this.size(p, true, sharedSizes);
+				const keptSizes = Array.from(p.keep, c => this.size(c, true, sharedSizes));
 				const rev = p.expect + 1, seq = this.cursor() + 1, now = this.now();
 				if (!Number.isSafeInteger(rev) || !Number.isSafeInteger(seq)) return rejected("full");
 
