@@ -1,0 +1,257 @@
+# Early tagged history through 0.2.11
+
+The 201 commits reachable from the local `0.*` tags and absent from `053a734` form a separate set from [the 0.2.17 ancestry](history-coverage.md). The table follows Git log order. The counts below classify commits by primary intent from subjects, bodies and selected diffs. A mixed commit counts once as a fix if it includes a correction. A feature, performance change, release, document or added test alone counts as a non-fix. Fixes to tooling or tests count as fixes.
+
+| Class | Fixes | Non-fixes |
+|---|---:|---:|
+| No retirement marked | F 39 | N 75 |
+| Superseded implementation or policy | OF 56 | ON 31 |
+| Total | 95 | 106 |
+
+The O prefix marks the old implementation, even where the user-facing requirement survives. `43f08a6` retired the original document engine. `e9a0068` replaced the table planner, document merge, transport and history implementations with the item engine and migration reader. Individual reversals also appear below. The absence of O does not certify that every line of a change survives.
+
+## Evidence and limits
+
+The last column gives test name prefixes in [legacy-history.test.ts](../plugin/test/legacy-history.test.ts). **38 fix commits** (21 F and 17 OF) and 4 non-fixes have a related property. **Gap** marks the other 57 fixes without a generated check here. A mapping covers only the behavior specified below. It may be an analogous invariant in the current implementation. Multiple rows can share a property. These counts provide no estimate of independent defects fixed or full regression coverage.
+
+| Property | What the generated cases check | Remaining boundary |
+|---|---|---|
+| Words | Shared Unicode word edges, intact opposing choices, shifted selection and stale text rejection | Banner grouping and successive saves |
+| Panes | Stale context state releases the path while a live file still protects it in both workspace queries | Obsidian pane lifecycle |
+| Switch | A replaced or missing view cancels an edit even with identical text | History routing and actual tab transitions |
+| Folder | Missing, inaccessible and failing backup directories on Windows and POSIX paths | Real filesystems and setup screens |
+| Names | Legacy ID normalization, multibyte component limits, reserved devices, hidden and custom config directories | Whole migrations, links and status reporting |
+| Claims | Deleted identities, equal ID prefixes and reserved conflict names produce unique deterministic legacy placements | Runtime recovery allocation and attachment collisions |
+| Reads | Missing before read, errors, disappearance, short reads, changed timestamps and exact BOM text | The retired table adapter and host races |
+| Copies | An unprovable baseline keeps distinct held, pending, editor and disk text. A supplied reused path excludes even a case alias | Detection of reuse upstream, durable replay and History |
+| Rename | A pending rename followed by typing and acknowledgement keeps the new path, identity, revision and text | Delayed filesystem events |
+| Revival | Completed deletion releases the name. A later file survives a path refusal with a notice and alternate name | Vault-wide repair of old records and binary versions |
+| Restart | A fresh item over retained state distinguishes old, known and divergent disk text after a refused save | Process crashes, persistent storage and catch-up ordering |
+| Replace | Revision, editor and disk checks precede a restore. The replacement holds the head and preserves the draft at the same path | History selection and banner refresh |
+| Delete | A newer unseen note edit cancels deletion. A no-op permits retry against the new revision | Attachment versions, incomplete indexes and startup detection |
+| Reset | Simulated time reaches the next UTC midnight and a second refusal waits 30 seconds | Transient error classification and real pop-out timers |
+| Enrollment | Mixed-case Markdown enrolls independently of attachment settings. Waiting status and enrollment agree at both sides of device and memory limits | Incoming transfers and UI rendering |
+| Shutdown | Closing suppresses a queued create and drains pending writes and client work before closing stores in either completion order | Real host listener teardown and concurrent session starts |
+| RemoteMove | A remote rename uses the vault API without link rewriting, preserves the sampled text and updates path indexes. Changed sources and occupied destinations block the rename | Real vault events and link index |
+| Avatars | Header and floating groups move between simulated documents. Clicks target the reordered roster, overflow is bounded and clearing removes both groups | Actual phone layout, active document wake events and modal handlers |
+| Atomic | The vault process callback rechecks changed text, path moves and late editor opens before returning a replacement | Native filesystem atomicity |
+
+The tests use production functions with in-memory ports and the existing Obsidian stub. The 19 properties each use 96 independent seeds from 1296505 through 1296600 inclusive. The seeds select new scenarios, not recordings from old fuzzers. Failures print the property and seed. These are bounded checks. They do not prove all schedules, measure speed, or exercise a live vault.
+
+## Reproduction
+
+Run from the repository root in Bash with the same local tags. The diff should be empty. The direct invocation exposes the individual TAP results where the test runner reports one file.
+
+```sh
+git log -n 201 --tags='0.*' --not 053a734 --format='%h %s'
+git rev-list --count --tags='0.*' --not 053a734
+diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '/^\| [0-9a-f]/ {print $2}' scripts/history-early.md | tr -d ' ' | sort)
+(cd plugin && node --import jiti/register --test "test/legacy-history*.test.ts")
+(cd plugin && node --import jiti/register test/legacy-history.test.ts)
+```
+
+## Commit inventory
+
+| Commit | Class | Historical change | Generated property |
+|---|---|---|---|
+| d66bd0b | N | 0.2.11 release | — |
+| 322c6a8 | F | Stale context panes after closing an editor | Panes |
+| d934c11 | F | Reused names, offline restore and path ownership | Copies, Revival |
+| 265378b | F | Repair of erroneous 0.2.10 revivals and history | Revival |
+| e3262d3 | F | Reused live names during migration and status reporting | Copies |
+| 4d9bc6b | F | Backup errors, clash banner, path errors and dashboard refresh | Folder |
+| e1e0c38 | F | Cleanup availability and date on dashboard | Gap |
+| 2b6d612 | F | Rechecking a choice and grouping successive banner versions | Words, Replace |
+| a8ea18a | N | Clash card layout | — |
+| c2d9ee3 | N | Move cleanup explanation | — |
+| 5c9c616 | F | Tombstone incorrectly owns live path | Revival |
+| 90ce6cf | N | 0.2.10 release | — |
+| d8b944a | F | Missing backup folder feedback | Folder |
+| fd6c3b2 | F | Handling unsupported filenames during migration | Names |
+| c215206 | N | 0.2.9 release | — |
+| 787e7b2 | F | Legacy short identities in moves and links | Names |
+| f2ed79a | N | 0.2.8 release | — |
+| afe60e4 | F | Plugin review warnings and settings discovery | Gap |
+| 021e9b2 | N | Attachment limit documentation | — |
+| cd308fa | N | Setup guide and screenshots | — |
+| f698cf5 | F | Node 26 dashboard test transpilation | Gap |
+| 620bce9 | N | README and deployment link | — |
+| c212756 | F | CI dependencies and release allowance | Gap |
+| 9bbb5b2 | N | 0.2.7 release | — |
+| b9251e6 | N | Release opening budget | — |
+| e9a0068 | N | Item engine and migration from 0.2.6 | — |
+| e5a2f1a | N | Website build triggers | — |
+| 17e52ef | OF | Undo absence inference on read failure | Reads |
+| 40d4d0a | OF | Vanished file as absence, reverted by 17e52ef | Gap |
+| 36968ed | OF | Rename and subsequent saves on one document | Rename, RemoteMove |
+| 930b117 | F | UTC retry and transient errors | Reset |
+| 470ad71 | F | Pairing details after Leave | Gap |
+| 98399b8 | F | Pairing pin read order | Gap |
+| 80d9eeb | OF | Socket negotiation retry for table sync | Gap |
+| 017c4f3 | OF | Quarantine notices and re-seal queue counts | Gap |
+| dc1f1e1 | OF | Private backup cleanup during recovery | Gap |
+| db42982 | F | Rename fixture types | Gap |
+| 4e00b71 | OF | Anonymous refusal deduplication | Gap |
+| f066b98 | F | Avoid link rewrites on remote rename | RemoteMove |
+| b3c7541 | OF | Anonymous refusal routing | Gap |
+| 50190c3 | OF | Attachment refusal reason | Gap |
+| d0e1662 | N | Refusal deletion test | — |
+| 29ecc94 | N | Upgrade and Leave documentation | — |
+| 7e36621 | ON | Refusal dismissal and status UI | — |
+| 1a621e9 | ON | Large note compatibility gate | — |
+| 159c116 | N | Shared Leave derivation and test vector | — |
+| 21f58d5 | F | Scoped Leave and local completion | Gap |
+| 66ee158 | OF | Deleted folder count past preview cutoff | Gap |
+| 5c5530e | OF | Root restore selection | Gap |
+| 41fa862 | ON | Folder restore workflow | — |
+| d4f754b | N | Cache documentation and tests | — |
+| e9938f1 | OF | Delayed rename recognition | Gap |
+| 660003d | N | Old Worker migration tests | — |
+| 8f6f85d | OF | Quarantine warning on restart | Gap |
+| e178fd0 | N | Crash recovery tests | — |
+| 0a12df8 | N | Replacement and recovery documentation | — |
+| c0abe62 | OF | Legacy Worker migration gate | Gap |
+| 099aaed | OF | Parked files before replica erasure | Gap |
+| b31345f | OF | Open files during replacement and rename | Switch |
+| fb39489 | ON | Indexed note queue optimization | — |
+| 4aea7c7 | F | Oversize attachment feedback | Enrollment |
+| 7474897 | OF | Re-seal retries and UTC reset | Reset |
+| f42f9e4 | OF | Device exclusions and hidden rename requests | Gap |
+| 83fa11e | N | Indexed history tests | — |
+| 0510276 | F | Pairing checks and confirmation scope | Gap |
+| c777aa7 | ON | Retention and history lookup optimization | — |
+| 38d6494 | OF | Legacy write capabilities and quarantine | Gap |
+| b6552a4 | OF | Offline startup and outbox retry | Gap |
+| a7a543f | N | Multipart sync documentation | — |
+| 4bf8063 | OF | Wire ID and concurrent resnapshot | Gap |
+| bb506e7 | N | Merge of re-seal work | — |
+| 4188aca | F | Incomplete older-key chain | Gap |
+| 15471bd | F | Markdown extension consistency and settings | Enrollment |
+| 277699e | ON | Startup and edit scan reduction | — |
+| 6e22402 | F | Wake reconnect and editor rebind | Gap |
+| 6a4569e | F | Session serialization and listener lifecycle | Shutdown |
+| 392cddd | ON | File table key rotation and sealed deletion | — |
+| f11f9d7 | OF | Note refusal isolation and restore feedback | Gap |
+| 32f5161 | F | Leave cleanup and setup validation | Gap |
+| a01371e | F | Hidden paths and deleted note publishing | Names |
+| 00e5a2e | OF | Mutation isolation by file | Gap |
+| 23afcb8 | ON | Multipart document updates | — |
+| f7ee410 | N | 0.2.6 release | — |
+| 71482ca | N | File table documentation | — |
+| b7b8ed1 | N | File table design | — |
+| 43f08a6 | N | Retire original document engine | — |
+| cf2e91e | F | Migration trigger test connection | Gap |
+| 3e24a1e | OF | Held text during deletion | Copies |
+| e35250b | OF | Confirm ownership before displacement | Gap |
+| 301af16 | ON | Planner activation and migration | — |
+| 491cac2 | OF | Planner crash recovery and stale saves | Gap |
+| 75e3764 | ON | Pure note planner | — |
+| 8745a67 | N | Concurrent word regression tests | Words |
+| a52e069 | N | File table design | — |
+| 814343a | OF | Shared edges fragment concurrent replacements | Words |
+| 278f827 | OF | Pending rename edits, placement and text merge | Rename |
+| 8a480ba | ON | Migration quota estimates | — |
+| 03fe617 | OF | Missing files, unsaved typing and initial publication | Reads, Delete |
+| 2e08369 | ON | Genesis, restore and history by identity | — |
+| d776f9c | ON | Closed note merge against agreed text | — |
+| 17b1c16 | ON | Packed genesis and live typing | — |
+| f899251 | ON | Worker note table and deletion vectors | — |
+| 61dabf1 | OF | Editor opened before initial scan | Gap |
+| 70c6634 | OF | First-write recovery with removed text | Gap |
+| 009e9f7 | OF | Attachment placement convergence | Gap |
+| 7dbcba9 | OF | Moved files before startup guesses | Gap |
+| 0293791 | OF | Recheck saved attachment steps for path conflicts | Gap |
+| 379e97a | OF | First-write edit recovery and attachment identity | Gap |
+| 67db988 | OF | Interrupted downloads and migration renames | Gap |
+| 6eea6a0 | ON | Attachment table migration | — |
+| 4f9183c | OF | Stalled attachment steps and pending hashes | Gap |
+| 7c65f9a | ON | Attachment disk planner | — |
+| 489ab5a | OF | Accepted replies, IDs and stale base checks | Gap |
+| e1032c1 | ON | Worker attachment table | — |
+| 6d1551b | ON | Duplicate conflict cleanup button | — |
+| 31a63be | OF | Identical attachments and interrupted note creation | Gap |
+| 70b0957 | OF | Undo hidden identical copies from 090b52d | Gap |
+| 7836805 | N | Undo test shard from 0704301 | — |
+| 0704301 | N | Identical attachment fuzz and compatibility tests | — |
+| 090b52d | OF | Hidden identical copies, reverted by 70b0957 | Gap |
+| f15b3ca | OF | Moved file recognized after interrupted write | Gap |
+| 77080d4 | OF | Chunk version and first-write ownership | Gap |
+| 3a92106 | OF | Attachment retention and outside edits after deletion | Revival |
+| 189b28a | OF | Editor reopening before initial catch-up | Restart |
+| ba1ab84 | F | README image cache | Gap |
+| 2453dc1 | N | Dashboard screenshots | — |
+| 95a94ac | N | 0.2.5 release | — |
+| 2f8ee96 | ON | Identical attachment collapse, superseded by 31a63be | — |
+| 6f460d8 | N | 0.2.4 release | — |
+| 78c70e1 | OF | Avoid redundant recovery of known editor saves | Restart |
+| 26e606f | F | Avatar visibility on phones | Avatars |
+| 7f6fe13 | OF | Orphaned attachment conflicts in review | Gap |
+| 86dd3fe | F | Updater pipe failure | Gap |
+| ca8f5ba | N | Dashboard CSS | — |
+| 5d50cbc | N | 0.2.3 release | — |
+| c80dd93 | F | Pop-out document and click handling | Avatars |
+| 65929a2 | N | Cleanup layout and privacy test | — |
+| 9d8eaa3 | N | 0.2.2 release | — |
+| c117c77 | N | Review wording | — |
+| 6deec76 | N | Storage dashboard redesign | — |
+| e65db16 | OF | Removed snapshot listing | Gap |
+| 46b7353 | ON | Dashboard removal of backups and snapshots | — |
+| fe36038 | ON | Dashboard backup settings | — |
+| 0566fee | ON | Header avatar placement, superseded by 26e606f | — |
+| 2e65873 | N | 0.2.1 release | — |
+| 8979523 | F | Custom config folder and Obsidian API review | Names |
+| fb72a3a | OF | Device protection, cleanup and restore consistency | Gap |
+| a56e0b4 | OF | Deleted attachment retention window | Gap |
+| ebce221 | ON | Deleted attachments until cleanup, superseded by a56e0b4 | — |
+| 3e29dbd | ON | Period cleanup and versioned chunk storage | — |
+| ad6d137 | N | Retention design | — |
+| 9f0de86 | F | Per-snapshot limit versus aggregate limit | Gap |
+| 7a41bd7 | F | Hibernation counter writes | Gap |
+| d945336 | N | Presence policy and snapshot budget | — |
+| 521b034 | N | Pairing and history screen changes | — |
+| 1ba6459 | N | Header avatars | Avatars |
+| 0cbde0e | N | Device display names | — |
+| 4d17b65 | N | History screen wording and dates | — |
+| 4c4fd2a | OF | No-op update prevents deletion | Delete |
+| 048b4ab | OF | Remote deletion order and path reuse | Claims, Revival |
+| 2956429 | OF | Failed saves, restore placement and Worker limits | Restart, Replace |
+| c48fe53 | N | Device names and note links | — |
+| e48cb09 | OF | History isolation and editor binding after path reuse | Switch |
+| 6926584 | F | Test directory cleanup | Gap |
+| 6f875f5 | ON | Restore preview and backup controls | — |
+| 895d207 | ON | Daily snapshot system | — |
+| a888f56 | N | 0.2.0 release | — |
+| ecb73ee | ON | History backup and recently deleted list | — |
+| 523bf5e | ON | Distributed note restore | — |
+| 845972e | N | Signed releases and automated updates | — |
+| e674633 | N | Worker update UI | — |
+| 6f97c13 | ON | History and attachment review UI | — |
+| 09be184 | OF | Recovered copy collisions and late outside edits | Claims, Copies, Restart, Atomic |
+| 6ebf6f0 | N | README vocabulary | — |
+| 07ba5b2 | N | Website rebuild workflow | — |
+| 1635a22 | N | 0.1.5 release | — |
+| 15058f5 | OF | Crash identity, unseen attachments and incomplete index | Delete |
+| 8c64719 | N | README hosting description | — |
+| 485c413 | N | Attachment field notes | — |
+| 379162e | N | Build order documentation | — |
+| 6652732 | N | Website link | — |
+| 0be495b | N | Absolute documentation links | — |
+| 4676762 | N | 0.1.4 release | — |
+| 3d4633c | F | Pop-out timers and release review | Reset |
+| fa3b155 | N | 0.1.3 release | — |
+| cd95d3e | F | Atomic vault processing and plugin review | Atomic |
+| 7b7768e | N | 0.1.2 release | — |
+| a1ff666 | N | Dashboard creation workflow | — |
+| 3c8cee3 | N | Vault and device names | — |
+| ad9ad28 | N | Worker updater and custom domains | — |
+| 07893b3 | N | 0.1.1 release | — |
+| 4122604 | N | Guided setup | — |
+| 92fd6b3 | N | Per-device attachment preference | Enrollment |
+| 5f28fce | N | Documentation and release automation | — |
+| 386c084 | N | Documentation and release automation | — |
+| d2b732b | N | Owner dashboard | — |
+| 9050663 | N | Welcome and pairing pages | — |
+| 9a13b76 | N | Initial plugin | — |
+| e333656 | N | Initial Worker | — |
+| d62694e | ON | Document engine and deterministic filename allocation | Claims |
+| a23987a | N | Initial design and protocol | — |
