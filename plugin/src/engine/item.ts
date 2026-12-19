@@ -217,9 +217,10 @@ export class Item<B extends Header, C> {
             }
             s.disk = file;
             if (s.intent || !this.equal(target, sample.value)) {
-                // A second crash can precede dispatch. Keep the path we just read
-                // for an existing draft, without inferring a pending install's source.
-                if (opening && s.mine !== undefined && !s.intent && !s.placement &&
+                // An undo can leave a dirty draft equal to the base, so LocalItem
+                // omits mine. Preserve its mapped path before a second crash, but
+                // never infer the source of an already pending install.
+                if (opening && (s.mine !== undefined || s.dirty) && !s.intent && !s.placement &&
                     s.base.kind === 'note' && s.base.rev > 0 && !s.base.deleted)
                     s.previousPath = s.base.path;
                 // The file was read before opening IDB. Ordinary guarded dispatch
