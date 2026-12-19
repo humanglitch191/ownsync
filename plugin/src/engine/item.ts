@@ -59,6 +59,8 @@ type Attempt<B extends Header, C> = {
     wish?: string;
     replacement?: string;
     sending: boolean;
+    // A disk report matched this put after the editor had already moved on.
+    delayedSave?: true;
 };
 type Notice = {
     type: 'clash' | 'restored' | 'delete-dropped' | 'name-taken' | 'identity-changed';
@@ -481,6 +483,14 @@ export class Item<B extends Header, C> {
         this.remember(s,target);
         if (!head.deleted) delete s.textBeforeDelete;
         s.base = head;
+        // The attempt itself retained the delayed disk text across restarts.
+        // If the new revision retires it without confirming our write, pass
+        // those bytes to normal conflict recovery before dropping the attempt.
+        for (const a of s.attempts ?? []) {
+            if (a.delayedSave && a !== won && a.put.expect < head.rev &&
+                !s.pins.some(pin => this.equal(this.link.open(pin), a.mine)))
+                s.pins.push(a.put.head);
+        }
         s.attempts = s.attempts?.filter(a => a.put.expect >= head.rev);
         if (!s.attempts?.length) delete s.attempts;
         if(!s.placement?.deleted && !head.deleted) delete this.session.absence;

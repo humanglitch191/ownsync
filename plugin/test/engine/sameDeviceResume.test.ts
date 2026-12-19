@@ -26,9 +26,9 @@ const {OpenBudget}=jiti('../../src/engine/client/seal.ts') as typeof import('../
 const item='1'.repeat(32),inc='2'.repeat(32),path='Trip.md',initial='Trip',first='Trip north',latest='Trip north again';
 
 // One clean, already synced note. The same session and source editor stay open throughout.
-async function fixture(t:TestContext){
-    let now=Date.now(),disk=initial;
-    t.mock.method(Date,'now',()=>now);
+async function fixture(t:TestContext,reopen?:{name:string;disk:string}){
+    let now=Date.now(),disk=reopen?.disk??initial;
+    if(!reopen)t.mock.method(Date,'now',()=>now);
     const win=Object.assign(new EventTarget(),{navigator:{onLine:true}});
     const doc=Object.assign(new EventTarget(),{defaultView:win,hidden:false,querySelectorAll:()=>[]});
     const file={path,extension:'md'} as TFile;
@@ -50,7 +50,8 @@ async function fixture(t:TestContext){
         }};
     view.editor={cm};
 
-    const db=new ClientDatabase(crypto.randomUUID()),issues:unknown[]=[],puts:Put[]=[],notices:string[]=[];
+    const name=reopen?.name??crypto.randomUUID();
+    const db=new ClientDatabase(name),issues:unknown[]=[],puts:Put[]=[],notices:string[]=[];
     const typing=new TypingStore(crypto.randomUUID(),indexedDB,e=>issues.push(e));
     const keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>new Uint8Array(32),state:{}} as unknown as VaultKeys;
     const session=new VaultSession(app,'',keys,db,typing,'desktop',new OpenBudget(100000),{
@@ -58,9 +59,16 @@ async function fixture(t:TestContext){
         durability:e=>{if(e)issues.push(e)},deviceName:()=>'desktop'
     });
     const client=session.client,connection=client.connection;
-    t.after(async()=>{client.disconnect();await db.close();await typing.close();assert.deepEqual(issues,[])});
+    async function close(){
+        client.disconnect();
+        await db.close();
+        await typing.close();
+        assert.deepEqual(issues,[]);
+        return {name,disk};
+    }
+    t.after(async()=>{await close()});
     const base={...client['initial'](item,inc,'note'),rev:1,op:'3'.repeat(32),deleted:false,path,content:initial};
-    await db.update('item/'+JSON.stringify([client.codec.vault,item,inc]),()=>({
+    if(!reopen)await db.update('item/'+JSON.stringify([client.codec.vault,item,inc]),()=>({
         put:{base,pins:[],writer:'4'.repeat(32)},result:undefined
     }));
     Object.assign(session,{load(){},registerEvent(){},
@@ -92,14 +100,21 @@ async function fixture(t:TestContext){
     connection['setStatus']('synced');
     await settle();
     const local=await client.item(item);
-    const clean=await local.state();
-    assert.ok(!clean.dirty && !clean.intent && !clean.attempts?.length && !clean.pins.length);
-    assert.equal(puts.length,0);
+    if(!reopen){
+        const clean=await local.state();
+        assert.ok(!clean.dirty && !clean.intent && !clean.attempts?.length && !clean.pins.length);
+        assert.equal(puts.length,0);
+    }
     const text=()=>cm.state.doc.toString();
     async function type(insert:string){
         cm.dispatch({changes:{from:cm.state.doc.length,insert},userEvent:'input.type'});
         await settle();
         assert.equal(local.sample().value,text());
+    }
+    async function deleteSuffix(){
+        cm.dispatch({changes:{from:first.length,to:cm.state.doc.length},userEvent:'delete.backward'});
+        await settle();
+        assert.equal(text(),first);
     }
     async function save(value=text()){
         disk=value;
@@ -142,7 +157,14 @@ async function fixture(t:TestContext){
         const second=Object.assign(new api.MarkdownView(),view,{editor:{cm:{state:cm.state}}});
         leaves.push({...leaf,view:second});
     }
-    return {type,save,away,ack,echo,puts,local,text,notices,split,client};
+    async function competing(content:string){
+        const base=(await local.state()).base,op='5'.repeat(32),rev=base.rev+1;
+        const head={...base,op,rev,content,last:{...base.last,['6'.repeat(32)]:op}};
+        const wire=await client.codec.put({head,inc,item,op,epoch:0,expect:base.rev,path,deleted:false,
+            hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline note'));
+        return {...wire,rev,seq:rev,at:Date.now()};
+    }
+    return {type,save,away,ack,echo,puts,local,text,notices,split,client,deleteSuffix,close,competing};
 }
 
 for(const hidden of [false,true])for(const acked of [false,true])
@@ -224,14 +246,11 @@ test('a newer disk save ends the evidence for an older editor snapshot',async t=
 });
 
 test('a competing remote revision with the intermediate text still preserves both edits',async t=>{
-    const {ack,local,client,snapshot,text,puts,notices}=await resumeTyping(t);
-    const base=(await local.state()).base,op='5'.repeat(32),rev=base.rev+1;
-    const head={...base,op,rev,content:snapshot,last:{...base.last,['6'.repeat(32)]:op}};
-    const wire=await client.codec.put({head,inc,item,op,epoch:0,expect:base.rev,path,deleted:false,
-        hold:false,keep:[],release:[],chunks:[]},()=>assert.fail('inline note'));
-    await client['receive']({...wire,t:'item',rev,seq:rev,at:Date.now()});
+    const {ack,local,client,snapshot,text,puts,notices,competing}=await resumeTyping(t);
+    const remote=await competing(snapshot);
+    await client['receive']({...remote,t:'item'});
     await client.settled();
-    assert.equal((await local.state()).base.op,op);
+    assert.equal((await local.state()).base.op,remote.op);
     assert.equal(text(),latest);
     assert.deepEqual((await local.enqueue())?.keep.map(h=>h.content),[snapshot,latest]);
     await ack(puts[2]!);
@@ -252,4 +271,59 @@ test('a delayed modify cannot bypass a pending '+action,async t=>{
         assert.ok(state.replacement);
         assert.ok(state.pins.some(h=>h.content===snapshot));
     }
+});
+
+for(const order of ['refusal','restart then refusal','save then restart then pull'])
+test('recover a delayed disk snapshot when the put loses: '+order,async t=>{
+    const f=await resumeTyping(t);
+    await f.deleteSuffix();
+    await f.save(f.snapshot);
+    if(order==='save then restart then pull')await f.save();
+    const current=order==='refusal'?f:await fixture(t,await f.close());
+    const {client,local,puts,competing,text,save,ack,notices}=current;
+    assert.equal(puts[puts.length-1]?.op,f.intermediate.op);
+    assert.equal(text(),first);
+    const head=await competing('Trip north remote');
+    if(order==='save then restart then pull')await client['receive']({t:'item',...head});
+    else await client['receive']({t:'refused',reason:'rev',op:f.intermediate.op,head});
+    await client.settled();
+    assert.equal(text(),'Trip north remote');
+    await save();
+    const pending=await local.enqueue();
+    assert.deepEqual(pending?.keep.map(h=>h.content),[f.snapshot]);
+    assert.equal(pending?.head.content,text());
+    await ack(puts[puts.length-1]!);
+    assert.deepEqual(notices,['clash']);
+    assert.deepEqual((await local.state()).pins,[]);
+});
+
+for(const duplicate of [false,true])
+test('successive delayed editor saves, duplicate observation '+duplicate,async t=>{
+    const {type,save,ack,local,text,puts,notices,snapshot,intermediate}=await resumeTyping(t);
+    if(duplicate)await save(first);
+    await save(snapshot);
+    await ack(intermediate);
+    await type('!');
+    if(duplicate)await save(snapshot);
+    await save(latest);
+    await save();
+    await ack(puts[2]!);
+    assert.equal((await local.enqueue())?.head.content,latest+'!');
+    assert.deepEqual(puts.map(p=>p.keep.length),[0,0,0,0]);
+    await ack(puts[3]!);
+    assert.equal(text(),latest+'!');
+    assert.equal((await local.state()).base.content,text());
+    assert.deepEqual(notices,[]);
+});
+
+test('a split opening while the disk report waits for IndexedDB invalidates the editor match',async t=>{
+    const {local,save,snapshot,split}=await resumeTyping(t);
+    const outside=local.outsideSave.bind(local);
+    t.mock.method(local,'outsideSave',(...args:Parameters<typeof outside>)=>{
+        const transaction=outside(...args);
+        split();
+        return transaction;
+    });
+    await save(snapshot);
+    assert.deepEqual((await local.state()).pins.map(h=>h.content),[snapshot]);
 });

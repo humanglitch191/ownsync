@@ -105,10 +105,12 @@ export class LocalItem<B extends Header, C> {
                 (!attempt || state.attempts?.length===1 && attempt.sending)){
                 const op=attempt?.mine===value ? attempt.put.op :
                     this.parts.link.open(state.base)===value ? state.base.op : undefined;
-                if(session.snapshots?.some(s=>s.op===op && sameEditor(s.generation))){
+                const match=session.snapshots?.find(s=>s.op===op && sameEditor(s.generation));
+                if(match){
+                    if(attempt && attempt.put.op===match.op)attempt.delayedSave=true;
                     state.lastReport=this.saveOrder;
                     item.diskSaved(value);
-                    return;
+                    return match.generation;
                 }
             }
             item.outsideSave(value);

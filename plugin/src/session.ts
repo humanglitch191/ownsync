@@ -510,11 +510,16 @@ export class VaultSession extends Component {
             }
             this.setDisk(loc,value);loc.diskGeneration++;
             const editors=loc.path && loc.kind==='note'?noteEditors(this.app,observed):undefined;
-            if(editors?.size && !equal(value,sample.value) && (previous===undefined || !equal(previous,value)))
-                await local.outsideSave(value,generation=>{
+            const changed=previous===undefined || !equal(previous,value);
+            let delayed:number|undefined;
+            if(editors?.size && !equal(value,sample.value) && changed)
+                delayed=await local.outsideSave(value,generation=>{
                     const view=loc.view,owner=view && this.documents.get(view);
+                    // A split may have opened while the item transaction waited.
+                    const live=noteEditors(this.app,observed);
                     return kind==='modify' && observed===path && file.path===path && loc.path===path &&
-                        editors.size===1 && !!view && editors.has(view) && owner?.file===file &&
+                        editors.size===1 && !!view && editors.has(view) && live.size===1 && live.has(view) &&
+                        owner?.file===file &&
                         this.app.vault.getFileByPath(path)===file && view.state.field(editorInfoField,false)?.file===file &&
                         owner.watch?.location===loc && owner.doc===view.state.doc &&
                         loc.typedFrom!==undefined && loc.typedFrom<=generation && generation<sample.generation;
@@ -523,7 +528,10 @@ export class VaultSession extends Component {
                 const diskOnly=!editorOpen && !editors?.size;
                 await local.diskSaved(value,diskOnly || equal(value,sample.value)?stamp:undefined);
             }
-            loc.typedFrom=undefined;
+            // Duplicate notifications give no new evidence. A delayed save
+            // only covers its own generation and those preceding it.
+            if(changed && loc.typedFrom!==undefined)
+                loc.typedFrom=delayed===undefined?undefined:Math.max(loc.typedFrom,delayed+1);
         });
         await this.client.flush(loc.item);
     }
