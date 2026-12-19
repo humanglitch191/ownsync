@@ -622,7 +622,7 @@ export default class OwnsyncPlugin extends Plugin {
                 ()=>started && (this.status==='synced'||this.status==='daily limit'));
             this.extensions.splice(0,this.extensions.length,session.extension,session.live.extension);
             this.app.workspace.updateOptions();
-            try{await session.start(navigator.onLine);started=true;this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
+            try{await session.start();started=true;this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
             return session;
         }catch(e){await store.close();throw e}
     }

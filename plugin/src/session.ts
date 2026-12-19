@@ -596,7 +596,7 @@ export class VaultSession extends Component {
         });
         await this.client.flush(loc.item);
     }
-    async start(online=true){
+    async start(online?:boolean){
         this.load();
         const vault=this.app.vault;
         for(const kind of ['create','modify','delete'] as const){
@@ -664,7 +664,10 @@ export class VaultSession extends Component {
         // frames buffer durably in the inbox, and every per-item step on both
         // paths — openKnown's opens, the inbox drain — runs inside the same
         // serialize(item) chains, so the overlap stays ordered per item.
-        if(online&&!this.closed)this.client.connect();
+        const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
+        const available=()=>!doc.hidden && (win?.navigator.onLine??navigator.onLine);
+        const initial=online??available();
+        if(initial&&!this.closed)this.client.connect();
         await this.client.openKnown();
         const discovery=await inventoryOutcome;
         if(!discovery.ok)throw discovery.error;
@@ -672,7 +675,7 @@ export class VaultSession extends Component {
         while(this.buffered?.length)await this.buffered.shift()!();
         this.buffered=undefined;
         for(const view of noteEditors(this.app,path=>this.paths.get(path)?.kind==='note'))this.watch(view,view.state.doc);
-        const workspace=this.app.workspace,doc=workspace.rootSplit.doc,win=doc.defaultView;
+        if(this.closed)return;
         const focused=async()=>{
             const ids=new Set<string>();
             // keys() stays lazy unless a deferred tab has an unresolved embed.
@@ -687,13 +690,21 @@ export class VaultSession extends Component {
         this.registerEvent(workspace.on('active-leaf-change',()=>this.event(focused)));
         if(win){
             this.registerDomEvent(win,'offline',()=>this.client.disconnect());
-            this.registerDomEvent(win,'online',()=>{if(!doc.hidden)this.client.connect()});
+            this.registerDomEvent(win,'online',()=>{
+                if(!this.closed && available() && this.client.connection.status==='offline')this.client.connect();
+            });
             this.registerDomEvent(doc,'visibilitychange',()=>{
                 const docs=new Set<Document>([doc]);workspace.iterateAllLeaves(leaf=>docs.add(leaf.view.containerEl.ownerDocument));
                 if([...docs].every(d=>d.hidden)){
                     this.client.disconnect();this.event(()=>this.client.focusItems(new Set()));
                 }else if(win.navigator.onLine){this.client.connect();this.event(()=>this.client.syncPass());this.event(focused)}
             });
+            // Android can regain connectivity while openKnown is mapping the
+            // vault. Reconcile once after subscribing, respecting start(false).
+            if(online===undefined && initial!==available()){
+                if(initial)this.client.disconnect();
+                else this.client.connect();
+            }
         }
         await focused();
     }
