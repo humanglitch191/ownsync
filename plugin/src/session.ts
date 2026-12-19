@@ -736,6 +736,14 @@ export class VaultSession extends Component {
         const reference=typeof loc.disk==='string'?view.state.toText(loc.disk):undefined;
         const verified=reference?.eq(owner.baseline)??false;
         if(owner.pending && !verified)return owner;
+        // A same-file setValue can restore disk text without a modify event.
+        // Replace only this view's outgoing fallback, before the leaf can move.
+        // Keep the restored document in case an older save is still in flight.
+        if(verified && file && owner.baseline===doc && loc.view===view &&
+            loc.pendingEditor?.file===file && loc.pendingEditor.doc!==doc){
+            loc.pendingEditor={file,doc};
+            loc.generation++;
+        }
         // A dirty first attachment may be a real draft or a stale editor.
         // Preserve the full text but never authorize Restore from it.
         const copy=new TypingCopy({write:async(...args)=>{

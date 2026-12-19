@@ -229,6 +229,53 @@ test('offline typing, '+(saved?'explicit host save':'undo')+' and reconnect',asy
     assert.equal(f.local.sample().value,saved?first:initial);
 });
 
+test('offline whole-document restore then openFile without a modify event cannot freeze the discarded draft',async t=>{
+    const f=await fixture(t,undefined,false,true);
+    for(let i=0;i<110;i++){
+        f.cm.dispatch({changes:{from:f.cm.state.doc.length,insert:'x'},userEvent:'input.type'});
+        await f.advance(34);
+    }
+    assert.equal(f.text(),initial+'x'.repeat(110));
+    assert.equal(await f.local.enqueue(),undefined);
+    f.cm.dispatch({changes:{from:0,to:f.cm.state.doc.length,insert:initial}});
+    // Saving identical bytes produces no modify. No engine sample between
+    // restoring the document and reusing the leaf for another note.
+    await f.advance(1000);
+    assert.equal(f.text(),initial);
+    assert.equal(new TextDecoder().decode(await f.vault.adapter.readBinary()),initial);
+    f.view.file={path:'Other.md'};
+    await f.client.focusItems(new Set());
+    await f.settle();
+    assert.equal((await f.local.enqueue())?.head.content,undefined);
+    f.connect();
+    await f.settle();
+    await f.advance(3000);
+    assert.equal(f.puts.length,0);
+});
+
+for(const getterFirst of [false,true])
+test('an unrelated whole-document load cannot replace outgoing typing, getter first '+getterFirst,async t=>{
+    const f=await fixture(t,undefined,false,true);
+    await f.type(' north');
+    const other={path:'Other.md'} as TFile;
+    // A different file can have the same bytes as the original on disk.
+    if(getterFirst)(f.cm.state.field(api.editorInfoField) as {file:TFile}).file=other;
+    f.cm.dispatch({changes:{from:0,to:first.length,insert:getterFirst?initial:'other note'}});
+    f.view.file=other;
+    await f.client.focusItems(new Set());
+    assert.equal((await f.local.enqueue())?.head.content,first);
+});
+
+test('a key following a verified whole-document restore survives immediate detachment',async t=>{
+    const f=await fixture(t,undefined,false,true);
+    await f.type(' north');
+    f.cm.dispatch({changes:{from:0,to:first.length,insert:initial}});
+    f.cm.dispatch({changes:{from:initial.length,insert:' south'},userEvent:'input.type'});
+    f.view.file={path:'Other.md'};
+    await f.client.focusItems(new Set());
+    assert.equal((await f.local.enqueue())?.head.content,'Trip south');
+});
+
 test('detached editor keeps its last verified edit through a duplicate and a delayed disk report',async t=>{
     const f=await fixture(t);
     await f.type(' north');
