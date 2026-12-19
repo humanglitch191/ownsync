@@ -327,6 +327,40 @@ function mergeInCanonicalOrder(base: string, mine: string, theirs: string): Resu
         if (mine.startsWith(theirs) || theirs.startsWith(mine))
             return ask(base, mine, theirs);
     }
+    // Removing whole trailing lines makes a different line the last one.
+    // Its real terminator must not inherit the deleted line's EOF setting.
+    // Align the original slices so a delete/edit choice never includes padding.
+    const truncates = (s: string) => (!s || s.endsWith('\n')) && base.startsWith(s);
+    const cutMine = truncates(mine), cutTheirs = truncates(theirs);
+    if (cutMine || cutTheirs) {
+        const kept = cutMine ? mine : theirs, edited = cutMine ? theirs : mine;
+        const before = lines(base), after = lines(edited);
+        let result: Result;
+        if (before.length === after.length) {
+            // An unchanged suffix can be removed by position. A repeated
+            // line on either side of the cut can disguise a move as an edit.
+            const cut = lines(kept).length;
+            const body = (s: string) => s.replace(/\r?\n$/, '');
+            const removed = new Set<string>();
+            for (let i = cut; i < before.length; i++) {
+                const line = body(before[i]!);
+                if (line !== body(after[i]!)) return disputeLines(base, mine, theirs);
+                removed.add(line);
+            }
+            for (let i = 0; i < cut; i++) {
+                if (before[i] !== after[i] && (removed.has(body(before[i]!)) || removed.has(body(after[i]!))))
+                    return disputeLines(base, mine, theirs);
+            }
+            result = clean(after.slice(0, cut).join(''));
+        }
+        else result = mergeRegion(base, mine, theirs, true);
+        // Repeated lines can make alignment dispute the whole document.
+        // Keep shared lines outside the choice, especially for "both".
+        const [h] = result.hunks;
+        if (result.hunks.length === 1 && h?.base === base && h.mine === mine && h.theirs === theirs)
+            return disputeLines(base, mine, theirs);
+        return preservesTokens(base, mine, theirs, result) ? result : disputeLines(base, mine, theirs);
+    }
     const eol = [base, mine, theirs].some(s => s.includes('\r\n')) ? '\r\n' : '\n';
     const pad = (s: string) => s && !s.endsWith('\n') ? s + eol : s;
     const r = mergeRegion(pad(base), pad(mine), pad(theirs), true);
