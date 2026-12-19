@@ -71,7 +71,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | c215206 | N | 0.2.9 release | — |
 | 787e7b2 | F | Legacy short identities in moves and links | Names |
 | f2ed79a | N | 0.2.8 release | — |
-| afe60e4 | F | Plugin review warnings and settings discovery | Open risk — plugin review and settings discovery require host integration; no generated UI/settings oracle in this pass. |
+| afe60e4 | F | Plugin review warnings and settings discovery | Executable property (partial) — [plugin legacy222](../plugin/test/legacy222.test.ts), “settings index preserves pairing provenance and visibility” generates 3 identities × left/present × keyed/unkeyed (12 cases). Searchable flags equal current visibility, and indexing never fetches names. Obsidian review warnings and actual settings search remain host risks. |
 | 021e9b2 | N | Attachment limit documentation | — |
 | cd308fa | N | Setup guide and screenshots | — |
 | f698cf5 | F | Node 26 dashboard test transpilation | Not product — Node 26 dashboard test transpilation; package checks do not establish that historical CI environment. |
@@ -85,7 +85,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 40d4d0a | OF | Vanished file as absence, reverted by 17e52ef | Retired behavior — vanished-read absence inference was explicitly reverted by 17e52ef; current Reads property preserves read uncertainty. |
 | 36968ed | OF | Rename and subsequent saves on one document | Rename, RemoteMove |
 | 930b117 | F | UTC retry and transient errors | Reset |
-| 470ad71 | F | Pairing details after Leave | Open risk — pairing information after Leave needs generated settings/secret-storage transitions, not merely setup parsing. |
+| 470ad71 | F | Pairing details after Leave | Executable property — same plugin settings-index property keeps the left device’s pairing provenance, pairing device and timestamp description under the 12-state domain. Actual rendered modal/device UI remains a host risk. |
 | 98399b8 | F | Pairing pin read order | Open risk — asynchronous pin read versus session replacement order is not established by key validation alone. |
 | 80d9eeb | OF | Socket negotiation retry for table sync | Retired behavior — table-sync socket negotiation replaced by item-engine capabilities. Current handshake retry remains an open risk, not inferred covered. |
 | 017c4f3 | OF | Quarantine notices and re-seal queue counts | Retired behavior — table quarantine/re-seal queue counters replaced by item-engine state; current status accuracy remains open. |
@@ -100,7 +100,7 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | 7e36621 | ON | Refusal dismissal and status UI | — |
 | 1a621e9 | ON | Large note compatibility gate | — |
 | 159c116 | N | Shared Leave derivation and test vector | — |
-| 21f58d5 | F | Scoped Leave and local completion | Open risk — scoped Leave reporting and local completion need generated interrupted identity/host combinations. Existing fixed examples alone are insufficient. |
+| 21f58d5 | F | Scoped Leave and local completion | Executable property (partial) — [plugin legacy222](../plugin/test/legacy222.test.ts), “leave reports skip current installation and retain transient failures” enumerates 4 response statuses × current/other installation (8 cases), asserting exact host/vault route, proof+device body size, skipped current identity, terminal removal and transient retention. Full interrupted local cleanup remains open. |
 | 66ee158 | OF | Deleted folder count past preview cutoff | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 5c5530e | OF | Root restore selection | Open risk — historical implementation was replaced, but the surviving user requirement has no verified generated current equivalent in this pass. |
 | 41fa862 | ON | Folder restore workflow | — |
@@ -205,8 +205,8 @@ diff <(git rev-list --tags='0.*' --not 053a734 | cut -c1-7 | sort) <(awk -F'|' '
 | ebce221 | ON | Deleted attachments until cleanup, superseded by a56e0b4 | — |
 | 3e29dbd | ON | Period cleanup and versioned chunk storage | — |
 | ad6d137 | N | Retention design | — |
-| 9f0de86 | F | Per-snapshot limit versus aggregate limit | Open risk — per-upload snapshot cap versus aggregate budget is not asserted by pruning alone. [legacy222](../server/test/legacy222.test.ts) “snapshot pruning protects newest complete versions” checks four row counts and input orders under aggregate pressure; upload size boundaries remain open. |
-| 7a41bd7 | F | Hibernation counter writes | Open risk — persisted usage flush timestamp across Durable Object hibernation needs generated storage wakes, not a source assertion. |
+| 9f0de86 | F | Per-snapshot limit versus aggregate limit | Executable property — [server legacy222](../server/test/legacy222.test.ts), “snapshot upload enforces per snapshot cap before aggregate allowance” generates 3 part sizes × immediately below/at/above the 50 MiB cap (9 cases), with aggregate storage empty. Real Worker uploadSnapshot runs on simulated stored metadata; accepted writes and rejected no-write cases are asserted. No large allocation is needed; aggregate policy beyond existing pruning properties remains bounded evidence. |
+| 7a41bd7 | F | Hibernation counter writes | Executable property (partial) — [server legacy222](../server/test/legacy222.test.ts), “usage counting honors restored flush deadline” enumerates 0/1/59999/60000/60001 ms since the persisted timestamp and asserts actual Worker count calls flush only at/after 60 seconds, with exact request/row increments. Port initializes restored flushedAt directly; constructor reload and actual Durable Object hibernation remain open. |
 | d945336 | N | Presence policy and snapshot budget | — |
 | 521b034 | N | Pairing and history screen changes | — |
 | 1ba6459 | N | Header avatars | Avatars |
@@ -263,8 +263,8 @@ All 57 original Gap rows now have an explicit classification. Classification cou
 ```json
 {
   "F": {
-    "Executable property": 4,
-    "Open risk": 7,
+    "Executable property": 9,
+    "Open risk": 2,
     "Not product": 7
   },
   "OF": {
@@ -275,7 +275,7 @@ All 57 original Gap rows now have an explicit classification. Classification cou
 }
 ```
 
-New executable evidence: plugin legacy222 has 3 property families / 16 named cases (invitation checks additionally enumerate exact/missing record within each case). Server legacy222 has 2 families / 16 named cases (12 cleanup clock boundaries and 4 retention row counts, each also checked in reverse input order). These are finite generated domains, not random fuzz counts or fixed examples presented as properties. The retention property does not prove the historical per-snapshot upload cap. Partial mappings do not close their stated residual risks. No policy changes were made.
+New executable evidence: plugin legacy222 has 5 property families / 36 named cases (invitation checks additionally enumerate exact/missing record within each case). Server legacy222 has 4 families / 30 named cases (12 cleanup clock boundaries and 4 retention row counts, each also checked in reverse input order). These are finite generated domains, not random fuzz counts or fixed examples presented as properties. The new uploadSnapshot property separately checks the historical per-snapshot upload cap. Partial mappings do not close their stated residual risks. No policy changes were made.
 
 Reproduce:
 
@@ -288,6 +288,14 @@ Reproduce:
 (cd server && ./node_modules/.bin/tsc --noEmit)
 ```
 
-Observed: plugin direct suite 16/16 passed; server requested --test command passed its one file, and direct invocation exposed 16/16 passed. Both package typechecks exited 0. Server tsconfig includes src only; the new server test runs through Node's TypeScript stripping, so its test types are not covered by that package typecheck. Existing round2-history properties were verified in the preceding round (59/59); legacy-history mappings here reuse its documented generated domains and are not claimed as rerun in this timebox. All execution was synthetic: shared session fixture with fake host/timers/IndexedDB, in-memory key ports, and VM-rendered production dashboard function with mocked API. Retention executes bundled production code. No network ports or live vaults were used. Actual Worker cleanup, hibernation, native pane lifecycle and destructive setup/Leave interleavings remain open.
+Observed after the focused final pass: plugin direct suite 36/36 passed; server requested --test command passed its one file, and direct invocation exposed 30/30 passed. Both package typechecks exited 0. Server tsconfig includes src only; the new server test runs through Node's TypeScript stripping, so its test types are not covered by that package typecheck. Existing round2-history properties were verified in the preceding round (59/59); legacy-history mappings here reuse its documented generated domains and are not claimed as rerun in this timebox. All execution was synthetic: shared session fixture with fake host/timers/IndexedDB, in-memory key ports, and VM-rendered production dashboard function with mocked API. Retention executes bundled production code. No network ports or live vaults were used. Actual Worker cleanup, hibernation, native pane lifecycle and destructive setup/Leave interleavings remain open.
 
-The new server test itself also passed this targeted strict typecheck (exit 0): `cd server && ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --strict test/legacy222.test.ts`. This supplements the source-only server project check. The original 38 mapped fix commits plus 15 newly mapped partial/full equivalents give 53 fixes with some generated evidence; this is not a count of fully closed gaps. Of the 57 original gaps, 28 remain open risk, 7 are not product and 7 are retired behavior.
+The new server test itself also passed this targeted strict typecheck (exit 0): `cd server && ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --strict test/legacy222.test.ts`. This supplements the source-only server project check. The original 38 mapped fix commits plus 20 newly mapped partial/full equivalents give 58 fixes with some generated evidence; this is not a count of fully closed gaps. Of the 57 original gaps, 23 remain open risk, 7 are not product and 7 are retired behavior.
+
+### Focused final pass limits
+
+The seven targeted F rows now have five new executable mappings (three explicitly partial) and two truthful open risks: 98399b8 asynchronous pin-read/session-transition ordering, and 4188aca incomplete older-key chain before catch-up. No fixed example was promoted to property coverage. Strongly related OF behaviors keep their existing explicit classifications; the new settings and usage tests do not certify retired transport or quarantine implementations.
+
+Worker tests bundle the complete production index with esbuild; only the Cloudflare DurableObject base class is replaced by a context holder. uploadSnapshot receives tiny real envelopes and synthetic preexisting size metadata; usage count receives a synthetic persisted flush timestamp and observes its flush callback. This checks production method decisions, not database persistence, native sockets, cryptographic strength or actual hibernation. The plugin settings property uses real definitions with synthetic membership/names; the Leave property uses real retryLeaveReports and isCurrentInstallation with synthetic current session/secret storage and mocked requestUrl, restoring the global navigator after every case.
+
+Final evidence: 36 plugin cases and 30 server cases pass (66 total); both package tsc checks and the separate strict server-test tsc command pass. No live apps, servers, dependency or policy changes, staging or commits.
