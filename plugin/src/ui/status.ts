@@ -1,32 +1,9 @@
-import { Modal, Setting, setIcon, type App } from "obsidian";
+import { Setting, setIcon } from "obsidian";
 import { formatResult, isOfflineError, shown, type Result } from "./flow";
-import { emptyBody } from "./listModal";
+import { emptyBody, FlowModal } from "./listModal";
 
-export type ConnectionState =
-	| "synced"
-	| "connecting"
-	| "catching up"
-	| "offline"
-	| "daily limit"
-	| "full"
-	| "update needed"
-	| "needs owner code"
-	| "unauthorized"
-	| "removed"
-	| "deleted"
-	| "frozen";
-
-export type WaitingReason =
-	| "sending"
-	| "offline"
-	| "refused"
-	| "unsupported name"
-	| "too large"
-	| "too large for this device"
-	| "no room on this device"
-	| "storage full on this device"
-	| "can't be read"
-	| "can't be opened";
+export type ConnectionState = keyof typeof CONNECTIONS;
+export type WaitingReason = keyof typeof REASONS;
 
 type OpenTarget = "clashes" | "unsavedOffers" | "missingFiles";
 
@@ -96,14 +73,16 @@ interface StatusSummary {
 const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `${n} ${many}`;
 
-const CONNECTIONS: Record<ConnectionState, {
+interface ConnectionStateInfo {
 	short: string;
 	icon: string;
 	text: string;
 	waiting?: string;
 	tail?: "none" | "update" | "removed" | "deleted";
 	hint?: string;
-}> = {
+}
+
+const CONNECTIONS = {
 	synced: {
 		short: "Synced",
 		icon: "check-circle",
@@ -180,14 +159,16 @@ const CONNECTIONS: Record<ConnectionState, {
 		text: "Two conflicting changes were made to this vault's device list, so sync is paused until you choose which one to keep.",
 		hint: "Choose which device list to keep in Ownsync settings to resume syncing.",
 	},
-};
+} satisfies Record<string, ConnectionStateInfo>;
 
-const REASONS: Record<WaitingReason, {
+interface WaitingReasonInfo {
 	why: string;
 	todo: string;
 	retryTodo?: string;
 	kind?: "problem" | "fetch";
-}> = {
+}
+
+const REASONS = {
 	sending: {
 		why: "Sending now.",
 		todo: "Wait a moment — this happens automatically.",
@@ -241,10 +222,10 @@ const REASONS: Record<WaitingReason, {
 		todo: "Check that no other app is locking the file and Obsidian has permission to write it.",
 		kind: "problem",
 	},
-};
+} satisfies Record<string, WaitingReasonInfo>;
 
 export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
-	const invalid: StatusSummary = {
+	const invalid = (): StatusSummary => ({
 		valid: false,
 		connection: "unknown",
 		icon: "more-horizontal",
@@ -256,39 +237,37 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 		actionLinks: [],
 		oldDevices: [],
 		devicesHere: [],
-	};
+	});
 	const state = raw as Partial<SyncStatusState> | null | undefined;
 	if (!state || typeof state !== "object" || typeof state.connection !== "string" || !own(CONNECTIONS, state.connection)) {
-		return invalid;
+		return invalid();
 	}
 	const s = state as SyncStatusState;
-	for (const w of s.waiting) {
-		if (!own(REASONS, w.reason)) return invalid;
-	}
-	const { oldDevices, waiting } = s;
+	const { oldDevices, waiting, connection: conn } = s;
 	const devicesHere = s.devices
 		.filter(d => d.here)
 		.map(d => ({ id: d.id, name: d.name, here: true, editing: d.editing || undefined }));
 
-	const conn = s.connection;
-	const canRetry = conn === "offline" || conn === "connecting" ||
-		((conn === "synced" || conn === "catching up") && waiting.some(w => REASONS[w.reason].retryTodo !== undefined));
+	let canRetry = conn === "offline" || conn === "connecting";
+	const allowsRetry = canRetry || conn === "synced" || conn === "catching up";
 	const tap = (txt: string) => isPhone ? txt.replace(/Click/g, "Tap").replace(/click/g, "tap") : txt;
 	const problem: WaitingRow[] = [], fetchRows: WaitingRow[] = [], pending: WaitingRow[] = [];
 	for (const w of waiting) {
-		const r = REASONS[w.reason];
+		if (!own(REASONS, w.reason)) return invalid();
+		const r: WaitingReasonInfo = REASONS[w.reason];
+		if (allowsRetry && r.retryTodo) canRetry = true;
 		const row: WaitingRow = {
 			id: w.id,
 			name: w.name,
 			sinceLabel: w.sinceLabel,
 			why: w.detail ?? r.why,
-			todo: w.detail ? "" : tap(canRetry && r.retryTodo ? r.retryTodo : r.todo),
+			todo: w.detail ? "" : tap(allowsRetry && r.retryTodo ? r.retryTodo : r.todo),
 			canDownload: w.reason === "no room on this device",
 		};
 		(r.kind === "problem" ? problem : r.kind === "fetch" ? fetchRows : pending).push(row);
 	}
 
-	const meta = CONNECTIONS[conn];
+	const meta: ConnectionStateInfo = CONNECTIONS[conn];
 	const hasPending = pending.length > 0;
 	const hasUnsaved = hasPending || problem.length > 0;
 	const totalNeeds = problem.length + s.unsavedOffers + s.missingFiles + oldDevices.length;
@@ -299,14 +278,12 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 		oldDevices.length && count(oldDevices.length, "device needs an update", "devices need an update"),
 	].filter(Boolean) as string[];
 
-	const baseShort = hasPending
-		? (conn === "synced"
-			? count(pending.length, "change not saved yet", "changes not saved yet")
-			: `${meta.short}, ${count(pending.length, "change not saved yet", "changes not saved yet")}`)
-		: meta.short;
-	const shortText = `${baseShort}${
-		!needs.length ? "" : needs.length === 1 ? `, ${needs[0]}` : `, ${count(totalNeeds, "thing needs you", "things need you")}`
-	}${fetchRows.length ? `, ${count(fetchRows.length, "file not downloaded", "files not downloaded")}` : ""}`;
+	const shortText = [
+		(!hasPending || conn !== "synced") && meta.short,
+		hasPending && count(pending.length, "change not saved yet", "changes not saved yet"),
+		needs.length > 1 ? count(totalNeeds, "thing needs you", "things need you") : needs[0],
+		fetchRows.length && count(fetchRows.length, "file not downloaded", "files not downloaded"),
+	].filter(Boolean).join(", ");
 
 	const unsavedTail = " Your waiting changes stay on this device and haven't synced to other devices yet.";
 	const reset = s.resetLabel ? shown(s.resetLabel).trim() : "";
@@ -377,21 +354,18 @@ export class StatusFlow {
 	limit = 50;
 	summary: StatusSummary = summarizeStatus(undefined);
 	redraw?: () => void;
-	private barEl?: HTMLElement;
-	private onBarOpen?: () => void;
+	private updateBar?: (summary: StatusSummary) => void;
 
 	constructor(readonly callbacks: StatusCallbacks, private readonly tell: (msg: string) => void, private readonly isPhone = false) {}
 
 	mountBar(el: HTMLElement, onOpen = () => this.callbacks.onOpenPanel?.()) {
-		this.barEl = el;
-		this.onBarOpen = onOpen;
-		renderStatusBar(el, this.summary, onOpen);
+		this.updateBar = renderStatusBar(el, this.summary, onOpen);
 	}
 
 	update(raw: unknown) {
 		this.summary = summarizeStatus(raw, this.isPhone);
 		if (this.summary.waiting.length <= 50) this.limit = 50;
-		if (this.barEl && this.onBarOpen) renderStatusBar(this.barEl, this.summary, this.onBarOpen);
+		this.updateBar?.(this.summary);
 		this.redraw?.();
 	}
 
@@ -430,38 +404,33 @@ export class StatusFlow {
 
 export function renderStatusBar(el: HTMLElement, summary: StatusSummary, onOpen: () => void) {
 	el.empty();
-	const btn = el.createEl("button", {
-		attr: { type: "button", "aria-label": `Ownsync: ${summary.shortText}`, "data-status": summary.connection },
-	});
-	setIcon(btn.createSpan(), summary.icon);
-	btn.createSpan({ text: summary.shortText });
+	const btn = el.createEl("button", { attr: { type: "button" } });
+	const icon = btn.createSpan(), label = btn.createSpan();
 	btn.addEventListener("click", onOpen);
+	let previous: StatusSummary | undefined;
+	function update(next: StatusSummary) {
+		if (previous?.connection !== next.connection) btn.setAttribute("data-status", next.connection);
+		if (previous?.icon !== next.icon) setIcon(icon, next.icon);
+		if (previous?.shortText !== next.shortText) {
+			btn.setAttribute("aria-label", `Ownsync: ${next.shortText}`);
+			label.setText(next.shortText);
+		}
+		previous = next;
+	}
+	update(summary);
+	return update;
 }
 
-export class StatusModal extends Modal {
-	private statusEl!: HTMLElement;
-	private bodyEl!: HTMLElement;
-
-	constructor(app: App, private readonly flow: StatusFlow) {
-		super(app);
-	}
-
+export class StatusModal extends FlowModal<StatusFlow> {
 	onOpen() {
-		this.flow.redraw = () => this.draw();
-		this.contentEl.empty();
 		this.titleEl.setText("Ownsync status");
-		this.statusEl = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
-		this.bodyEl = this.contentEl.createDiv();
-		this.draw();
+		const draw = this.mount();
+		draw();
 	}
 
-	onClose() {
-		this.flow.close();
-	}
-
-	private draw() {
-		const { flow, bodyEl } = this, { summary } = flow;
-		this.statusEl.setText(flow.busy ? "Working…" : flow.message);
+	protected draw(status: HTMLElement, bodyEl: HTMLElement) {
+		const { flow } = this, { summary } = flow;
+		status.setText(flow.busy ? "Working…" : flow.message);
 		emptyBody(bodyEl, () => {
 			const head = new Setting(bodyEl)
 				.setDesc(summary.explanation + (summary.actionHint ? " " + summary.actionHint : ""));
@@ -475,10 +444,7 @@ export class StatusModal extends Modal {
 					.onClick(() => void flow.run(flow.callbacks.retryNow, "Sync check requested.", "Couldn't try again right now.")));
 			}
 			head.addButton(b => b.setButtonText("Review clashes").onClick(() => flow.callbacks.open("clashes")));
-			head.addButton(b => b
-				.setButtonText("Show diagnostics")
-				.setDisabled(flow.busy)
-				.onClick(() => flow.callbacks.showDetails()));
+			this.button(head, "Show diagnostics", () => flow.callbacks.showDetails());
 			if (summary.actionLinks.length) {
 				new Setting(bodyEl).setName("Needs your attention").setHeading();
 				for (const l of summary.actionLinks) {
@@ -494,10 +460,7 @@ export class StatusModal extends Modal {
 						.setName(shown(w.name))
 						.setDesc(`${shown(w.sinceLabel) ? shown(w.sinceLabel) + " · " : ""}${w.why} ${w.todo}`);
 					if (w.canDownload) {
-						row.addButton(b => b
-							.setButtonText("Download")
-							.setDisabled(flow.busy)
-							.onClick(() => void flow.run(() => flow.callbacks.fetch(w.id), "Downloaded.")));
+						this.button(row, "Download", () => void flow.run(() => flow.callbacks.fetch(w.id), "Downloaded."));
 					}
 				}
 				if (summary.waiting.length > flow.limit) {

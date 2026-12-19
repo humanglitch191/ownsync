@@ -45,47 +45,53 @@ export function actionButton<T>(
 	});
 }
 
-export class ListModal<T> extends Modal {
-	private statusEl!: HTMLElement;
-	private bodyEl!: HTMLElement;
-
-	constructor(app: App, private readonly flow: Flow<T>, private readonly tabs?: readonly Tab<T>[]) {
+export abstract class FlowModal<F extends { busy: boolean; redraw?: () => void; close(): void }> extends Modal {
+	constructor(app: App, protected readonly flow: F) {
 		super(app);
 	}
 
-	onOpen() {
-		this.flow.redraw = () => this.draw();
+	protected abstract draw(status: HTMLElement, body: HTMLElement): void;
+
+	protected mount() {
 		this.contentEl.empty();
-		this.contentEl.addClass("ownsync-list");
-		this.statusEl = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
-		this.bodyEl = this.contentEl.createDiv();
-		if (this.flow.busy) this.draw();
-		else void this.flow.refresh();
+		const status = this.contentEl.createEl("p", { attr: { role: "status" }, cls: "ownsync-status" });
+		const body = this.contentEl.createDiv();
+		this.flow.redraw = () => this.draw(status, body);
+		return this.flow.redraw;
 	}
 
 	onClose() {
 		this.flow.close();
 	}
 
-	private draw() {
-		const { flow, bodyEl, tabs } = this, { list, items, asking } = flow;
+	protected button(row: Setting, label: string, run: () => void) {
+		row.addButton(b => b.setButtonText(label).setDisabled(this.flow.busy).onClick(run));
+	}
+}
+
+export class ListModal<T> extends FlowModal<Flow<T>> {
+	constructor(app: App, flow: Flow<T>, private readonly tabs?: readonly Tab<T>[]) {
+		super(app, flow);
+	}
+
+	onOpen() {
+		this.contentEl.addClass("ownsync-list");
+		const draw = this.mount();
+		if (this.flow.busy) draw();
+		else void this.flow.refresh();
+	}
+
+	protected draw(status: HTMLElement, bodyEl: HTMLElement) {
+		const { flow, tabs } = this, { list, items, asking } = flow;
 		this.titleEl.setText(list.title);
-		this.statusEl.setText(flow.busy ? "Working…" : flow.loading ? "Loading…" : flow.message);
+		status.setText(flow.busy ? "Working…" : flow.loading ? "Loading…" : flow.message);
 		emptyBody(bodyEl, () => {
 			if (tabs?.length && !asking) {
 				const bar = new Setting(bodyEl);
-				for (const t of tabs) {
-					bar.addButton(b => b
-						.setButtonText(t.label)
-						.setDisabled(flow.busy)
-						.onClick(() => void flow.setList(t.list())));
-				}
+				for (const t of tabs) this.button(bar, t.label, () => void flow.setList(t.list()));
 			}
 			if (list.back && !asking) {
-				new Setting(bodyEl).addButton(b => b
-					.setButtonText("Back")
-					.setDisabled(flow.busy)
-					.onClick(() => void flow.setList(list.back!() as List<T>)));
+				this.button(new Setting(bodyEl), "Back", () => void flow.setList(list.back!() as List<T>));
 			}
 			if (asking) {
 				const setting = new Setting(bodyEl).setName(shown(asking.action.ask!(asking.items)));
@@ -108,10 +114,7 @@ export class ListModal<T> extends Modal {
 					.setDesc(shown(list.detail(item)));
 				setting.settingEl.addClass("ownsync-row");
 				if (list.open) {
-					setting.addButton(b => b
-						.setButtonText(list.open!.label)
-						.setDisabled(flow.busy)
-						.onClick(() => void flow.setList(list.open!.list(item) as List<T>)));
+					this.button(setting, list.open.label, () => void flow.setList(list.open!.list(item) as List<T>));
 				}
 				for (const action of list.each) actionButton(setting, flow, action, [item]);
 				if (list.preview) {
@@ -141,10 +144,7 @@ export class ListModal<T> extends Modal {
 				}
 			}
 			if (flow.next !== undefined && !flow.loading) {
-				new Setting(bodyEl).addButton(b => b
-					.setButtonText("Load more")
-					.setDisabled(flow.busy)
-					.onClick(() => void flow.refresh(flow.next)));
+				this.button(new Setting(bodyEl), "Load more", () => void flow.refresh(flow.next));
 			}
 		});
 	}

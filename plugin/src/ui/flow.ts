@@ -105,13 +105,15 @@ export class Flow<T> {
 		this.loadFailed = false;
 		this.hasPage = true;
 		this.loadMessage = "";
-		const items = Array.isArray(page) ? page : (page as { items: readonly T[] }).items;
-		this.next = Array.isArray(page) ? undefined : (page as { next?: string }).next;
+		const { items, next } = "items" in page ? page : { items: page, next: undefined };
+		this.next = next;
 		this.items = append ? [...this.items, ...items] : items;
-		const keys = new Set(this.items.map(item => this.list.key(item)));
-		if (this.asking && !this.asking.items.every(item => keys.has(this.list.key(item)))) {
-			this.asking = undefined;
-			this.actionMessage = CHANGED;
+		if (this.asking) {
+			const keys = new Set(this.items.map(item => this.list.key(item)));
+			if (!this.asking.items.every(item => keys.has(this.list.key(item)))) {
+				this.asking = undefined;
+				this.actionMessage = CHANGED;
+			}
 		}
 		this.redraw?.();
 	}

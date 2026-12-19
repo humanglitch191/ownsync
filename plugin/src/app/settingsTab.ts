@@ -10,26 +10,20 @@ import {MAX_MARK} from '../../../server/src/wire';
 import {UNFINISHED_MOVE,OTHER_IDENTITY,openPluginUpdate,STUCK} from './main';
 import type OwnsyncPlugin from './main';
 
-type SettingVisibility = boolean | (() => boolean);
-
 type OwnsyncSettingRow = {
 	name: string;
 	desc?: string;
-	visible?: SettingVisibility;
-	searchable?: SettingVisibility;
+	visible: () => boolean;
+	searchable: boolean | (() => boolean);
 	render(setting: Setting): void | (() => void);
 };
 
 type OwnsyncSettingDefinition = OwnsyncSettingRow | {
 	type: "group";
 	heading?: string;
-	visible?: SettingVisibility;
+	visible?: () => boolean;
 	items: OwnsyncSettingRow[];
 };
-
-function isSettingVisible(visible: SettingVisibility | undefined): boolean {
-	return typeof visible === "function" ? visible() : visible !== false;
-}
 
 export class OwnsyncSettingTab extends PluginSettingTab {
 	constructor(app: App, private readonly plugin: OwnsyncPlugin) {
@@ -105,8 +99,8 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 			] },
 		];
 		// Obsidian can keep separators for hidden rows in a card. Only give it rows for this state.
-		return definitions.filter(item => isSettingVisible(item.visible)).map(item => "type" in item
-			? { ...item, items: item.items.filter(row => isSettingVisible(row.visible)) }
+		return definitions.filter(item => item.visible?.() ?? true).map(item => "type" in item
+			? { ...item, items: item.items.filter(row => row.visible()) }
 			: item);
 	}
 
@@ -124,40 +118,33 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 	}
 
 	display(): void {
-		this.renderLegacy();
-	}
-
-	private renderLegacy(): void {
 		const { containerEl, plugin } = this;
 		containerEl.empty();
 		containerEl.addClass("ownsync-settings");
 		plugin.onStatusChange = null;
-		const render = (item: OwnsyncSettingRow) => {
-			if (isSettingVisible(item.visible)) item.render(new Setting(containerEl));
-		};
 		for (const item of this.buildSettingDefinitions(true)) {
-			if (!isSettingVisible(item.visible)) continue;
 			if ("type" in item) {
 				if (item.heading) new Setting(containerEl).setName(item.heading).setHeading();
-				for (const row of item.items) render(row);
-			} else render(item);
+				for (const row of item.items) row.render(new Setting(containerEl));
+			} else item.render(new Setting(containerEl));
 		}
 	}
 
 	private redraw(): void {
 		if (requireApiVersion("1.13.0")) this.update();
-		else this.renderLegacy();
+		else this.display();
 	}
 
 	private renderStatus(status: Setting): () => void {
 		const { plugin } = this;
 		const showStatus = () => {
-			status.setDesc(`${plugin.describe(plugin.problems)}\nWorker: ${plugin.settings.host}`);
+			const problems = plugin.problems;
+			status.setDesc(`${plugin.describe(problems)}\nWorker: ${plugin.settings.host}`);
 			status.controlEl.empty();
 			if (plugin.status === "update needed") status.addButton(b => b.setButtonText("Update").setCta().onClick(() => { openPluginUpdate(); }));
 			if(plugin.status==="removed")status.addButton(b=>b.setButtonText(Platform.isDesktopApp?"Save unsent notes":"Unsaved typing").onClick(()=>plugin.removedOptions()));
 			if (plugin.startupFailed) status.addButton(b => b.setButtonText("Retry sync").onClick(() => plugin.retryStartup()));
-			if (plugin.problems.length) status.addButton(b => b.setButtonText("Clear problems").onClick(() => { plugin.clearProblems(); showStatus(); }));
+			if (problems.length) status.addButton(b => b.setButtonText("Clear problems").onClick(() => plugin.clearProblems()));
 			if (STUCK.includes(plugin.status)) status.addButton(b => destructiveButton(b.setButtonText("Leave this vault")).onClick(() => this.confirmLeave()));
 		};
 		showStatus();
@@ -240,7 +227,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 				if (legacy) setting.setHeading();
 				if (!keys || !head || this.namesAsked) return;
 				this.namesAsked = true;
-				void plugin.refreshNames().then(changed => { if (changed && legacy) this.renderLegacy(); });
+				void plugin.refreshNames().then(changed => { if (changed && legacy) this.display(); });
 			}, hasKey, false),
 		];
 		if (keys && head) {

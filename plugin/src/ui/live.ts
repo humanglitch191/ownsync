@@ -13,22 +13,22 @@ interface LiveSession {
 	nextN(): number;
 }
 type Cursor = { anchor: number; head: number; edit?: number };
-type NamedFrame = { name?: string; cursor?: Cursor };
-type CursorPresence = { baseRev: LiveRev; cursor: Cursor } | { cursor: null };
-export interface LiveEditFrame extends NamedFrame {
+interface NamedFrame {
 	baseRev: LiveRev;
 	session: string;
 	n: number;
+	name?: string;
+	cursor?: Cursor;
+	block?: number | null;
+}
+type CursorPresence = { baseRev: LiveRev; cursor: Cursor } | { cursor: null };
+export interface LiveEditFrame extends NamedFrame {
 	from: number;
 	to: number;
 	insert: string | null;
-	block?: number | null;
 }
 export interface ParagraphFrame extends NamedFrame {
-	baseRev: LiveRev;
 	block: number | null;
-	session: string;
-	n: number;
 }
 export interface LiveClock {
 	now(): number;
@@ -333,23 +333,22 @@ function accept(peers: Map<string, Peer>, present: ReadonlySet<string>, frame: F
 export function createLiveLetters(config: LiveLettersConfig) {
 	const clock = config.clock ?? defaultClock;
 	const session = config.session ?? defaultLiveSession;
-	const emptyPresent = (): ReadonlySet<string> => new Set<string>();
+	const initial = (note: string | undefined, base: Text) => ({
+		note, rev: config.baseRev, base, changes: ChangeSet.empty(base.length),
+		present: new Set<string>() as ReadonlySet<string>,
+		peers: new Map<string, Peer>(), decorations: Decoration.none,
+	});
 	const field = StateField.define({
-		create: state => ({
-			note: config.notePath?.(state), rev: config.baseRev, base: state.doc, changes: ChangeSet.empty(state.doc.length),
-			present: emptyPresent(),
-			peers: new Map<string, Peer>(), decorations: Decoration.none,
-		}),
+		create: state => initial(config.notePath?.(state), state.doc),
 		update(prev, tr) {
 			const note = config.notePath?.(tr.state);
-			if (note !== prev.note) return {
-				note, rev: config.baseRev, base: tr.newDoc, changes: ChangeSet.empty(tr.newDoc.length),
-				present: new Set<string>(), peers: new Map<string, Peer>(), decorations: Decoration.none,
-			};
-			if (!tr.docChanged && !tr.effects.length) return prev;
+			if (note !== prev.note) return initial(note, tr.newDoc);
+			const hasLiveEffect = tr.effects.some(e => e.is(baseEffect) || e.is(presentEffect) ||
+				e.is(presenceEffect) || e.is(frameEffect) || e.is(expireEffect));
+			if (!tr.docChanged && !hasLiveEffect) return prev;
 			let { rev, base, changes, present, peers } = prev;
 			if (tr.docChanged) changes = changes.compose(tr.changes);
-			if (tr.effects.length) peers = new Map(peers);
+			if (hasLiveEffect) peers = new Map(peers);
 			for (const effect of tr.effects) {
 				if (effect.is(baseEffect)) {
 					const before = base, beforeChanges = changes;
@@ -593,7 +592,7 @@ export function createLiveLetters(config: LiveLettersConfig) {
 		}
 	});
 
-	const receive = (view: EditorView, frame: Frame, expires = clock.now() + LIVE_MS, presenceExpires = expires - LIVE_MS + PRESENCE_MS) =>
+	const receive = <T extends Frame>(view: EditorView, frame: T, expires = clock.now() + LIVE_MS, presenceExpires = expires - LIVE_MS + PRESENCE_MS) =>
 		view.dispatch({ effects: frameEffect.of({ frame, expires, presenceExpires }) });
 	return {
 		field,
@@ -609,10 +608,14 @@ export function createLiveLetters(config: LiveLettersConfig) {
 		setPresent(view: EditorView, sessions: Iterable<string>) {
 			const present = new Set(sessions);
 			present.delete(session.session);
+			// The session supplies the whole roster before every incoming frame.
+			const prior = view.state.field(field, false);
+			if (prior && prior.note === config.notePath?.(view.state) && prior.present.size === present.size &&
+				[...present].every(id => prior.present.has(id))) return;
 			view.dispatch({ effects: presentEffect.of(present) });
 		},
-		receiveEdit: (view: EditorView, frame: LiveEditFrame, expires?: number, presenceExpires?: number) => receive(view, frame, expires, presenceExpires),
-		receiveParagraph: (view: EditorView, frame: ParagraphFrame, expires?: number, presenceExpires?: number) => receive(view, frame, expires, presenceExpires),
+		receiveEdit: receive<LiveEditFrame>,
+		receiveParagraph: receive<ParagraphFrame>,
 		receivePresence(view: EditorView, presence: Presence, expires: number, activityExpires = clock.now() + LIVE_MS) {
 			if (presence.session !== session.session)
 				view.dispatch({ effects: presenceEffect.of({ ...presence, expires, activityExpires }) });

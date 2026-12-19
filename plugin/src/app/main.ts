@@ -635,33 +635,32 @@ export default class OwnsyncPlugin extends Plugin {
     private statusRead?:{again:boolean};
     private refreshStatus(){
         if(!this.flow)return;
-        const keys=this.session?.keys;
+        const running=this.session;
+        if(running && this.flow.redraw && this.statusRead){this.statusRead.again=true;return}
+        const keys=running?.keys;
         const state:SyncStatusState={connection:this.status==='starting'?'connecting':this.status==='not set up'?'offline':this.status,
             localSaveFailed:!!this.warning,waiting:[],missingFiles:0,unsavedOffers:0,oldDevices:[...this.refusedDevices].map(name=>({name,lastSeenLabel:''})),
             devices:(keys?.state.head?.members??[]).map(m=>({id:hex(m.id),here:true,name:hex(m.id)===hex(keys!.me.id)?this.deviceName+' (this device)':this.deviceNames.get(shortId(m.id))||'Device '+shortId(m.id)}))};
-        const running=this.session;
         if(!running||!this.flow.redraw){this.flow.update(state);return}
-        if(this.statusRead){this.statusRead.again=true;return}
         const pass=this.statusRead={again:false},panel=this.panel;
         const current=()=>!pass.again&&this.session===running&&this.panel===panel&&this.flow.redraw;
         void (async()=>{
-            const offers=await running.typingOffers();
-            state.unsavedOffers=offers.length;
+            state.unsavedOffers=(await running.typingOffers()).length;
+            if(!current())return;
             state.waiting=running.localWaiting();
             for(const id of await running.client.itemIds(true)){
+                if(!current())return;
                 const diskStatus=await running.client.itemStatus(id);
                 if(diskStatus==='too large for this device'){
                     const name=running.pathOf(id)||'';
                     if(this.attachments || name.toLowerCase().endsWith('.md') || await running.client.itemKind(id)==='note')
                         state.waiting.push({id,name,reason:diskStatus,sinceLabel:''});
-                    if(!current())return;
                     continue;
                 }
                 const observation=await running.review(id);
                 if(observation.missing)state.missingFiles++;
                 const reason=await running.client.waitingReason(id,observation.state);
                 if(reason)state.waiting.push({id,name:running.pathOf(id)||observation.state.base.path||observation.state.previousPath||id,reason,sinceLabel:''});
-                if(!current())return;
             }
             if(current())this.flow.update(state);
         })().catch(()=>{if(current())this.flow.update(undefined)}).finally(()=>{
