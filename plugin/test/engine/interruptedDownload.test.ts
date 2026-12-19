@@ -7,6 +7,8 @@ import {createJiti} from 'jiti';
 import type {App} from 'obsidian';
 import type {VaultKeys} from '../../src/keys';
 import type {TypingStore} from '../../src/adapter/typingCopy';
+import type {Opened,Value} from '../../src/engine/client/seal';
+import {storedPath,type State} from '../../src/engine/item.ts';
 
 const stub=fileURLToPath(new URL('../leave-obsidian.cjs',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{obsidian:stub},tryNative:false});
@@ -23,9 +25,10 @@ function device(){
     const keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>new Uint8Array(32),state:{}} as unknown as VaultKeys;
     type File={path:string;extension:string;text:string};
     let file:File|undefined,db:InstanceType<typeof ClientDatabase>,sends=0,writes=0;
+    let session:InstanceType<typeof VaultSession>;
     const issues:unknown[]=[];
     const vault={configDir:'.obsidian',getFileByPath:(p:string)=>p===path?file:null,
-        adapter:{exists:async()=>!!file,stat:async()=>file?{type:'file',size:file.text.length}:null,
+        adapter:{exists:async(p:string)=>p===path&&!!file,stat:async(p:string)=>p===path&&file?{type:'file',size:file.text.length}:null,
             readBinary:async()=>new TextEncoder().encode(file!.text).buffer},
         create:async(p:string,text:string)=>{
             assert.equal(p,path);assert.equal(file,undefined);
@@ -38,8 +41,9 @@ function device(){
         if(outside===null)file=undefined;
         else if(outside!==undefined)file!.text=outside;
         db=new ClientDatabase(name);
-        const {client}=new VaultSession(app,'',keys,db,{} as TypingStore,'phone',new OpenBudget(100000),{
+        session=new VaultSession(app,'',keys,db,{} as TypingStore,'phone',new OpenBudget(100000),{
             problem:(_,e)=>issues.push(e),status(){},notice:async()=>{},durability(e){if(e)issues.push(e)},deviceName:()=>'phone'});
+        const {client}=session;
         client['status']='synced';
         client.connection.canWrite=()=>true;
         client.connection.send=frame=>{assert.equal(frame.t,'put');sends++;return true};
@@ -59,8 +63,80 @@ function device(){
         // Stop before finish and before the host can report its create event.
         return local;
     }
-    return {boot,interrupt,close:()=>db.close(),disk:()=>file?.text,issues,sends:()=>sends,writes:()=>writes};
+    async function unsent(mine:string,configure?:(row:State<Opened,Value>)=>void){
+        const client=await boot();
+        file={path,extension:'md',text:downloaded};
+        const base={...client['initial'](item,inc,'note'),rev:1,op:'3'.repeat(32),deleted:false,path,content:downloaded};
+        const row:State<Opened,Value>={base,pins:[],writer:'4'.repeat(32),dirty:true,mine};
+        configure?.(row);
+        await db.update('item/'+JSON.stringify([base.vault,item,inc]),()=>({put:row,result:undefined}));
+    }
+    return {boot,interrupt,unsent,owner:(p=path)=>session.itemAt(p),close:()=>db.close(),disk:()=>file?.text,issues,sends:()=>sends,writes:()=>writes};
 }
+
+for(const outside of [undefined,edited])test('interrupted startup keeps the unsent note bound, outside edit '+!!outside,async t=>{
+    const phone=device();t.after(phone.close);
+    await phone.unsent('unsent');
+    const first=await phone.boot(),row=await (await first.item(item)).state();
+    assert.equal(row.intent?.installed,false);
+    assert.equal(row.intent?.target,'unsent');
+    assert.equal(phone.disk(),downloaded);
+    // Stop after the opening transaction, before the first guarded install.
+    const client=await phone.boot(outside),local=await client.item(item);
+    assert.equal(phone.owner(),item);
+    assert.equal(storedPath(row),path);
+    assert.equal(phone.disk(),outside??downloaded);
+    await client.syncPass();await client.settled();
+    const put=await local.enqueue();
+    assert.equal(put?.expect,1);
+    assert.equal(put?.head.content,'unsent');
+    assert.deepEqual(put?.keep.map(h=>h.content),outside?[outside]:[]);
+    assert.equal(phone.disk(),'unsent');
+    assert.equal(phone.writes(),1);
+    assert.equal((await local.state()).intent,undefined);
+    assert.deepEqual(phone.issues,[]);
+});
+
+test('an absent unsent note still requires a missing-file decision',async t=>{
+    const phone=device();t.after(phone.close);
+    await phone.unsent('unsent');
+    const client=await phone.boot(null),local=await client.item(item);
+    assert.ok(local.missing);
+    assert.equal((await local.state()).intent,undefined);
+    assert.equal((await local.state()).mine,'unsent');
+    assert.equal(phone.disk(),undefined);
+});
+
+test('an interrupted first download cannot claim an unrelated file at the destination',async t=>{
+    const phone=device();t.after(phone.close);
+    await phone.interrupt('verify');
+    const client=await phone.boot(edited),local=await client.item(item);
+    assert.equal(phone.owner(),undefined);
+    assert.equal(storedPath(await local.state()),null);
+    assert.equal((await local.verify((await local.prepare())!))?.kind,'blocked');
+    assert.equal(phone.disk(),edited);
+    assert.equal(phone.writes(),0);
+    assert.deepEqual(phone.issues,[]);
+});
+
+for(const previous of [path,null,undefined])test('replay retains the original binding '+previous+' without claiming the destination',async t=>{
+    const phone=device();t.after(phone.close);
+    const destination=previous===path?'Moved.md':path;
+    await phone.unsent('unsent',row=>{
+        row.base.path=destination;
+        if(previous!==undefined)row.previousPath=previous;
+        row.intent={base:row.base,target:'unsent',installed:false,sample:{value:downloaded,generation:0,diskGeneration:0}};
+    });
+    for(let i=0;i<2;i++){
+        const client=await phone.boot(),row=await (await client.item(item)).state();
+        assert.equal(row.previousPath,previous);
+        assert.equal(storedPath(row),previous??null);
+        assert.equal(phone.owner(destination),undefined);
+        if(previous)assert.equal(phone.owner(previous),item);
+        assert.equal(phone.disk(),downloaded);
+        assert.deepEqual(phone.issues,[]);
+    }
+});
 
 for(const cut of ['verify','dispatch'] as const){
     test('an interrupted first download settles after '+cut+' without another disk event',async t=>{
