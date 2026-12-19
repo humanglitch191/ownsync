@@ -152,10 +152,14 @@ export class Item<B extends Header, C> {
     private project(s: State<B, C>, sample: Sample<C>, target: C, localRecovery=s.intent?.base.op===s.base.op && s.intent.localRecovery) {
         s.intent = {sample,target,base:s.base,installed:false,...localRecovery && {localRecovery:true as const}};
     }
-    private remember(s: State<B,C>, value: C) {
+    private projectsBase(s: State<B,C>, q: Projection<B,C>, base: C) {
+        return !s.base.deleted && q.base.op === s.base.op && !s.placement && !s.replacement &&
+            !s.attempts?.length && !s.pins.length && this.equal(q.target,base) && this.equal(s.mine ?? base,base);
+    }
+    private remember(s: State<B,C>, value: C, sample = this.adapter.sample()) {
         const prior = s.mine ?? this.link.open(s.base);
         s.disk ??= this.link.open(s.base);
-        const generation = this.adapter.sample().generation;
+        const generation = sample.generation;
         if (!this.equal(value, prior) || this.session.generation !== undefined && generation !== this.session.generation)
             s.dirty = true;
         this.session.generation = generation;
@@ -165,6 +169,7 @@ export class Item<B extends Header, C> {
         const sample = this.adapter.sample();
         this.store.transaction(s => {
             const base = this.link.open(s.base), disk = s.disk ?? base, mine = s.mine ?? base;
+            const opening = this.session.generation === undefined;
             delete this.session.absence;
             this.session.generation = sample.generation;
             if (file === undefined) {
@@ -197,7 +202,12 @@ export class Item<B extends Header, C> {
                 if (s.base.deleted || pending) this.revive(s, file);
                 return;
             }
-            if (!s.intent && this.equal(file,base) && this.equal(file,mine) && this.equal(sample.value,mine)) delete s.dirty;
+            // A crash can leave the downloaded bytes on disk before dispatch or
+            // finish commits. The fresh read confirms the save even though the
+            // guarded replay below may be a no-op with no new host save event.
+            const covered = opening && s.intent && this.projectsBase(s,s.intent,base);
+            if ((!s.intent || covered) && this.equal(file,base) && this.equal(file,mine) && this.equal(sample.value,mine))
+                delete s.dirty;
             let target = mine;
             if (!this.equal(file, disk) && !this.equal(file, mine)) {
                 if (s.dirty) s.pins.push(this.draft(s, file));
@@ -496,7 +506,18 @@ export class Item<B extends Header, C> {
             if (result === 'installed') {
                 draft.intent.installed = true;
                 if(!q.base.deleted)draft.previousPath=q.base.path;
-                this.remember(draft,q.target);
+                // A guarded closed-file write advances diskGeneration after
+                // read-back. An editor-only install does not. Record that proof
+                // atomically with installation, before a crash can skip finish.
+                const live = this.adapter.sample();
+                const saved = live.diskGeneration === q.sample.diskGeneration + 1 &&
+                    live.generation === q.sample.generation && this.equal(live.value,q.target) &&
+                    this.projectsBase(draft,q,this.link.open(draft.base));
+                this.remember(draft,q.target,live);
+                if (saved) {
+                    draft.disk = q.target;
+                    delete draft.dirty;
+                }
             }
             if (result === 'changed') {
                 const live = this.adapter.sample(), target = this.current(draft, live);
