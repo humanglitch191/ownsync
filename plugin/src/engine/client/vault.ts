@@ -116,8 +116,10 @@ export class VaultClient {
     private settledOnce=false;
     private generation=0;
     private status:Status="offline";
+    private statusRevision=0;
     private readonly screen=fresh();
     private focused=new Set<string>();
+    private focusRequest?:symbol;
     private peers=new Map<string,Map<string,PresentPeer>>();
     private readonly receiverStart=Date.now();
     private live=new Map<string,{order:number;expires:number}>();
@@ -217,6 +219,7 @@ export class VaultClient {
     }
     private changeStatus(s:Status) {
         const previous=this.status;
+        if(previous!==s)this.statusRevision++;
         this.status=s;
         if((previous==="daily limit" || previous==="catching up") && s==="synced")this.blocked.clear();
         if(s==="connecting"){
@@ -512,8 +515,15 @@ export class VaultClient {
     }
     resumePending(){return this.recover()}
     private async recover(){
-        const full=!this.settledOnce;
-        const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+','), inbox=this.prefix+"in/";
+        const full=!this.settledOnce, inbox=this.prefix+"in/", revision=this.statusRevision;
+        // Only a continuously synced client can rely on receive() to drain
+        // arrivals behind the inbox read. A queued edit may not be marked yet.
+        // If either condition changes, restart in item-then-inbox order.
+        const idle=()=>this.status==="synced" && revision===this.statusRevision &&
+            !this.tasks.size && !this.touchedItems.size && !this.unopenedItems.size;
+        if(!full && idle() && !(await this.db.keys(inbox)).length && idle() &&
+            !(await this.db.keys(this.prefix+"snapshot/")).length && idle())return;
+        const localKeys=await this.db.keys('item/'+JSON.stringify([this.codec.vault]).slice(0,-1)+',');
         const pendingKeys=await this.db.keys(inbox);
         const inboxItems=new Set(pendingKeys.map(k=>k.slice(inbox.length).split("/")[0]!));
         const ids=new Set(inboxItems);
@@ -982,6 +992,18 @@ export class VaultClient {
                 try{await this.codec.allowance.run(()=>this.inventory(this.keys.epoch))}
                 catch(e){if(!(e instanceof MissingOpening))throw e}
             }
+            // Closing a clean editor also calls flush. Only retire inside its
+            // chain when this session accounts for the entire stored item.
+            if(empty && this.settledOnce && !this.focused.has(item) && !this.inflight.has(item) &&
+                !this.unopenedItems.has(item) && !this.noRoom.has(item)){
+                const local=await this.localFor(item);
+                if(!local || local.missing)return;
+                const s=await local.state();
+                if(s.base.kind!=="note" || s.dirty || s.intent || s.placement || s.attempts?.length ||
+                    s.replacement || s.pins.length || s.mine!==undefined || s.disk!==undefined)return;
+                const rows=await this.storedKeys(item);
+                if(rows.length===1 && storedIdentity(rows[0]!).inc===s.base.incarnation)this.touchedItems.delete(item);
+            }
         });
     }
     private async publish(item:string,recheckUnchanged=true,key=this.current.get(item)):Promise<void> {
@@ -1318,10 +1340,15 @@ export class VaultClient {
         },Math.max(0,at-now))};
     }
     async focusItems(items:Set<string>){
+        const request=this.focusRequest=Symbol();
         for(const item of this.focused)if(!items.has(item)){
-            await this.focus(item,false);await this.flush(item);
+            try{await this.focus(item,false)}finally{await this.flush(item)}
+            if(this.focusRequest!==request)return;
         }
-        for(const item of items)if(!this.focused.has(item))await this.focus(item,true);
+        for(const item of items)if(!this.focused.has(item)){
+            await this.focus(item,true);
+            if(this.focusRequest!==request)return;
+        }
     }
     async focus(item:string,open:boolean){
         if(open)this.focused.add(item);
