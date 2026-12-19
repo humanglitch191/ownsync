@@ -127,3 +127,70 @@ generated('HG kept review cancels stale selection and drops only the newly confi
     assert.equal(flow.message,'Kept copy dropped.');
     assert.deepEqual(notices,[]);
 });
+
+generated('HG path index mutations agree with authoritative bindings and disk references',async(pick,seed)=>{
+    const {createJiti}=await import('jiti');
+    const {fileURLToPath}=await import('node:url');
+    const stub=fileURLToPath(new URL('./leave-obsidian.cjs',import.meta.url));
+    const load=createJiti(import.meta.url,{alias:{obsidian:stub},tryNative:false});
+    const {VaultSession}=load('../src/session.ts') as typeof import('../src/session');
+    type Location=Parameters<InstanceType<typeof VaultSession>['move']>[0];
+    const session:InstanceType<typeof VaultSession>=Object.assign(Object.create(VaultSession.prototype),{
+        paths:new Map(),byItem:new Map(),byDisk:new Map(),
+    });
+    const active=new Map<string,Location>(),retired:Location[]=[];
+    for(let step=0;step<80;step++){
+        const id='item-'+pick(6),operation=pick(4),old=active.get(id);
+        if(operation===0 && old){
+            session['detach'](id);
+            assert.equal(old.path,null);
+            active.delete(id);retired.push(old);
+        }else if(operation===1 && old){
+            const disk=pick(2)?{hash:id+'-'+seed+'-'+step,size:pick(2000),chunks:[]}:'text '+step;
+            session['setDisk'](old,disk);
+            assert.deepEqual(old.disk,disk);
+        }else{
+            const destination='folder-'+pick(4)+'/note-'+seed+'-'+step+'.md';
+            const loc:Location=operation===2&&old?old:{item:id,inc:'inc-'+step,kind:'attachment',
+                path:null,disk:{hash:id+'-'+seed+'-'+step,size:pick(2000),chunks:[]},generation:0,diskGeneration:0};
+            session['move'](loc,destination);
+            assert.equal(loc.path,destination);
+            if(old&&old!==loc)assert.equal(old.path,null);
+            if(old&&old!==loc)retired.push(old);
+            active.set(id,loc);
+        }
+        // A retired incarnation must not detach the newer item's binding.
+        if(retired.length)session['move'](retired[pick(retired.length)]!,null);
+        const expectedPaths=new Map([...active].map(([,loc])=>[loc.path!,loc]));
+        const expectedItems=new Map([...active].map(([id,loc])=>[id,loc.path!]));
+        const expectedDisk=new Map([...active.values()].filter(loc=>typeof loc.disk==='object')
+            .map(loc=>{const disk=loc.disk as {hash:string;size:number};return [`${disk.hash}:${disk.size}`,loc.path!]}));
+        assert.deepEqual(session['paths'],expectedPaths,'paths at step '+step);
+        assert.deepEqual(session['byItem'],expectedItems,'item index at step '+step);
+        assert.deepEqual(session['byDisk'],expectedDisk,'disk index at step '+step);
+        for(const [id,loc] of active){
+            assert.equal(session.itemAt(loc.path!),id);
+            assert.equal(session.pathOf(id),loc.path);
+        }
+    }
+});
+
+generated('HG copyable text exposes exact Unicode and selects the complete value',async(pick,seed)=>{
+    const {FakeEl}=await import('./ui-small-obsidian');
+    const {selectableText}=await import('../src/ui/selectableText');
+    const parent=new FakeEl('div'),label='Copy '+seed,contents=text(pick)+'\r\n\u202E'+text(pick);
+    const rows=1+pick(20);
+    selectableText(parent as unknown as HTMLElement,label,contents,rows);
+    const field=parent.children.find(child=>child.tag==='textarea')!;
+    const button=parent.children.find(child=>child.tag==='button')!;
+    assert.equal(field.value,contents);
+    assert.equal(field.readOnly,true);
+    assert.equal(field.attrs['aria-label'],label);
+    assert.equal(field.attrs.dir,'auto');
+    assert.equal((field as unknown as HTMLTextAreaElement).rows,rows);
+    button.onclick!();
+    assert.equal(FakeEl.active,field);
+    assert.equal(field.selectionStart,0);
+    assert.equal(field.selectionEnd,contents.length);
+    assert.equal(field.value,contents);
+});
