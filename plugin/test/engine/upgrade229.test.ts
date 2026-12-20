@@ -9,12 +9,14 @@ import type {EditorView,ViewUpdate} from '@codemirror/view';
 import type {Transaction} from '@codemirror/state';
 import {ClientDatabase} from '../../src/engine/client/database.ts';
 import {OpenBudget,type Opened,type Value} from '../../src/engine/client/seal.ts';
-import type {UpgradeProgress} from '../../src/engine/client/upgrade.ts';
+import {UpgradeCheck,type UpgradeProgress} from '../../src/engine/client/upgrade.ts';
 import {VaultClient,type VaultAdapter} from '../../src/engine/client/vault.ts';
 import type {State} from '../../src/engine/item.ts';
 import type {VaultKeys} from '../../src/keys.ts';
 
 type Row=State<Opened,Value>;
+const pendingDetails=[{path:'0.md',reason:'Could not verify local changes. Compare this file with its saved versions.'}];
+const changedDetails=[{path:'0.md',reason:'File changed on disk. Compare it with the synced version.'}];
 const id=(n:number)=>n.toString(16).padStart(32,'0');
 const key=(n:number)=>'item/'+JSON.stringify([id(0),id(n),id(1)]);
 function note(n:number,extra:Partial<Row>={}):Row{
@@ -43,10 +45,11 @@ function host(name:string,read:(path:string)=>string|undefined=()=>'text',extra:
     const keys={vaultId:new Uint8Array(16),epoch:0,state:{}} as VaultKeys;
     const client=new VaultClient('',keys,db,{
         status(){},problem(_,error){errors.push(error)},
+        pathExists:async()=>false,
         async attach(h){
-            const path=h.path!;
-            reads.push(path);
-            const disk=read(path);
+            const path=h.path;
+            if(path!==null)reads.push(path);
+            const disk=path===null?undefined:read(path);
             return {path,disk,adapter:{sample:()=>({value:disk??'',generation:0,diskGeneration:0}),
                 prepare(){},alternatePath:()=>assert.fail(),install:()=>assert.fail()},merge:()=>assert.fail()};
         },...extra
@@ -91,6 +94,216 @@ test('fresh database and ordinary reopen never report an upgrade',async()=>{
     }
 });
 
+// Shapes left by 0.2.17 after receive(ok) or pull, dispatch and finish.
+function removed(n:number,local=false):Row {
+    const {base,writer}=note(n), op=id(20000+n);
+    return {writer,pins:[],previousPath:base.path,disk:'retained text',textBeforeDelete:'retained text',
+        ...local && {deletedHere:true},
+        base:{...base,op,rev:2,deleted:true,deletedFrom:1,path:null,content:null,last:local?{[writer]:op}:{}}};
+}
+
+const attachment={hash:'a'.repeat(64),size:10,chunks:['b'.repeat(64)],stage:crypto.randomUUID()};
+function removedAttachment(n:number,local=false):Row {
+    const row=removed(n,local);
+    return {...row,base:{...row.base,kind:'attachment'},previousPath:n+'.png',
+        disk:attachment,textBeforeDelete:structuredClone(attachment)};
+}
+
+// The peer deleted revision two before the local edit's acknowledgement
+// arrived. The disk had changed and returned to those bytes under a new stage.
+function restagedDeletion(){
+    const row=removedAttachment(0);
+    const prior={...attachment,size:530000,chunks:['b'.repeat(64),'c'.repeat(64)]};
+    const disk={...structuredClone(prior),stage:crypto.randomUUID()};
+    const base={...row.base,rev:3,deletedFrom:2,last:{[row.writer]:id(11),[id(67)]:row.base.op}};
+    return {...row,base,disk,textBeforeDelete:prior};
+}
+
+for(const change of ['none','disk','textBeforeDelete','swap'] as const)
+test('peer deletion of a restaged attachment rechecks both stages, change '+change,async()=>{
+    const row=restagedDeletion();
+    assert.notEqual(row.disk.stage,row.textBeforeDelete.stage);
+    const {name,raw}=await seed(2,[row]);raw.close();
+    const h=host(name);
+    const checkpoint=h.db.indexNextPage.bind(h.db);
+    h.db.indexNextPage=async()=>{
+        await checkpoint();
+        if(change==='none')return;
+        await h.db.update<typeof row,void>(key(0),saved=>{
+            if(change==='swap')
+                [saved!.disk.stage,saved!.textBeforeDelete.stage]=[saved!.textBeforeDelete.stage,saved!.disk.stage];
+            else saved![change].stage=crypto.randomUUID();
+            return {put:saved,result:undefined};
+        });
+    };
+    try{
+        await h.client.openKnown();
+        assert.deepEqual(h.errors,[]);
+        if(change!=='none'){
+            assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1,
+                details:[{path:'0.png',reason:'Could not verify deletion. Check for local changes or a restored file.'}]});
+            return;
+        }
+        assert.deepEqual(h.last(),{phase:'verified',checked:1,pending:0,issues:0});
+        const {state}=await h.client.review(id(0));
+        assert.deepEqual(state.disk,row.disk);
+        assert.deepEqual(state.textBeforeDelete,row.textBeforeDelete);
+    }finally{await h.db.close()}
+    const next=host(name);
+    try{await next.client.openKnown();assert.deepEqual(next.progress,[])}finally{await next.db.close()}
+});
+
+for(const version of [1,2] as const)test('v'+version+' completed local and peer deletions verify without removing recovery evidence',async()=>{
+    const rows:Row[]=[removed(0,true),removed(1),removedAttachment(2,true),removedAttachment(3),
+        {...removed(4),deletedHere:true}];
+    const {name,raw}=await seed(version,rows);raw.close();
+    // Leave the existing v3 upgrade store without a receipt, as after 0.3.0 attention.
+    const old=host(name);
+    try{
+        await old.db.keys('item/',1);
+        await old.db.finishUpgrade(true);
+        assert.equal(old.last()?.phase,'attention');
+    }finally{await old.db.close()}
+    const h=host(name);
+    try{
+        await h.client.openKnown();
+        assert.deepEqual(h.errors,[]);
+        assert.deepEqual(h.reads,[]);
+        assert.deepEqual(h.progress,[{phase:'checking',checked:0,pending:0,issues:0},
+            {phase:'checking',checked:5,pending:0,issues:0},{phase:'verified',checked:5,pending:0,issues:0}]);
+        for(const [n,row] of rows.entries()){
+            const {state}=await h.client.review(id(n));
+            const {session,lastReport,...saved}=state as Row & {session:string;lastReport:number};
+            assert.deepEqual(saved,row);
+        }
+    }finally{await h.db.close()}
+    const next=host(name);
+    try{await next.client.openKnown();assert.deepEqual(next.progress,[])}finally{await next.db.close()}
+});
+
+test('retained bytes require an unbound committed deletion with intact identity and no outstanding work',async()=>{
+    const row=removed(0),base=row.base;
+    const restaged=restagedDeletion();
+    const cases:Partial<Row>[]=[
+        {mine:'private draft'},{dirty:true},{disk:'different text'},{textBeforeDelete:undefined},
+        {previousPath:undefined},{previousPath:'../unsafe'},{writer:'invalid'},
+        {deletedHere:true,base:{...base,last:{[row.writer]:id(7)}}},
+        {deletedHere:true,base:{...base,last:{[id(7)]:base.op,[id(8)]:base.op}}},
+        {pins:[note(0).base]},{replacement:{id:id(5),release:[]}},
+        {placement:{id:id(5),path:'move.md',deleted:false,shown:'private'}},
+        {intent:{base,target:'',installed:true,sample:{value:'private',generation:0,diskGeneration:0}}},
+        {attempts:[{mine:'private',sending:true,put:{op:base.op,item:base.item,inc:base.incarnation,
+            epoch:0,path:null,deleted:true,expect:1,head:base,keep:[],hold:false,release:[],chunks:[]}}]},
+        {notices:[{type:'clash',op:base.op,item:base.item,device:'device',path:'0.md',rev:2}]},
+        ...(['disk','textBeforeDelete'] as const).flatMap(field=>[
+            {stage:undefined},{stage:'bad'},{stage:'00000000-0000-1000-8000-000000000000'},
+            {hash:'d'.repeat(64)},{size:530001},{chunks:[...restaged.disk.chunks].reverse()},
+            {chunks:restaged.disk.chunks.slice(1)},{legacy:{u:'old'}},
+        ].map(patch=>({...restaged,[field]:{...restaged[field],...patch}}))),
+        {...removedAttachment(0),disk:{...attachment,chunks:['c'.repeat(64)]}},
+        ...[{hash:'bad'},{size:-1},{stage:'bad'},{chunks:[]},{chunks:['bad']}].map(patch=>{
+            const value={...attachment,...patch};
+            return {...removedAttachment(0),disk:value,textBeforeDelete:value};
+        }),
+        ...[{item:id(2)},{vault:id(2)},{incarnation:id(2)},{rev:0},{rev:1.5},{deletedFrom:undefined},
+            {deletedFrom:0},{deletedFrom:2},{epoch:-1},{op:'bad'},{path:'0.md'},{content:'private'},
+            {last:{bad:'bad'}},{last:{[row.writer]:base.op}},{kind:'attachment'}].map(patch=>({base:{...base,...patch}})),
+    ];
+    async function rejects(change:Partial<Row>,path:string|null|undefined,disk?:string) {
+        const input={...row,...change},before=structuredClone(input);
+        let result!:UpgradeProgress;
+        const check=new UpgradeCheck(state=>result=state);
+        check.inspect(key(0),input);
+        await check.observe(key(0),input,path,disk,async()=>({state:input,missing:false}));
+        await check.confirm(async()=>input,async()=>true);
+        check.finish();
+        assert.deepEqual(input,before);
+        assert.deepEqual([result.phase,result.issues,result.pending],['attention',1,1],JSON.stringify(change));
+        assert.equal(result.details?.length,1);
+        assert.doesNotMatch(JSON.stringify(result),/private|retained text|different text|unsafe|[a-f0-9]{32}/);
+    }
+    for(const change of cases)await rejects(change,null);
+    await rejects({},undefined);
+    await rejects({},'0.md');
+    await rejects({},null,'');
+});
+
+for(const change of ['rebound','replaced','unknown','new work'] as const)test('deletion proof must survive mapping, '+change,async()=>{
+    const {name,raw}=await seed(2,[removed(0)]);raw.close();
+    const h=host(name,undefined,{ownsPath:(path,item,inc)=>change==='rebound' && path==='0.md' && item===id(0) && inc===id(1),
+        ...change==='unknown' && {pathExists:undefined},
+        ...change==='new work' && {pathExists:async()=>{
+            await h.db.update<Row,void>(key(0),row=>({put:{...row!,mine:'new draft'},result:undefined}));
+            return false;
+        }}});
+    const checkpoint=h.db.indexNextPage.bind(h.db);
+    h.db.indexNextPage=async()=>{
+        await checkpoint();
+        if(change==='replaced')
+            await h.db.update<Row,void>(key(0),row=>({put:{...row!,disk:'other',textBeforeDelete:'other'},result:undefined}));
+    };
+    try{
+        await h.client.openKnown();
+        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1,
+            details:[{path:'0.md',reason:'Could not verify deletion. Check for local changes or a restored file.'}]});
+    }finally{await h.db.close()}
+});
+
+test('session checks the old path without binding or reading a restored file, including a peer-fulfilled delete',async()=>{
+    const stub=fileURLToPath(new URL('../leave-obsidian.cjs',import.meta.url));
+    const jiti=createJiti(import.meta.url,{alias:{obsidian:stub},tryNative:false,moduleCache:false});
+    Object.assign(jiti(stub),jiti('../adapter/obsidian-api.cjs'));
+    const {VaultSession}=jiti('../../src/session.ts') as typeof import('../../src/session');
+    const {TypingStore}=jiti('../../src/adapter/typingCopy.ts') as typeof import('../../src/adapter/typingCopy');
+    for(const mode of ['absent','restored','folder','indexed','open','unreadable','reuse before','reuse after']){
+        const reuse=mode.startsWith('reuse'),n=mode==='reuse before'?1:0;
+        const deleted:Row={...removed(n),previousPath:'old.md',deletedHere:true};
+        deleted.base.last={[id(67)]:deleted.base.op};
+        const other=note(1-n);
+        other.base.path='old.md';
+        const rows=reuse?(n?[other,deleted]:[deleted,other]):[deleted];
+        const {name,raw}=await seed(1,rows);raw.close();
+        let last!:UpgradeProgress,reads=0;
+        const db=new ClientDatabase(name,indexedDB,state=>last=state);
+        const typing=new TypingStore(crypto.randomUUID(),indexedDB,()=>assert.fail());
+        const file={path:'old.md',extension:'md',stat:{mtime:1,size:4}};
+        const doc={querySelectorAll:()=>[]};
+        const app={workspace:{rootSplit:{doc},iterateAllLeaves(){},activeEditor:mode==='open'?{file}:null},
+            vault:{configDir:'.obsidian',getFileByPath:()=>reuse||mode==='indexed'?file:null,
+                adapter:{stat:async(path:string)=>{
+                    assert.equal(path,'old.md');
+                    if(mode==='unreadable')throw Error('private device error');
+                    if(mode==='folder')return {type:'folder'};
+                    return reuse||mode==='restored'?{type:'file',...file.stat}:null;
+                },readBinary:async()=>{reads++;return new TextEncoder().encode('text').buffer}}}} as unknown as App;
+        const keys={vaultId:new Uint8Array(16),epoch:0,state:{}} as VaultKeys;
+        const problems:unknown[]=[];
+        const session=new VaultSession(app,'',keys,db,typing,'desktop',new OpenBudget(100000),{
+            problem:(_,error)=>problems.push(error),status(){},notice:async()=>{},durability(){},deviceName:()=>'test'});
+        try{
+            await session.client.openKnown();
+            assert.deepEqual(problems,[],mode);
+            assert.equal(reads,reuse?1:0,mode);
+            assert.equal(session.itemAt('old.md'),reuse?id(1-n):undefined,mode);
+            assert.deepEqual(last,reuse||mode==='absent'?{phase:'verified',checked:rows.length,pending:0,issues:0}
+                :{phase:'attention',checked:1,pending:1,issues:1,details:[{path:'old.md',
+                    reason:'Could not verify deletion. Check for local changes or a restored file.'}]},mode);
+        }finally{session.client.disconnect();await db.close();await typing.close()}
+    }
+});
+
+test('only attention carries bounded local details, with full issue counts across pages',async()=>{
+    const {name,raw}=await seed(2,Array.from({length:140},(_,n)=>note(n)));raw.close();
+    const h=host(name,()=>undefined);
+    try{
+        await h.client.openKnown();
+        assert.ok(h.progress.slice(0,-1).every(state=>!('details' in state)));
+        assert.deepEqual(h.last(),{phase:'attention',checked:140,pending:0,issues:140,
+            details:Array.from({length:50},(_,n)=>({path:n+'.md',
+                reason:'File missing on this device. Review whether to restore or delete it.'}))});
+    }finally{await h.db.close()}
+});
+
 test('missing, changed, unreadable, duplicated and displaced files require review',async()=>{
     const rows=Array.from({length:6},(_,n)=>note(n));
     rows[4]!.base.path='3.md';
@@ -103,7 +316,15 @@ test('missing, changed, unreadable, duplicated and displaced files require revie
     },{ownsPath:path=>path!=='5.md'});
     try{
         await h.client.openKnown();
-        assert.deepEqual(h.last(),{phase:'attention',checked:6,pending:0,issues:5});
+        const last=h.last()!;
+        assert.deepEqual({...last,details:last.details?.slice().sort((a,b)=>a.path!.localeCompare(b.path!))},
+            {phase:'attention',checked:6,pending:0,issues:5,details:[
+                {path:'0.md',reason:'File missing on this device. Review whether to restore or delete it.'},
+                {path:'1.md',reason:'File changed on disk. Compare it with the synced version.'},
+                {path:'2.md',reason:'Could not read this file. Check access and reopen the vault.'},
+                {path:'3.md',reason:'Multiple sync records claim this path. Check for conflicting copies.'},
+                {path:'5.md',reason:'The file location changed. Check for a move or a conflicting copy.'},
+            ]});
         assert.equal(h.errors.length,1);
     }finally{await h.db.close()}
 });
@@ -115,7 +336,8 @@ test('failed mapping and optional receipt writes leave the check due and data in
     h.db.keys=async()=>{throw Error('mapping failed')};
     try{
         await assert.rejects(h.client.openKnown(),/mapping failed/);
-        assert.equal(h.last()?.phase,'attention');
+        assert.deepEqual(h.last(),{phase:'attention',checked:0,pending:0,issues:1,
+            details:[{reason:'Could not scan all local records. Reopen the vault to retry.'}]});
     }finally{await h.db.close()}
     const retry=host(name);
     const put=IDBObjectStore.prototype.put;
@@ -126,7 +348,8 @@ test('failed mapping and optional receipt writes leave the check due and data in
     });
     try{
         await retry.client.openKnown();
-        assert.equal(retry.last()?.phase,'attention');
+        assert.deepEqual(retry.last(),{phase:'attention',checked:1,pending:0,issues:1,
+            details:[{reason:'Could not save verification. Check local storage and reopen the vault.'}]});
         assert.equal((await retry.client.review(id(0))).state.base.content,'text');
     }finally{fault.mock.restore();await retry.db.close()}
     const last=host(name);
@@ -146,7 +369,7 @@ test('an opening that loses a pending draft cannot verify even if its file was o
     });
     try{
         await h.client.openKnown();
-        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1});
+        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1,details:pendingDetails});
     }finally{await h.db.close()}
 });
 
@@ -160,7 +383,7 @@ test('a pending row removed after its opening fails the completion check',async(
     };
     try{
         await h.client.openKnown();
-        assert.deepEqual(h.last(),{phase:'attention',checked:2,pending:1,issues:1});
+        assert.deepEqual(h.last(),{phase:'attention',checked:2,pending:1,issues:1,details:pendingDetails});
     }finally{await h.db.close()}
 });
 
@@ -171,7 +394,8 @@ test('failed projection checkpoint keeps verification due without blocking the f
     try{
         await h.client.openKnown();
         assert.deepEqual(h.reads,['0.md']);
-        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:0,issues:1});
+        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:0,issues:1,
+            details:[{reason:'Could not update the local file index. Reopen the vault to retry.'}]});
     }finally{await h.db.close()}
     const retry=host(name);
     try{
@@ -205,7 +429,7 @@ test('completion requires the original draft or its upload, '+change,async()=>{
     try{
         await h.client.openKnown();
         const lost=change==='replaced' || change==='unrelated receipt';
-        assert.deepEqual(h.last(),{phase:lost?'attention':'verified',checked:1,pending:1,issues:lost?1:0});
+        assert.deepEqual(h.last(),{phase:lost?'attention':'verified',checked:1,pending:1,issues:lost?1:0,...lost && {details:pendingDetails}});
     }finally{await h.db.close()}
 });
 
@@ -220,7 +444,7 @@ test('draft evidence includes the last UTF-16 unit across block boundaries',asyn
     };
     try{
         await h.client.openKnown();
-        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1});
+        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1,details:pendingDetails});
     }finally{await h.db.close()}
 });
 
@@ -296,7 +520,7 @@ test('autosave during an upgrade, '+mode,async()=>{
         assert.equal(db.checkingUpgrade,false);
         assert.deepEqual(progress[progress.length-1],mode==='blocked' || mode==='unblocked'
             ? {phase:'verified',checked:1,pending:1,issues:0}
-            : {phase:'attention',checked:1,pending:0,issues:1});
+            : {phase:'attention',checked:1,pending:0,issues:1,details:changedDetails});
     }finally{raw.close();session.client.disconnect();await db.close();await typing.close()}
 });
 
@@ -307,7 +531,7 @@ test('editor evidence cannot excuse an unexplained disk change for a pending dra
     try{
         await h.client.openKnown();
         assert.equal(consulted,false);
-        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1});
+        assert.deepEqual(h.last(),{phase:'attention',checked:1,pending:1,issues:1,details:changedDetails});
         assert.equal((await h.client.review(id(0))).state.mine,'private');
     }finally{await h.db.close()}
 });

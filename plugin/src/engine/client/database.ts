@@ -28,6 +28,7 @@ const side = 'itemClaims';
 // Only actual v1/v2 transitions create this empty store. Absence of a
 // receipt means retry, even after a crash immediately after versionchange.
 const upgradeStore = 'upgradeCheck';
+const invalidationKey = 'invalidation';
 const itemEnd = 'item/\uffff';
 
 interface ClaimRow {
@@ -131,9 +132,11 @@ export class ClientDatabase {
 
     upgrade?: UpgradeCheck;
     private upgradeBlocked = false;
+    private upgradeInvalidation?: string;
     get checkingUpgrade() { return this.upgradeBlocked || !!this.upgrade; }
 
-    constructor(name: string, factory: IDBFactory = indexedDB, onUpgrade?: (state: UpgradeProgress) => void) {
+    constructor(name: string, factory: IDBFactory = indexedDB, onUpgrade?: (state: UpgradeProgress) => void,
+                onVerifiedReceipt?: () => void) {
         const report = (state: UpgradeProgress) => {
             try { onUpgrade?.(state); } catch { /* A display failure must never abort a transaction. */ }
         };
@@ -167,27 +170,33 @@ export class ClientDatabase {
             request.onsuccess = () => {
                 const db = request.result;
                 db.onversionchange = () => db.close();
-                const resume = onUpgrade && !this.upgrade && db.objectStoreNames.contains(upgradeStore);
+                const readUpgrade = (onUpgrade || onVerifiedReceipt) && db.objectStoreNames.contains(upgradeStore);
+                const resume = readUpgrade && !this.upgrade;
                 const indexed = db.objectStoreNames.contains(side);
-                if (!indexed && !resume) { resolve(db); return; }
+                if (!indexed && !readUpgrade) { resolve(db); return; }
                 // Remember a durable complete projection once. A missing or
                 // unreadable marker keeps every write projecting.
                 const failed = () => {
                     if (resume) begin();
-                    this.upgrade?.issue('checkpoint');
+                    this.upgrade?.issue('checkpoint','checkpoint');
                     resolve(db);
                 };
                 try {
-                    const tx = db.transaction([...(indexed ? [side] : []), ...(resume ? [upgradeStore] : [])]);
+                    const tx = db.transaction([...(indexed ? [side] : []), ...(readUpgrade ? [upgradeStore] : [])]);
                     let complete = false;
                     if (indexed) {
                         const through = readRow<string>(tx.objectStore(side), 'through');
                         through.onsuccess = () => { complete = through.result === itemEnd; };
                     }
-                    const receipt = resume ? readRow<boolean>(tx.objectStore(upgradeStore), 'verified') : undefined;
+                    const store = readUpgrade ? tx.objectStore(upgradeStore) : undefined;
+                    const receipt = store && resume ? readRow<boolean>(store, 'verified') : undefined;
+                    const invalidation = store && readRow<string>(store, invalidationKey);
                     tx.oncomplete = () => {
                         if (complete) this.indexedAll = true;
-                        if (receipt && receipt.result !== true) begin();
+                        this.upgradeInvalidation = invalidation?.result;
+                        if (receipt?.result === true) {
+                            try { onVerifiedReceipt?.(); } catch { /* Display callbacks do not control opening. */ }
+                        } else if (receipt) begin();
                         resolve(db);
                     };
                     tx.onabort = failed;
@@ -195,7 +204,11 @@ export class ClientDatabase {
             };
         });
         void this.connection.catch(() => {
-            if (this.checkingUpgrade) report({phase:'attention', checked:0, pending:0, issues:1});
+            if (this.checkingUpgrade) {
+                begin();
+                this.upgrade?.issue('open','open');
+                this.upgrade?.finish();
+            }
             this.upgradeBlocked = false;
             this.upgrade = undefined;
         });
@@ -205,21 +218,48 @@ export class ClientDatabase {
         const check = this.upgrade;
         if (!check) return;
         this.upgrade = undefined;
-        if (failed) check.issue('mapping');
-        if (!check.issues) {
-            try {
-                const db = await this.connection;
-                if (db.objectStoreNames.contains(side) && !this.indexedAll) throw Error('Incomplete item index');
-                // The advisory write never shares a transaction with user data.
-                await new Promise<void>((resolve, reject) => {
-                    const tx = db.transaction(upgradeStore, 'readwrite');
-                    tx.objectStore(upgradeStore).put(true, 'verified');
-                    tx.oncomplete = () => resolve();
+        if (failed) check.issue('mapping','scan');
+        try {
+            const db = await this.connection;
+            if (!check.issues && db.objectStoreNames.contains(side) && !this.indexedAll) check.issue('receipt','receipt');
+            if (check.issues) await this.invalidateUpgradeReceipt(db);
+            else {
+                // A pass overlapping an invalidation cannot certify the replica.
+                // Leave any receipt written by a newer check alone.
+                const saved = await new Promise<boolean>((resolve, reject) => {
+                    const tx = db.transaction(upgradeStore, 'readwrite', {durability: 'strict'});
+                    const store = tx.objectStore(upgradeStore);
+                    const invalidation = readRow<string>(store, invalidationKey);
+                    let current = false;
+                    invalidation.onsuccess = () => {
+                        current = invalidation.result === this.upgradeInvalidation;
+                        if (current) store.put(true, 'verified');
+                    };
+                    tx.oncomplete = () => resolve(current);
                     tx.onabort = () => reject(abortError(tx));
                 });
-            } catch { check.issue('receipt'); }
+                if (!saved) check.issue('receipt','receipt');
+            }
+        } catch {
+            if (!check.issues) {
+                check.issue('receipt','receipt');
+                // Another window may have committed a receipt before this write failed.
+                try { await this.invalidateUpgradeReceipt(await this.connection); } catch { /* Advisory storage is unavailable. */ }
+            }
         }
         check.finish();
+    }
+
+    private invalidateUpgradeReceipt(db: IDBDatabase) {
+        const token = crypto.randomUUID();
+        return new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(upgradeStore, 'readwrite', {durability: 'strict'});
+            const store = tx.objectStore(upgradeStore);
+            store.put(token, invalidationKey);
+            store.delete('verified');
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(abortError(tx));
+        });
     }
 
     // The final checkpoint commits atomically with its claims. Only then can

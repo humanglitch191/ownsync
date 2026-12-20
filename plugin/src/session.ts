@@ -104,6 +104,9 @@ export class VaultSession extends Component {
             },
             attach:(head,_read,stored,lock,shared)=>this.attach(head,stored,lock,shared),
             pathExists:path=>this.app.vault.adapter.exists(path),
+            // A missing stat alone may hide a native write or a still-open file.
+            upgradePathAbsent:async path=>this.included(path) && await this.absent(path) && !this.closed &&
+                !this.paths.has(path) && this.app.vault.getFileByPath(path)===null && !hasOpenNote(this.app,path),
             ownsPath:(path,item,inc)=>{
                 const loc=this.paths.get(path);
                 return loc?.item===item && loc.inc===inc && this.byItem.get(item)===path;
