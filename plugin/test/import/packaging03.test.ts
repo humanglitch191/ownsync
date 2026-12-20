@@ -92,10 +92,13 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
     const originalOpen=indexedDB.open.bind(indexedDB);
     t.mock.method(indexedDB,'open',(name:string,version?:number)=>{opens.push(name);return originalOpen(name,version)});
     const network=t.mock.method(globalThis,'fetch',async()=>{throw Error('Unexpected network request')});
+    const worker='https://never-connect.invalid';
     const plugin=new module.exports.default();
     plugin.app={appId:'packaging03'};
-    plugin.settings={};
-    await assert.rejects(plugin.start('https://never-connect.invalid',vault),/Install the complete Ownsync build.*finish the migration/);
+    plugin.settings={...plugin.settings,host:worker,vaultId:vault};
+    const dailyUpgrade={active:true,ready:false,vaultId:vault};
+    plugin.localUpgrade=dailyUpgrade;
+    await assert.rejects(plugin.start(worker,vault,dailyUpgrade),/Install the complete Ownsync build.*finish the migration/);
     assert.equal(network.mock.callCount(),0);
     assert.deepEqual(opens,['ownsync-engine:packaging03:'+vault], 'no legacy read or client database opened');
     const check=await request(originalOpen(legacyName,1));
@@ -122,18 +125,20 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
         const instance=new packaged.exports.default();
         instance.app={appId:'packaging03',vault:{},loadLocalStorage:()=>null,
             secretStorage:{getSecret:(id:string)=>id==='ownsync-owner-code'?'aa'.repeat(32):saved.ring}};
-        instance.settings={createdHere:vault};
+        instance.settings={...instance.settings,host:worker,vaultId:vault,createdHere:vault};
+        const upgrade={active:true,ready:false,vaultId:vault};
+        instance.localUpgrade=upgrade;
         instance.manifest={version:'0.3.0'};
         instance.setSession=(session:{transport:{connect():void};keys:VaultKeys})=>{
             session.transport.connect();
             if(mode==='create'){
                 const Transport=session.transport.constructor as new(...args:unknown[])=>{connect():void};
-                new Transport('https://never-connect.invalid',session.keys,{status(){}},new Uint8Array(32),undefined,false).connect();
+                new Transport(worker,session.keys,{status(){}},new Uint8Array(32),undefined,false).connect();
                 assert.equal(new URL(urls.pop()!).searchParams.get('checkpointNotes'),'sync');
             }
             throw Error('Captured packaged connection');
         };
-        await assert.rejects(instance.start('https://never-connect.invalid',vault),/Captured packaged connection/);
+        await assert.rejects(instance.start(worker,vault,upgrade),/Captured packaged connection/);
         assert.equal(new URL(urls.pop()!).searchParams.get('checkpointNotes'),mode);
     }
     await IdbStore.erase(identity);

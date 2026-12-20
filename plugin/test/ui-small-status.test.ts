@@ -104,6 +104,58 @@ test("fetch only treats 'done' as Downloaded and uses RESULTS", async () => {
 	}
 });
 
+test("phone status shows private upgrade details as text with a native disclosure", async () => {
+	const { FakeEl: FE } = await import("./ui-small-obsidian");
+	const flow = new StatusFlow({
+		open() {}, retryNow: async () => true, showDetails() {}, fetch: async () => "done",
+	}, () => {}, true);
+	const bar = new FE("div");
+	flow.mountBar(bar as unknown as HTMLElement);
+	const path = "folder/" + "long".repeat(30) + "<note>.md";
+	const reason = "Could not confirm <saved changes>.";
+	const details = [{ path: "\u202E" + path, reason }, { reason: "Could not read local storage." },
+		...Array.from({ length: 4 }, (_, i) => ({ path: `file-${i}.md`, reason: "Check that this file is available." }))];
+	const upgrade = { phase: "attention" as const, checked: 20, pending: 2, issues: 9, details };
+	flow.update(base({ upgrade }));
+	const modal = new StatusModal({} as never, flow);
+	modal.open();
+	const content = modal.contentEl as unknown as FakeEl;
+	const has = (s: string) => content.all().some(e => e.text === s);
+	assert.ok(has("Details are available for 6 of 9 unresolved items."));
+	assert.equal(content.all().filter(e => e.text.trim() === "Local upgrade needs review").length, 1);
+	assert.equal(content.all().filter(e => e.tag === "li").length, 5);
+	const filename = content.all().find(e => e.text === path);
+	assert.equal(filename?.attrs.dir, "auto");
+	assert.ok(filename?.classes.includes("ownsync-shown"));
+	assert.ok(has(reason));
+	assert.ok(has("Could not read local storage."));
+	assert.equal(has("file-3.md"), false);
+	assert.ok(bar.all().every(e => !e.text.includes(path) && !e.text.includes(reason)));
+	const more = content.all().find(e => e.tag === "details")!;
+	assert.equal(more.children[0]?.tag, "summary");
+	assert.equal(more.children[0]?.text, "Show 1 more upgrade detail");
+	more.open = true;
+	more.ontoggle!();
+	assert.ok(has("file-3.md"));
+	assert.ok(has("Hide 1 more upgrade detail"));
+
+	flow.update(base({ connection: "offline", upgrade }));
+	assert.ok(has(" Offline"));
+	assert.ok(has("file-3.md"));
+	flow.update(base({ upgrade: { ...upgrade, phase: "blocked", issues: 0 }, upgradeAttention: upgrade }));
+	assert.ok(has("Local upgrade blocked"));
+	assert.ok(has("Previous local upgrade review"));
+	assert.ok(has(path));
+	flow.update(base({ upgrade: { ...upgrade, details: [] } }));
+	assert.ok(content.all().some(e => e.text.startsWith("No item details are available.")));
+	assert.equal(has(path), false);
+	flow.update(base({ upgrade: { ...upgrade, phase: "verified", issues: 0 } }));
+	assert.ok(has("Local upgrade verified"));
+	assert.equal(has(path), false);
+	assert.equal(has(reason), false);
+	assert.equal(content.all().some(e => e.tag === "details"), false);
+});
+
 test("StatusModal and status bar: one action at a time, Download, Try now, Show diagnostics, pagination, persistent statusEl, BiDi", async () => {
 	let finishFetch!: (r: Result) => void;
 	const calls: string[] = [];

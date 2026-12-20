@@ -33,6 +33,7 @@ export interface SyncStatusState {
 	localSaveFailed?:boolean;
 	startupFailed?: boolean;
 	upgrade?: UpgradeProgress;
+	upgradeAttention?: UpgradeProgress;
 	upgradeStarting?: boolean;
 	worker?: string;
 	updates?: UpdateView[];
@@ -64,6 +65,17 @@ interface WaitingRow {
 	canDownload: boolean;
 }
 
+interface UpgradeReview {
+	issues: number;
+	details: { path?: string; reason: string }[];
+}
+
+interface UpgradeStatusView {
+	title: string;
+	detail: string;
+	review?: UpgradeReview;
+}
+
 interface StatusSummary {
 	valid: boolean;
 	connection: ConnectionState | "unknown";
@@ -77,7 +89,8 @@ interface StatusSummary {
 	actionLinks: { target: OpenTarget; label: string }[];
 	oldDevices: OldDeviceInfo[];
 	devicesHere: DeviceInfo[];
-	upgrade?: { title: string; detail: string };
+	upgrade?: UpgradeStatusView;
+	previousUpgrade?: UpgradeStatusView;
 	worker?: string;
 	updates?: UpdateView[];
 }
@@ -94,7 +107,7 @@ export function upgradeStatus(progress: UpgradeProgress, failed: boolean) {
 		case "checking": return { title: "Checking local upgrade…", icon: "refresh-cw",
 			detail: "Ownsync is checking this device’s saved sync data." };
 		case "attention": return { title: "Local upgrade needs review", icon: "alert-circle",
-			detail: "Keep this vault and its local data. Open diagnostics for help reviewing the unresolved items." };
+			detail: "Keep this vault and its local data. Close and reopen the vault to retry the local check." };
 		case "verified": return { title: "Local upgrade verified", icon: "check-circle",
 			detail: "Ownsync checked this device’s saved sync data." };
 	}
@@ -113,7 +126,7 @@ const CONNECTIONS = {
 	"local review": {
 		short: "Local upgrade needs review",
 		icon: "alert-circle",
-		text: "The sync connection caught up. Review the local upgrade below.",
+		text: "The sync connection caught up.",
 		tail: "none",
 	},
 	synced: {
@@ -277,11 +290,13 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 	}
 	const s = state as SyncStatusState;
 	const { oldDevices, waiting } = s;
-	const upgrade = s.upgrade && upgradeStatus(s.upgrade, !!s.startupFailed);
-	const showUpgrade = upgrade && s.upgrade?.phase !== "verified" &&
+	const progress = s.upgrade ?? s.upgradeAttention;
+	const upgrade = progress && upgradeStatus(progress, !!s.startupFailed);
+	const attention = progress?.phase === "attention" ? progress : undefined;
+	const showUpgrade = upgrade && progress?.phase !== "verified" &&
 		(s.startupFailed || s.connection === "connecting" || s.connection === "catching up" || s.connection === "synced");
 	const conn = s.startupFailed ? "offline" : s.connection === "synced"
-		? s.upgrade?.phase === "attention" ? "local review"
+		? attention ? "local review"
 			: showUpgrade || s.upgradeStarting ? "catching up" : s.connection
 		: s.connection;
 	const devicesHere = s.devices
@@ -372,25 +387,31 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 	const named=fetchRows.filter(w=>w.name || w.canDownload), unnamed=fetchRows.length-named.length;
 	if(unnamed)named.push({id:'',name:count(unnamed,'file from another device is','files from other devices are')+' too large for this device.',
 		sinceLabel:'',why:REASONS['too large for this device'].todo.replace('get it.',unnamed===1?'get it.':'get them.'),todo:'',canDownload:false});
+	const view = (data: UpgradeProgress, title: string, detail: string): UpgradeStatusView => ({
+		title,
+		detail: `${detail} ${data.checked} checked · ${data.pending} with pending work at startup · ${data.issues} unresolved`,
+		review: data.phase === "attention" ? { issues: data.issues, details: data.details ?? [] } : undefined,
+	});
+	const previous = s.upgradeAttention && s.upgrade && (s.upgrade.phase === "blocked" || s.upgrade.phase === "checking")
+		? s.upgradeAttention : undefined;
 	return {
 		valid: true,
 		connection: conn,
 		icon:s.localSaveFailed || s.startupFailed ? "alert-circle" : showUpgrade ? upgrade.icon : icon,
 		shortText:s.localSaveFailed ? "Changes could not be saved" : s.startupFailed ? "Sync could not start" : showUpgrade ? upgrade.title : shortText,
-		headline:s.localSaveFailed ? "Changes could not be saved" : s.startupFailed ? "Sync could not start" : showUpgrade && conn !== "local review" ? "Sync waiting for local upgrade" : headline,
+		headline:s.localSaveFailed ? "Changes could not be saved" : s.startupFailed ? "Sync could not start" : showUpgrade && !attention ? "Sync waiting for local upgrade" : headline,
 		explanation:s.localSaveFailed ? "Ownsync could not save changes on this device. Keep this vault open while you restore access to local storage." :
 			s.startupFailed ? "Try again or open diagnostics for details." :
-			showUpgrade && conn !== "local review" ? "Check the local upgrade below." : explanation,
+			showUpgrade && !attention ? "Check the local upgrade below." : explanation,
 		actionHint: meta.hint && tap(meta.hint),
 		canRetry,
 		waiting: [...problem, ...named, ...pending],
 		actionLinks,
 		oldDevices,
 		devicesHere,
-		upgrade: upgrade && s.upgrade && {
-			title: upgrade.title,
-			detail: `${upgrade.detail} ${s.upgrade.checked} checked · ${s.upgrade.pending} with pending work at startup · ${s.upgrade.issues} unresolved`,
-		},
+		upgrade: upgrade && progress && view(progress, upgrade.title, upgrade.detail),
+		previousUpgrade: previous && view(previous, "Previous local upgrade review",
+			s.startupFailed ? upgradeStatus(previous, false).detail : "These items were flagged on the last local check."),
 		worker: s.worker,
 		updates: s.updates,
 	};
@@ -470,7 +491,10 @@ export function renderStatusBar(el: HTMLElement, summary: StatusSummary, onOpen:
 }
 
 export class StatusModal extends FlowModal<StatusFlow> {
+	private moreUpgradeDetails = false;
+
 	onOpen() {
+		this.moreUpgradeDetails = false;
 		this.titleEl.setText("Ownsync status");
 		const draw = this.mount();
 		draw();
@@ -494,7 +518,14 @@ export class StatusModal extends FlowModal<StatusFlow> {
 			}
 			head.addButton(b => b.setButtonText("Review clashes").onClick(() => flow.callbacks.open("clashes")));
 			this.button(head, "Show diagnostics", () => flow.callbacks.showDetails());
-			if (summary.upgrade) new Setting(bodyEl).setName(summary.upgrade.title).setDesc(summary.upgrade.detail);
+			for (const upgrade of [summary.upgrade, summary.previousUpgrade]) {
+				if (!upgrade) continue;
+				const { title, detail, review } = upgrade;
+				if (title === summary.headline) head.descEl.createEl("p", { text: detail });
+				else new Setting(bodyEl).setName(title).setDesc(detail);
+				if (review) this.drawUpgradeReview(bodyEl, review);
+			}
+			if (!summary.upgrade?.review && !summary.previousUpgrade?.review) this.moreUpgradeDetails = false;
 			if (summary.worker) new Setting(bodyEl).setName("Sync server").setDesc(summary.worker);
 			for (const update of summary.updates ?? []) {
 				const row = new Setting(bodyEl).setName(update.title).setDesc(update.detail);
@@ -542,5 +573,40 @@ export class StatusModal extends FlowModal<StatusFlow> {
 				new Setting(bodyEl).setName(shown(d.name)).setDesc(d.editing ? `Editing ${shown(d.editing)}` : "");
 			}
 		});
+	}
+
+	private drawUpgradeReview(body: HTMLElement, review: UpgradeReview) {
+		const { details, issues } = review;
+		const batch = 5;
+		if (!details.length) {
+			body.createEl("p", { text: "No item details are available. If the review returns after reopening, use Show diagnostics for support." });
+			return;
+		}
+		if (details.length < issues) {
+			body.createEl("p", { text: `Details are available for ${details.length} of ${issues} unresolved items.` });
+		}
+		const list = (parent: HTMLElement, rows: typeof details) => {
+			const ul = parent.createEl("ul");
+			for (const { path, reason } of rows) {
+				const item = ul.createEl("li");
+				if (path) item.createDiv({ text: shown(path), cls: "ownsync-shown", attr: { dir: "auto" } });
+				item.createDiv({ text: shown(reason), cls: "ownsync-shown", attr: { dir: "auto" } });
+			}
+		};
+		list(body, details.slice(0, batch));
+		if (details.length <= batch) return;
+		const more = body.createEl("details");
+		const label = count(details.length - batch, "more upgrade detail", "more upgrade details");
+		const toggle = more.createEl("summary", { text: `Show ${label}` });
+		const rest = more.createDiv();
+		const update = () => {
+			this.moreUpgradeDetails = more.open;
+			toggle.setText(more.open ? `Hide ${label}` : `Show ${label}`);
+			rest.empty();
+			if (more.open) list(rest, details.slice(batch));
+		};
+		more.open = this.moreUpgradeDetails;
+		update();
+		more.addEventListener("toggle", () => { if (body.contains(more)) update(); });
 	}
 }

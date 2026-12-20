@@ -69,7 +69,11 @@ These steps apply to vaults already on the sync engine, including vaults that fi
 
 **Checking local upgrade…** means Ownsync is checking saved data on this device. If Obsidian closes before the check finishes, Ownsync tries again the next time you open the vault. If you see **Local upgrade blocked**, close any other Obsidian windows using this vault. The check resumes when they release local storage.
 
-The count **with pending work at startup** includes edits that have since synced. **Waiting to sync** lists current sync work. If you see **Local upgrade needs review**, keep the vault files and local app data, and use **Show diagnostics** for help. Review any work surfaced in **Unsaved typing** or **Review clashes** before discarding copies.
+The count **with pending work at startup** includes edits that have since synced. **Waiting to sync** lists current sync work. A caught-up connection can still show **Local upgrade needs review** if Ownsync could not verify something saved on this device.
+
+If you see that warning on 0.3.0, update the plugin to 0.3.1 or later and reopen this vault on each affected device. Version 0.3.0 could count recovery text from completed deletions as pending work. The new check keeps that text and clears the warning once verification succeeds.
+
+If the warning remains, keep the vault files and local app data. Open **Ownsync: Show sync status** to read the reason and suggested action for each issue. The panel shows up to 50 details, with filenames when available. Check **Unsaved typing** and **Review clashes** and save copies of any edits you need before choosing which version to keep. Close and reopen the vault to retry. **Show diagnostics** gives support the counts without the filenames.
 
 **Local upgrade verified** reports the result for this device’s saved data. Check the connection status and the **Sync server** row separately. After sync catches up, open recent notes and attachments and check that an edit reaches another device.
 

@@ -80,7 +80,15 @@ const STATUS_TEXT: Partial<Record<State, string>> = {
 };
 
 type Session = VaultSession & { keys:VaultKeys; target:VaultTarget; transport:{readonly status:Status;offer():void;connect():void;disconnect():void} };
-type LocalUpgrade = {active:boolean; ready:boolean; progress?:UpgradeProgress; paint?:number};
+type LocalUpgrade = {
+    active:boolean;
+    ready:boolean;
+    vaultId:string;
+    replica?:string;
+    prior?:{replica:string; progress:UpgradeProgress};
+    progress?:UpgradeProgress;
+    paint?:number;
+};
 type NamesReply = { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown; updateStatus?: unknown };
 const unsafeExportName = new RegExp(String.raw`[<>:"|?*\\${String.fromCharCode(0)}-${String.fromCharCode(31)}]`, "g");
 
@@ -632,6 +640,7 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private async restartSession(): Promise<void> {
+		const previous = this.localUpgrade;
 		await this.stopSession();
 		if (this.lifetime.signal.aborted) return;
 		this.startupFailed = false;
@@ -640,7 +649,12 @@ export default class OwnsyncPlugin extends Plugin {
 		const { host, vaultId } = this.settings;
 		if (!host || !vaultId || !this.hasKey()) return this.setStatus("not set up");
 		this.setStatus("starting");
-		const upgrade:LocalUpgrade = {active:true,ready:false};
+		const prior = previous?.vaultId === vaultId
+			? previous.replica && previous.progress?.phase === 'attention'
+				? {replica:previous.replica,progress:previous.progress}
+				: previous.prior
+			: undefined;
+		const upgrade:LocalUpgrade = {active:true,ready:false,vaultId,prior};
 		this.localUpgrade = upgrade;
 		try {
 			const session = await this.start(host, vaultId, upgrade);
@@ -688,6 +702,17 @@ export default class OwnsyncPlugin extends Plugin {
         return hex(old.me.id)===hex(installed.me.id) && hex(old.me.pub)===hex(installed.me.pub)?'moved':'other';
     }
     private localUpgrade?:LocalUpgrade;
+    private get upgradeForVault(){
+        const upgrade=this.localUpgrade;
+        return upgrade?.vaultId===this.settings.vaultId ? upgrade : undefined;
+    }
+    private get priorUpgradeReview(){
+        const upgrade=this.upgradeForVault;
+        return upgrade?.prior && upgrade.replica===upgrade.prior.replica ? upgrade.prior.progress : undefined;
+    }
+    private isCurrentUpgrade(upgrade:LocalUpgrade){
+        return upgrade.active && upgrade===this.localUpgrade && upgrade.vaultId===this.settings.vaultId && !this.lifetime.signal.aborted;
+    }
     private stopUpgradePaint(){
         const upgrade=this.localUpgrade;
         if(!upgrade)return;
@@ -696,10 +721,11 @@ export default class OwnsyncPlugin extends Plugin {
         upgrade.paint=undefined;
     }
     private reportUpgrade(upgrade:LocalUpgrade,progress:UpgradeProgress){
-        const current=()=>upgrade.active && upgrade===this.localUpgrade && !this.lifetime.signal.aborted;
+        const current=()=>this.isCurrentUpgrade(upgrade);
         if(!current())return;
         const phaseChanged=upgrade.progress?.phase!==progress.phase;
         upgrade.progress=progress;
+        if(progress.phase==='attention'||progress.phase==='verified')upgrade.prior=undefined;
         const paint=()=>{
             upgrade.paint=undefined;
             if(!current())return;
@@ -711,6 +737,24 @@ export default class OwnsyncPlugin extends Plugin {
             paint();
         }else if(upgrade.paint===undefined){
             upgrade.paint=window.setTimeout(paint,100);
+        }
+    }
+    private acceptUpgradeReceipt(upgrade:LocalUpgrade){
+        if(!this.isCurrentUpgrade(upgrade)||!upgrade.prior||upgrade.replica!==upgrade.prior.replica)return;
+        upgrade.prior=undefined;
+        upgrade.progress=undefined;
+        this.refreshRibbon();
+        this.refreshStatus();
+    }
+    private bindUpgradeReplica(upgrade:LocalUpgrade,replica:string){
+        upgrade.replica=replica;
+        if(upgrade.prior?.replica!==replica){
+            upgrade.prior=undefined;
+            return;
+        }
+        if(this.isCurrentUpgrade(upgrade)){
+            this.refreshRibbon();
+            this.refreshStatus();
         }
     }
     private async start(host:string,vaultId:string,upgrade:LocalUpgrade):Promise<Session>{
@@ -735,7 +779,9 @@ export default class OwnsyncPlugin extends Plugin {
                 onAlert:m=>{if(stagingMove)new Notice(m,0);else this.alert(m)},onProblem:(what,e)=>this.problem(what,e)
             });
             const prefix=this.identityName(vaultId)+':'+hex(keys.me.id);
-            const clientDB=new ClientDatabase(prefix,indexedDB,moving?undefined:progress=>this.reportUpgrade(upgrade,progress));
+            this.bindUpgradeReplica(upgrade,prefix);
+            const clientDB=new ClientDatabase(prefix,indexedDB,moving?undefined:progress=>this.reportUpgrade(upgrade,progress),
+                moving?undefined:()=>this.acceptUpgradeReceipt(upgrade));
             // One-time migration: an installation interrupted mid-setup kept its owner code in localStorage.
             const storedCode=this.app.loadLocalStorage("ownsync-owner-code") as string|null;
             if(storedCode!==null){
@@ -810,7 +856,7 @@ export default class OwnsyncPlugin extends Plugin {
                 started=true;
                 this.stopUpgradePaint();
                 upgrade.ready=true;
-                if(upgrade.progress){this.refreshRibbon();this.refreshStatus()}
+                if(upgrade.progress||this.priorUpgradeReview){this.refreshRibbon();this.refreshStatus()}
                 this.banners.layout();
             }catch(e){this.stopUpgradePaint();this.setSession(null);await session.stop();throw e}
             return session;
@@ -825,7 +871,9 @@ export default class OwnsyncPlugin extends Plugin {
     }
     private statusRead?:{again:boolean};
     private get upgradeStarting(){
-        return !!this.localUpgrade?.progress && !this.localUpgrade.ready && !this.startupFailed;
+        const upgrade=this.upgradeForVault;
+        return !!upgrade && !upgrade.ready && !this.startupFailed &&
+            (!!upgrade.progress || !!this.priorUpgradeReview);
     }
     private refreshStatus(){
         if(!this.flow)return;
@@ -838,7 +886,8 @@ export default class OwnsyncPlugin extends Plugin {
             ? 'Offline. Connect to check the sync server.'
             : this.workerReport ?? 'Sync server version unknown.');
         const state:SyncStatusState={connection,
-            startupFailed:this.startupFailed,upgrade:this.localUpgrade?.progress,upgradeStarting:this.upgradeStarting,worker:worker ?? undefined,
+            startupFailed:this.startupFailed,upgrade:this.upgradeForVault?.progress,upgradeAttention:this.priorUpgradeReview,
+            upgradeStarting:this.upgradeStarting,worker:worker ?? undefined,
             updates:this.updateViews(),
             localSaveFailed:!!this.warning,waiting:[],missingFiles:0,unsavedOffers:0,oldDevices:[...this.refusedDevices].map(name=>({name,lastSeenLabel:''})),
             devices:(keys?.state.head?.members??[]).map(m=>({id:hex(m.id),here:true,name:hex(m.id)===hex(keys!.me.id)?this.deviceName+' (this device)':this.deviceNames.get(shortId(m.id))||'Device '+shortId(m.id)}))};
@@ -864,7 +913,9 @@ export default class OwnsyncPlugin extends Plugin {
                 if(reason)state.waiting.push({id,name:running.pathOf(id)||observation.state.base.path||observation.state.previousPath||id,reason,sinceLabel:''});
             }
             if(current())this.flow.update(state);
-        })().catch(()=>{if(current())this.flow.update(undefined)}).finally(()=>{
+        })().catch(()=>{
+            if(current())this.flow.update(state.upgrade?.phase==='attention'||state.upgradeAttention ? state : undefined);
+        }).finally(()=>{
             this.statusRead=undefined;if(pass.again)this.refreshStatus();
         });
 
@@ -1172,7 +1223,7 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private get ribbonStatus() {
-		const progress = this.localUpgrade?.progress;
+		const progress = this.upgradeForVault?.progress ?? this.priorUpgradeReview;
 		if (this.warning) return {icon:"circle-alert",text:"Changes could not be saved"};
 		if (this.startupFailed) return {icon:"circle-alert",text:"Sync could not start"};
 		if (progress && progress.phase !== "verified" &&
@@ -1199,7 +1250,7 @@ export default class OwnsyncPlugin extends Plugin {
 	diagnostics(): string {
 		const os = deviceOS() || "other";
 		const devices = this.session?.keys.state.head?.members.filter(member => !this.leftDevices.has(shortId(member.id))).length;
-		const upgrade = this.localUpgrade?.progress;
+		const upgrade = this.upgradeForVault?.progress ?? this.priorUpgradeReview;
 		return [
 			`Ownsync ${this.manifest.version}`,
 			`Obsidian API ${apiVersion}`,

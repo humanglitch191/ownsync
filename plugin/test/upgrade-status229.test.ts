@@ -30,10 +30,111 @@ test("local verification does not imply sync, and transport errors keep their st
 	const review = summary("synced", "attention");
 	assert.equal(review.shortText, "Local upgrade needs review");
 	assert.match(review.upgrade!.detail, /20 checked · 3 with pending work at startup · 1 unresolved/);
+	assert.match(review.upgrade!.detail, /Close and reopen the vault to retry/);
+	assert.deepEqual(review.upgrade?.review, { issues: 1, details: [] });
+	assert.equal(summary("offline", "attention").headline, "Offline");
+	assert.equal(summary("update needed", "attention").upgrade?.title, "Local upgrade needs review");
+	assert.equal(summary("catching up", "attention").headline, "Catching up…");
 	const failed = summarizeStatus({ ...state, connection: "offline", upgrade: progress("checking"), startupFailed: true });
 	assert.equal(failed.headline, "Sync could not start");
 	assert.equal(failed.upgrade?.title, "Local upgrade failed");
 	assert.equal(failed.canRetry, true);
+});
+
+test("active attention survives transport catch-up and a status read failure while details stay private", async t => {
+	// Let Node 26 emit jiti/register's deferred loader warning before capturing app errors.
+	await new Promise(setImmediate);
+	const { plugin, flow, label } = setup();
+	const path = "Private folder/Diary.md", reason = "Private test explanation";
+	const attention = { ...progress("attention"), details: [{ path, reason }] };
+	Object.assign(plugin, { manifest: { version: "0.3.0" }, app: { secretStorage: { setSecret() {} } } });
+	const requests = t.mock.method(plugin, "reportNames", async () => {});
+	const problems = t.mock.method(console, "error", () => {});
+	const attempt = { active: true, ready: false, vaultId: plugin.settings.vaultId };
+	plugin["localUpgrade"] = attempt;
+	plugin["setStatus"]("connecting");
+	plugin["reportUpgrade"](attempt, attention);
+	assert.deepEqual(flow.summary.upgrade?.review?.details, attention.details);
+	plugin["setStatus"]("synced");
+	assert.equal(flow.summary.connection, "local review");
+	assert.equal(requests.mock.callCount(), 1);
+	for (const output of [plugin.diagnostics(), plugin.describe(), label(), flow.summary.shortText]) {
+		assert.equal(output.includes(path), false);
+		assert.equal(output.includes(reason), false);
+	}
+	flow.redraw = () => {};
+	let reads = 0;
+	plugin.session = {
+		keys: { state: {} },
+		typingOffers: async () => { reads++; throw Error("Status read failed"); },
+	} as unknown as NonNullable<typeof plugin.session>;
+	attempt.ready = true;
+	plugin["refreshStatus"]();
+	await new Promise(setImmediate);
+	assert.equal(reads, 1);
+	assert.deepEqual(flow.summary.upgrade?.review?.details, attention.details);
+	assert.equal(problems.mock.callCount(), 0, "the local status read failure should not log errors");
+	attempt.ready = false;
+	plugin["reportUpgrade"](attempt, progress("verified"));
+	assert.equal(flow.summary.upgrade?.title, "Local upgrade verified");
+	assert.equal(flow.summary.upgrade?.review, undefined);
+	assert.equal(reads, 1);
+});
+
+test("same-replica restart retains review until verified, a receipt, or replacement attention", async t => {
+	const { plugin, flow, label } = setup();
+	Object.assign(plugin.settings, { host: "https://worker.example", vaultId: "vault" });
+	t.mock.method(plugin, "hasKey", () => true);
+	const subject = (path: string) => ({ ...progress("attention"), details: [{ path, reason: "Check access." }] });
+	const first = { active: true, ready: true, vaultId: "vault", replica: "replica" };
+	plugin["localUpgrade"] = first;
+	plugin["reportUpgrade"](first, subject("original.md"));
+	const callbacks: (() => void)[] = [];
+	let finish = () => {};
+	let replica = "replica";
+	const start: typeof plugin["start"] = async (_host, _vaultId, attempt) => {
+		assert.equal(flow.summary.upgrade?.review, undefined, "review waits for the replica identity");
+		plugin["bindUpgradeReplica"](attempt, replica);
+		callbacks.push(() => plugin["acceptUpgradeReceipt"](attempt));
+		finish = () => plugin["reportUpgrade"](attempt, progress("verified"));
+		return {} as NonNullable<typeof plugin.session>;
+	};
+	t.mock.method(plugin as unknown as { start: typeof start }, "start", start);
+	await plugin.restart();
+	assert.equal(flow.summary.upgrade?.review?.details[0]?.path, "original.md");
+	const retry = plugin["localUpgrade"]!;
+	plugin["reportUpgrade"](retry, progress("blocked"));
+	assert.match(label(), /Local upgrade blocked/);
+	assert.equal(flow.summary.previousUpgrade?.review?.details[0]?.path, "original.md");
+	plugin["reportUpgrade"](retry, progress("checking"));
+	assert.match(label(), /Checking local upgrade/);
+	assert.equal(flow.summary.previousUpgrade?.review?.details[0]?.path, "original.md");
+	plugin["reportUpgrade"](retry, subject("new.md"));
+	assert.equal(flow.summary.previousUpgrade, undefined);
+	assert.equal(flow.summary.upgrade?.review?.details[0]?.path, "new.md");
+
+	await plugin.restart();
+	callbacks[0]!();
+	plugin["reportUpgrade"](retry, progress("verified"));
+	assert.equal(flow.summary.upgrade?.review?.details[0]?.path, "new.md");
+	callbacks[1]!();
+	assert.equal(flow.summary.upgrade?.title, undefined, "a receipt clears prior review without a verified banner");
+
+	plugin["reportUpgrade"](plugin["localUpgrade"]!, subject("again.md"));
+	await plugin.restart();
+	finish();
+	assert.equal(flow.summary.upgrade?.title, "Local upgrade verified");
+	assert.equal(flow.summary.upgrade?.review, undefined);
+
+	for (const change of ["device", "vault"] as const) {
+		plugin["reportUpgrade"](plugin["localUpgrade"]!, subject("private.md"));
+		if (change === "device") replica = "other device replica";
+		else plugin.settings.vaultId = "other vault";
+		await plugin.restart();
+		assert.equal(flow.summary.upgrade, undefined);
+		assert.equal(flow.summary.previousUpgrade, undefined);
+		assert.equal(plugin["localUpgrade"]?.prior, undefined);
+	}
 });
 
 function setup() {
@@ -58,7 +159,7 @@ test("blocked opens paint before a session, and checking coalesces without scann
 		else Reflect.deleteProperty(globalThis, "window");
 	});
 	const { plugin, flow, label } = setup();
-	const attempt = { active: true, ready: false };
+	const attempt = { active: true, ready: false, vaultId: plugin.settings.vaultId };
 	plugin["localUpgrade"] = attempt;
 	plugin["setStatus"]("starting");
 	plugin["reportUpgrade"](attempt, progress("blocked", 0));
@@ -84,7 +185,7 @@ test("blocked opens paint before a session, and checking coalesces without scann
 	plugin["reportUpgrade"](attempt, progress("checking", 101));
 	plugin["stopUpgradePaint"]();
 	plugin.session = null;
-	plugin["localUpgrade"] = { active: true, ready: false };
+	plugin["localUpgrade"] = { active: true, ready: false, vaultId: plugin.settings.vaultId };
 	plugin["setStatus"]("starting");
 	plugin["reportUpgrade"](attempt, progress("verified", 101));
 	t.mock.timers.tick(100);
@@ -162,7 +263,7 @@ test("an upgrade session rediscovers the Worker on reconnect and discards stale 
 		request.onsuccess = () => { request.result.close(); resolve(); };
 		request.onerror = () => reject(request.error);
 	});
-	const attempt = { active: true, ready: false };
+	const attempt = { active: true, ready: false, vaultId: target.vaultId };
 	plugin["localUpgrade"] = attempt;
 	const db = new ClientDatabase("upgrade", factory, state => plugin["reportUpgrade"](attempt, state));
 	t.after(() => db.close());
