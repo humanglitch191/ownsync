@@ -2,7 +2,6 @@ import esbuild from "esbuild";
 import { lstat, realpath, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { builtinModules } from "node:module";
 
 import { parseArgs } from "node:util";
 
@@ -36,7 +35,7 @@ const metadataPath = args.metafile && await outputPath(args.metafile);
 if (metadataPath === mainPath || metadataPath === bundlePath) throw Error("Use a separate --metafile");
 
 // Obsidian provides these at runtime; bundling a second copy of CodeMirror breaks the editor.
-const external = ["obsidian", "electron", "@codemirror/state", "@codemirror/view", "@codemirror/language", "@lezer/common", "node:*", ...builtinModules];
+const external = ["obsidian", "@codemirror/state", "@codemirror/view", "@codemirror/language", "@lezer/common"];
 const allowance = process.env.OWNSYNC_OPEN_BYTES;
 if (allowance !== undefined && (!Number.isSafeInteger(Number(allowance)) || Number(allowance) <= 0))
     throw Error("OWNSYNC_OPEN_BYTES must be a positive safe integer");

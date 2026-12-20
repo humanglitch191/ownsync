@@ -16,6 +16,11 @@ const root=fileURLToPath(new URL('../../',import.meta.url));
 const require=createRequire(new URL('../../package.json',import.meta.url));
 function request<T>(r:IDBRequest<T>):Promise<T>{return new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
 
+// Esbuild's import list cannot see window.require calls. Check the shipped code too.
+function assertVaultOnly(bytes:Buffer) {
+    assert.doesNotMatch(bytes.toString(), /["'](?:node:)?fs(?:\/promises)?["']|\b(?:window|globalThis)\.require\b/);
+}
+
 test('packaging03 real complete and opt-in daily builds are reproducible, single-file and guarded',async t=>{
     const scratch=mkdtempSync(join(tmpdir(),'ownsync-packaging03-'));
     t.after(()=>rmSync(scratch,{recursive:true,force:true}));
@@ -33,8 +38,11 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
             const result=run([...args,'--outfile='+outfile,'--metafile='+meta]);
             assert.equal(result.status,0,result.stderr);
             const bytes=readFileSync(outfile);
+            assertVaultOnly(bytes);
             const metadata=JSON.parse(readFileSync(meta,'utf8'));
             const inputs=Object.keys(metadata.inputs) as string[];
+            assert.ok(!inputs.some(p=>p.includes('desktopBackup')));
+            assert.doesNotMatch(bytes.toString(),/window\.require\(["'](?:node:)?fs(?:\/promises)?["']\)|\.statfs\(/);
             const legacy=inputs.filter(p=>/node_modules\/(yjs|lib0)\//.test(p)||p.endsWith('src/import/obsidianMove.ts'));
             if(variant==='daily')assert.deepEqual(legacy,[]);
             else {
@@ -45,7 +53,7 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
             assert.equal(Object.keys(metadata.outputs).length,1);
             // Only host-provided modules remain external; there is no reader chunk to fetch.
             for(const output of Object.values(metadata.outputs) as {imports:{path:string;external:boolean}[]}[])
-                for(const entry of output.imports){assert.equal(entry.external,true);assert.doesNotMatch(entry.path,/ownsync|https?:|obsidianMove|yjs|lib0/)}
+                for(const entry of output.imports){assert.equal(entry.external,true);assert.match(entry.path,/^(?:obsidian|@codemirror\/(?:state|view|language)|@lezer\/common)$/)}
             if(pass===1){builds.set(variant,bytes);t.diagnostic(variant+': '+bytes.length+' minified bytes; '+gzipSync(bytes,{level:9}).length+' gzip bytes')}
             else assert.deepEqual(bytes,builds.get(variant),'reproducible '+variant);
         }
@@ -64,6 +72,7 @@ test('packaging03 real complete and opt-in daily builds are reproducible, single
     }
     const candidate=run(['--checkpoint-notes','--outfile='+experimental]);
     assert.equal(candidate.status,0,candidate.stderr);
+    assertVaultOnly(readFileSync(experimental));
     assert.deepEqual(existsSync(main)?readFileSync(main):undefined,original);
     assert.equal(readdirSync(scratch).length,9);
 
