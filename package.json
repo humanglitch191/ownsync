@@ -4,7 +4,7 @@
 	"scripts": {
 		"verify": "npm test --prefix protocol && npm ci --prefix plugin && npm ci --prefix server && npm test --prefix plugin && OWNSYNC_OPEN_BYTES=8000000 npm run build --prefix plugin && npm run typecheck --prefix server && npm test --prefix server",
 		"review:source": "node scripts/check-review-deps.mjs && tsc -p tsconfig.json && tsc -p server && eslint --config scripts/review.config.mjs --max-warnings 0 \"plugin/src/**/*.ts\" \"server/src/**/*.ts\" \"server/public/**/*.js\" server/dashboard.d.ts protocol/ownsync.ts",
-		"build": "OWNSYNC_OPEN_BYTES=41943040 npm run build --prefix plugin && cp plugin/main.js plugin/styles.css ."
+		"build": "OWNSYNC_OPEN_BYTES=41943040 npm run build --prefix plugin -- --outfile=../main.js && cp plugin/styles.css ."
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "5.20261113.1",
