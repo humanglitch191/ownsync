@@ -1,10 +1,12 @@
 # Updating and moving a vault
 
-For 0.3.0, update your Cloudflare Worker first, then follow the path for your vault below. See the [0.3.0 release notes](releases/0.3.0.md) for what changed.
+For 0.3.0, follow the upgrade path for your vault. Existing standard 0.2.17 vaults can keep syncing with a standard 0.2.17 Worker while you update the plugin. Vaults still on 0.2.6 need the Worker updated first, then **Move this vault** on each device. See the [0.3.0 release notes](releases/0.3.0.md) for what changed.
 
 Sync stays automatic. Use an ordinary vault edited through Obsidian, without linked files or folders. Stop other editors and sync services from writing to the same vault at the same time. Their changes could be lost.
 
-## Update the Worker first
+<a id="update-the-worker-first"></a>
+
+## Update the Worker
 
 Your Worker updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
 
@@ -22,15 +24,21 @@ Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, d
 
 **Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
 
-Check that your Worker dashboard reports 0.3.0 before updating the plugin. Ordinary engine vaults can sync with 0.2.17 and 0.3.0 plugins and Workers during a staggered update. Vaults created with the experimental checkpoint format require a compatible Worker and plugin on every device.
+For the 0.2.6 move, check that the Worker dashboard reports 0.3.0 before updating the plugin. For a standard 0.2.17 vault, you can update the Worker separately from the plugin through the Worker dashboard. Vaults created with the experimental checkpoint format require a compatible Worker and plugin on every device.
 
 ## Update from 0.2.17
 
 These steps apply to vaults already on the sync engine, including vaults that finished their move from 0.2.6.
 
 1. Before updating each device, reconnect it, check **Ownsync: Show sync status**, and confirm recent edits reached another device. Review **Unsaved typing** and **Review clashes** if they appear. Copy any private work you still need and back up the vault files. Preserve the device’s local Obsidian app data as well, since Ownsync stores pending edits there. Keep your [recovery kit](setup.md#devices-and-the-recovery-key) separately.
-2. Start with one device. Install the standard 0.3.0 plugin through **Settings → Community plugins → Check for updates** when the update is available. Let it finish catching up, then check that your recent notes and attachments open and that an edit reaches another device. The first launch can take longer while Ownsync indexes the local replica. After an interrupted download, check that the expected files are on disk before editing or discarding any copies.
+2. Start with one device. Install the standard 0.3.0 plugin through **Settings → Community plugins → Check for updates** when the update is available. Open the existing vault. Ownsync automatically updates its local sync database from IndexedDB version 1 or 2 to version 3 and checks the saved sync data and pending work. You can keep editing in Obsidian while it checks. Open **Ownsync: Show sync status** for progress.
 3. Repeat on the other devices as they return. Keep the files and local Ownsync data on any device that was offline until you have checked its edits. Its latest work may exist only there.
+
+**Checking local upgrade…** means Ownsync is checking saved data on this device. If Obsidian closes before the check finishes, Ownsync tries again the next time you open the vault. If you see **Local upgrade blocked**, close any other Obsidian windows using this vault. The check resumes when they release local storage.
+
+The count **with pending work at startup** includes edits that have since synced. **Waiting to sync** lists current sync work. If you see **Local upgrade needs review**, keep the vault files and local app data, and use **Show diagnostics** for help. Review any work surfaced in **Unsaved typing** or **Review clashes** before discarding copies.
+
+**Local upgrade verified** reports the result for this device’s saved data. Check the connection status and the **Sync server** row separately. After sync catches up, open recent notes and attachments and check that an edit reaches another device.
 
 ## Downgrading a device
 
@@ -39,6 +47,8 @@ Opening an existing replica in 0.3.0 upgrades its local IndexedDB database to ve
 If you need to run 0.2.17 again on an ordinary engine vault, use a separate local replica and pair it from a device that still syncs. Keep the upgraded replica and backups until you have checked the new copy and reconciled any private work. Keep the 0.3.0 Worker in place during a plugin downgrade. For a checkpoint vault, keep compatible clients and Worker in service.
 
 ## Choose your 0.2.6 migration path
+
+Each 0.2.6 device needs its own explicit **Move this vault** and verified backup, even if another device already moved.
 
 - **The attachment table is complete.** Update the Worker, then follow [Start the legacy vault move](#start-the-legacy-vault-move) with the standard 0.3.0 plugin. The Worker still serves legacy reads, while ordinary 0.2.6 writes are refused.
 - **The attachment table still needs migration.** Keep 0.2.6 installed on the device you’ll use to finish it. After updating the Worker, open the vault on that device and let it finish the table migration. The Worker accepts the migration frames during this process. Once the table is ready, start the legacy vault move on that device.
