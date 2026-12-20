@@ -12,7 +12,7 @@ import {
 } from "@simplewebauthn/server";
 import { COMMIT, REPO } from "./repo.generated";
 import { boundedBody } from "./wire";
-import { b64url, sha256 } from "./ownsync";
+import { b64url, hex, sha256, unhex } from "./ownsync";
 
 // The integrator switches this on once automatic updates ship: the dashboard then says so.
 export const AUTO_UPDATE = true;
@@ -75,11 +75,16 @@ export const DASHBOARD_TABLES = `
 	CREATE TABLE IF NOT EXISTS used_challenges (nonce BLOB PRIMARY KEY, expires INTEGER NOT NULL);
 	CREATE TABLE IF NOT EXISTS tries (at INTEGER NOT NULL, key BLOB NOT NULL, who BLOB NOT NULL);
 	CREATE TABLE IF NOT EXISTS latest (id INTEGER PRIMARY KEY CHECK (id = 0), version TEXT NOT NULL, checked INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS worker_updates (
+		id INTEGER PRIMARY KEY CHECK (id = 0), hash BLOB, channel TEXT NOT NULL DEFAULT 'stable',
+		generation INTEGER NOT NULL DEFAULT 0 CHECK (generation BETWEEN 0 AND 9007199254740991),
+		phase TEXT, target TEXT, eligible_at INTEGER, reported_at INTEGER
+	);
 	CREATE TABLE IF NOT EXISTS device_labels (vault TEXT NOT NULL, device TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (vault, device));
 `;
 
 // How often the dashboard asks GitHub for the newest release.
-const LATEST_MS = 12 * 60 * 60 * 1000;
+const LATEST_MS = 60 * 60 * 1000;
 const SESSION_MS = 12 * 60 * 60 * 1000, CHALLENGE_MS = 5 * 60 * 1000, ENROL_MS = 10 * 60 * 1000, MAX_ENROLMENTS = 5;
 // The setup key works this long after a deploy; then only a new SETUP_KEY (a new deploy) opens it again.
 export const SETUP_WINDOW_MS = 10 * 60 * 1000;
@@ -101,9 +106,36 @@ type Site = { origin: string; user_id: ArrayBuffer; mac_key: ArrayBuffer; setup_
 type Passkey = { id: string; public_key: ArrayBuffer; counter: number; created: number };
 export type SetupState = { state: "open" | "used" | "expired" | "no key"; until: number };
 
+type UpdateChannel = "stable" | "immediate" | "conservative";
+type UpdatePhase = "current" | "waiting" | "manual" | "deploying" | "failed";
+type UpdateReport = { phase: UpdatePhase; target?: string; eligibleAt?: number };
+type UpdateStatus = UpdateReport & { channel: UpdateChannel; reportedAt: number };
+type UpdateRow = {
+	hash: ArrayBuffer | null; channel: UpdateChannel; generation: number; phase: UpdatePhase | null;
+	target: string | null; eligible_at: number | null; reported_at: number | null;
+};
+export type ReleaseInfo = { latest: string | null; updateStatus?: UpdateStatus };
+
+const isChannel = (value: unknown): value is UpdateChannel =>
+	value === "stable" || value === "immediate" || value === "conservative";
+const isVersion = (value: unknown): value is string =>
+	typeof value === "string" && value.length <= 32 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value);
+const onlyKeys = (body: Record<string, unknown>, keys: string[]) => Object.keys(body).every((key) => keys.includes(key));
+function updateReport(body: Record<string, unknown>): UpdateReport | null {
+	const { phase, target, eligibleAt } = body;
+	if (phase !== "current" && phase !== "waiting" && phase !== "manual" && phase !== "deploying" && phase !== "failed") return null;
+	if (!onlyKeys(body, ["phase", "target", "eligibleAt", "generation"])) return null;
+	if (target === undefined ? phase !== "current" && phase !== "failed" : !isVersion(target)) return null;
+	if (phase === "waiting") {
+		if (typeof eligibleAt !== "number" || !Number.isSafeInteger(eligibleAt) || eligibleAt < 0 || eligibleAt > 8.64e15) return null;
+	} else if (eligibleAt !== undefined) return null;
+	return { phase, target: typeof target === "string" ? target : undefined, eligibleAt: typeof eligibleAt === "number" ? eligibleAt : undefined };
+}
+
 export class Dashboard {
 	/** When this version was deployed (ms), set by the Owner object from CF_VERSION_METADATA.timestamp. */
 	deployed: number | null = null;
+	private latestRefresh?: Promise<string | null>;
 
 	constructor(
 		private readonly sql: SqlStorage,
@@ -160,7 +192,9 @@ export class Dashboard {
 	}
 
 	async handle(req: Request): Promise<Response> {
-		const url = new URL(req.url), path = url.pathname, site = this.site();
+		const url = new URL(req.url), path = url.pathname;
+		if (path === "/api/update-run" && req.method === "POST") return this.updateRun(req, url);
+		const site = this.site();
 		if (req.method === "GET" && path === "/api/overview") {
 			const session = await this.session(req);
 			return session ? json(await this.overview(session, site!)) : fail(401, "signed out");
@@ -187,7 +221,7 @@ export class Dashboard {
 			const now = this.site();
 			const taken = !this.sql.exec("SELECT 1 FROM enrolments WHERE hash = ?", enrolment.hash).toArray().length || (now && same(new Uint8Array(now.setup_key), enrolment.setupKey));
 			if (taken) return fail(409, "Someone already added a passkey with this setup key. If it wasn't you, set a new SETUP_KEY in Cloudflare and start again.");
-			for (const table of ["sessions", "passkeys", "enrolments", "used_challenges"]) this.sql.exec(`DELETE FROM ${table}`);
+			for (const table of ["sessions", "passkeys", "enrolments", "used_challenges", "worker_updates"]) this.sql.exec(`DELETE FROM ${table}`);
 			const passkey = this.register(response)!;
 			// A fresh signing key too, so nothing issued before the new setup key still checks out.
 			this.sql.exec("INSERT OR REPLACE INTO site (id, origin, user_id, mac_key, setup_key) VALUES (0, ?, ?, ?, ?)", s.origin, s.user_id, crypto.getRandomValues(new Uint8Array(32)), enrolment.setupKey);
@@ -214,6 +248,31 @@ export class Dashboard {
 
 		const hash = await this.cookieHash(req);
 		if (!this.currentSession(hash)) return fail(401, "signed out");
+		if (path === "/api/update-link" || path === "/api/update-channel") {
+			if (url.origin !== site.origin) return fail(403, "wrong origin");
+			if (path === "/api/update-channel") {
+				if (!body || !isChannel(body.channel) || !onlyKeys(body, ["channel"])) return fail(400, "invalid channel");
+				this.sql.exec(`INSERT INTO worker_updates (id, channel) VALUES (0, ?)
+					ON CONFLICT(id) DO UPDATE SET channel = excluded.channel, generation = generation + 1,
+					phase = NULL, target = NULL, eligible_at = NULL, reported_at = NULL
+					WHERE channel != excluded.channel`, body.channel);
+				return json({ channel: body.channel });
+			}
+			if (!body || !onlyKeys(body, ["action"])) return fail(400, "invalid action");
+			if (body.action === "revoke") {
+				this.setUpdateLink(null);
+				return json({ ok: true });
+			}
+			if (body.action !== "create") return fail(400, "invalid action");
+			if (url.protocol !== "https:") return fail(403, "HTTPS required");
+			const generation = this.updateRow()?.generation;
+			const token = crypto.getRandomValues(new Uint8Array(32));
+			const linkHash = await sha256(token);
+			if (!this.currentSession(hash)) return fail(401, "signed out");
+			if (this.updateRow()?.generation !== generation) return fail(409, "update settings changed");
+			this.setUpdateLink(linkHash);
+			return json({ link: `${site.origin}#${hex(token)}` });
+		}
 		const deletion = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/delete(\/options)?$/);
 		if (deletion) {
 			const id = deletion[1]!;
@@ -283,18 +342,76 @@ export class Dashboard {
 		return fail(404, "not found");
 	}
 
-	/** The newest Ownsync release, looked up at most every 12 hours. */
+	private setUpdateLink(hash: Uint8Array | null) {
+		this.sql.exec(`INSERT INTO worker_updates (id, hash) VALUES (0, ?)
+			ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, generation = generation + 1,
+			phase = NULL, target = NULL, eligible_at = NULL, reported_at = NULL`, hash);
+	}
+
+	private updateRow(): UpdateRow | undefined {
+		return this.sql.exec<UpdateRow>("SELECT hash, channel, generation, phase, target, eligible_at, reported_at FROM worker_updates WHERE id = 0").toArray()[0];
+	}
+
+	private updateStatus(row: UpdateRow | undefined): UpdateStatus | undefined {
+		if (!row?.hash || row.phase === null || row.reported_at === null) return undefined;
+		return {
+			channel: row.channel, phase: row.phase, reportedAt: row.reported_at,
+			...(row.target === null ? {} : { target: row.target }),
+			...(row.eligible_at === null ? {} : { eligibleAt: row.eligible_at }),
+		};
+	}
+
+	private async updateRun(req: Request, url: URL): Promise<Response> {
+		const token = req.headers.get("authorization")?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+		if (!token || url.protocol !== "https:" || url.origin !== this.site()?.origin) return fail(401, "unauthorized");
+		const initial = this.updateRow();
+		if (!initial?.hash) return fail(401, "unauthorized");
+		const hash = await sha256(unhex(token));
+		if (!same(hash, new Uint8Array(initial.hash))) return fail(401, "unauthorized");
+
+		const bytes = await boundedBody(req, 1024).catch(() => null);
+		// Body reads and hashing can yield to dashboard changes. Use the current link
+		// and generation, with no await between checking them and writing the report.
+		const row = this.updateRow();
+		if (!row?.hash || !same(hash, new Uint8Array(row.hash))) return fail(401, "unauthorized");
+		if (!bytes) return fail(400, "invalid report");
+		if (bytes.length > 1024) return fail(413, "too large");
+		let body: Record<string, unknown> | null;
+		try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)) as Record<string, unknown>; }
+		catch { return fail(400, "invalid report"); }
+		if (!body || typeof body !== "object" || Array.isArray(body)) return fail(400, "invalid report");
+		if (body.phase === "check" && onlyKeys(body, ["phase"])) return json({ channel: row.channel, generation: row.generation });
+		const report = updateReport(body);
+		const { generation } = body;
+		if (!report || typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return fail(400, "invalid report");
+		if (generation !== row.generation) return fail(409, "generation changed");
+		this.sql.exec("UPDATE worker_updates SET phase = ?, target = ?, eligible_at = ?, reported_at = ? WHERE id = 0",
+			report.phase, report.target ?? null, report.eligibleAt ?? null, Date.now());
+		return json({ ok: true });
+	}
+
+	async releaseInfo(): Promise<ReleaseInfo> {
+		const latest = await this.latest();
+		const updateStatus = this.updateStatus(this.updateRow());
+		return { latest, ...(updateStatus ? { updateStatus } : {}) };
+	}
+
+	/** The newest published stable release, checked on demand at most once per hour. */
 	async latest(): Promise<string | null> {
 		const row = this.sql.exec<{ version: string; checked: number }>("SELECT version, checked FROM latest").toArray()[0];
 		if (row && Date.now() - row.checked < LATEST_MS) return row.version || null;
+		return this.latestRefresh ??= this.refreshLatest().finally(() => { this.latestRefresh = undefined; });
+	}
+
+	private async refreshLatest(): Promise<string | null> {
 		const version = await self.fetch("https://api.github.com/repos/humanglitch191/ownsync/releases/latest", { headers: { "user-agent": "ownsync-server", accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(3000) })
 			.then(async (r) => {
 				if (!r.ok) return "";
-				const release: unknown = await r.json();
-				return release && typeof release === "object" && "tag_name" in release ? String(release.tag_name ?? "") : "";
-			}, () => "");
-		this.sql.exec("INSERT OR REPLACE INTO latest (id, version, checked) VALUES (0, ?, ?)", /^\d+\.\d+\.\d+$/.test(version) ? version : (row?.version ?? ""), Date.now());
-		return (/^\d+\.\d+\.\d+$/.test(version) ? version : row?.version) || null;
+				const release = await r.json<{ tag_name?: unknown; draft?: unknown; prerelease?: unknown }>();
+				return release?.draft === false && release.prerelease === false && isVersion(release.tag_name) ? release.tag_name : "";
+			}).catch(() => "");
+		this.sql.exec("INSERT OR REPLACE INTO latest (id, version, checked) VALUES (0, ?, ?)", version, Date.now());
+		return version || null;
 	}
 
 	private site(): Site | undefined {
@@ -465,10 +582,17 @@ export class Dashboard {
 			days.set(d.day, { day: d.day, requests: t.requests + d.requests, rows: t.rows + d.rows });
 		}
 		const latest = await this.latest();
+		const updates = this.updateRow();
+		const updateStatus = this.updateStatus(updates);
 		const labels = new Map(this.sql.exec<{ vault: string; device: string; label: string }>("SELECT vault, device, label FROM device_labels").toArray().map((l) => [`${l.vault}/${l.device}`, l.label]));
 		return {
 			origin: site.origin,
 			version: VERSION,
+			worker: VERSION,
+			latest,
+			updateLinked: Boolean(updates?.hash),
+			updateChannel: updates?.channel ?? "stable",
+			...(updateStatus ? { updateStatus } : {}),
 			deployed: this.deployed,
 			repo: REPO,
 			commit: COMMIT,

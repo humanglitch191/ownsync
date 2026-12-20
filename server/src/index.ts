@@ -8,7 +8,7 @@ import { DurableObject } from "cloudflare:workers";
 import { VaultMove, MoveError, type MoveRequest } from "./move";
 import { MAX_ENVELOPE } from "./wire";
 import { leaveProof } from "./leaveProof";
-import { Dashboard, LIMITS, VERSION, type VaultSettings, type VaultStats } from "./dashboard";
+import { Dashboard, LIMITS, VERSION, type ReleaseInfo, type VaultSettings, type VaultStats } from "./dashboard";
 import { SNAPSHOT_BUDGET, SNAPSHOT_DAYS, snapshotsToPrune } from "./snapshots";
 import { boundedBody, CHUNK_OVERHEAD, CLOSE, USAGE_READ_FAILED, type AttachmentAnswer, type AttachmentMutation, type AttachmentRow, type ClientFrame, DOC_TAG_BYTES, MARK, MAX_CHUNK, MAX_MARK, MAX_RECORD, RECOVERY_SEALED, SHORT_ID_BYTES, type ServerFrame, decodeClient, encodeServer, genesisWrites, unpackGenesis, validClientSize } from "./wire";
 
@@ -314,14 +314,17 @@ export class Vault extends DurableObject<Env> {
 				// any device's snapshots on turns them on, and any device's backup off turns it off; the owner's choice stays.
 				for (const [key, value] of settingsIn(n.settings)) if (value === (key === "snapshots")) this.write("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", key, Number(value));
 				// And in reply, which Ownsync this Worker runs and the newest release, so the plugin can say when either is behind.
-				const latest = await (owner(this.env) as unknown as { latest(): Promise<string | null> }).latest().catch(() => null);
+				let release: ReleaseInfo | string | null = null;
+				try { release = await owner(this.env).latest(true); } catch { /* Release metadata is optional. */ }
+				// Older mock owners return the version string even when asked for update status.
+				const { latest, updateStatus } = release && typeof release === "object" ? release : { latest: release, updateStatus: undefined };
 				// And the names the vault's devices gave themselves, for each device's list (they were sent readable anyway).
 				const names = Object.fromEntries(this.sql.exec<{ id: string; name: string }>("SELECT id, name FROM devices WHERE name != ''").toArray().map((r) => [r.id, r.name]));
 				const updateNeeded = this.sql.exec<{id:string}>("SELECT id FROM devices WHERE update_needed = 1 AND left_vault = 0 ORDER BY id").toArray().map(d => d.id);
 				const left = this.sql.exec<{ id: string }>("SELECT id FROM devices WHERE left_vault = 1 ORDER BY id").toArray().map((r) => r.id);
 				// And whether every recent device can read version-scoped chunks. A Worker that sends no `scoped` has neither vput nor mark.
 				// And the vault's settings, which every device follows.
-				return Response.json({ ok: true, worker: VERSION, latest, names, left, removedDevice, updateNeeded, unidentifiedUpdateAt: this.unidentifiedUpdateAt(), scoped: this.scoped(device), settings: this.settings() });
+				return Response.json({ ok: true, worker: VERSION, latest, updateStatus, names, left, removedDevice, updateNeeded, unidentifiedUpdateAt: this.unidentifiedUpdateAt(), scoped: this.scoped(device), settings: this.settings() });
 			}
 			if (action !== "delete") return new Response("not found", { status: 404 });
 			await this.erase();
@@ -1676,7 +1679,8 @@ export class Owner extends DurableObject<Env> {
 		return this.dashboard.handle(req);
 	}
 
-	latest(): Promise<string | null> {
+	latest(includeUpdateStatus?: true): Promise<ReleaseInfo | string | null> {
+		if (includeUpdateStatus) return this.dashboard.releaseInfo();
 		return this.dashboard.latest();
 	}
 
