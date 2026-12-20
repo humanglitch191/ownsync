@@ -24,6 +24,8 @@ Keep your vault recovery kit separately. The dashboard passkey cannot open the v
 
 ## 3. Connect a vault
 
+Use an ordinary vault on each device and edit it through Obsidian. Sync runs automatically. Avoid filesystem links to files or folders, and don’t let other editors or sync services write to the same vault at the same time. A simultaneous outside save can be lost.
+
 Setup carries on in steps on the left, while your dashboard fills in on the right as each device connects.
 
 <img src="images/setup.png" width="720" alt="Setup: the steps on the left, your dashboard filling in on the right">
@@ -97,13 +99,19 @@ Open **Ownsync: Show sync status** from the command palette or select the Ownsyn
 
 Settings → Ownsync lists your vault's devices by name and short ID.
 
-- **Remove** a device that's lost, stolen or retired. The remaining devices get a new key; the removed device keeps anything it already saved locally, gets nothing new and can't write. Removal offers to replace the recovery kit in the same step. On desktop the removed device can be offered an export of unsent work; on a phone its ordinary files stay in place and private drafts and copies can be reviewed and copied.
+- **Remove** a device that's lost, stolen or retired. The remaining devices get a new key. The removed device keeps its local files and can no longer send or receive changes. Removal offers to replace the recovery kit in the same step.
 - **Replace** the recovery key if someone may have seen the code.
 - **Recover from a recovery kit** in Ownsync setup on a new device with your recovery kit. Recovery removes the other devices from the vault; pair them again afterwards if you still have them.
 
 Recovery setup in the current plugin requires a vault already on the sync engine, including a legacy vault after its move. If you see “this recovery code doesn't open the vault,” the kit's code did not unlock the sealed recovery key for that vault ID. This check happens before any move.
 
 Use **History** for earlier versions, **Recently deleted** for deleted files and **Vault snapshots** for snapshots that were enabled for this vault. Restoring a version sends a new change through sync.
+
+### Save work from a removed device
+
+Before leaving the vault, open **Settings → Ownsync** on the removed device. On a phone or tablet, choose **Unsaved typing** and copy any private text you need.
+
+On a computer, choose **Save unsent notes**. The export can include locally deleted notes, clash copies, typing copies and notes that never synced. It saves plaintext Markdown under `.ownsync-backup-unsent-…/verified/copies` in the vault. The folder shares the vault’s permissions. Ownsync skips it, but other services could upload it. Exclude the destination shown from other sync tools before pressing **Save**. Show hidden folders in your file manager, check the exported notes and keep a separate private copy outside the vault.
 
 ## Good to know
 

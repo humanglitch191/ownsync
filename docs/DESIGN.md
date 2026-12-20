@@ -12,6 +12,8 @@ Text is merged against a common base. Independent edits can merge. Ambiguous cha
 
 Obsidian's own saves drive file publication. The plugin can keep a separate local typing copy for review after a crash. At startup it checks files before treating a missing file as a deletion. If a rename was interrupted and the destination already holds exactly the pending bytes, that destination keeps the original item ID. A file still at the old name is treated as a separate file.
 
+Incoming edits sync automatically through Obsidian. Open notes use editor changes. Before updating an existing file on disk, Ownsync checks the path, the vault’s file object, metadata and exact bytes. For closed notes, it also rechecks the text and editor state inside `Vault.process`. Attachments use the vault adapter’s binary write. Ownsync skips identical content and reads back new writes before marking them installed.
+
 ## Live letters
 
 An open editor can send sealed typing and presence over the relay. The Worker forwards the message to other admitted sockets, keeps no replay queue and stores nothing. Nothing is sent when no other device is on the note. While another device has the same note open, a device re-announces itself every 15 s. A device that sends nothing for 30 s is dropped. Closing the note removes it at once.
@@ -30,7 +32,7 @@ A snapshot keeps sealed names and pointers to item revisions. The Worker makes i
 
 - A loaded Markdown reading view can block a remote write to that note. Close the reading view or switch to editing and let sync continue.
 - If another plugin or program writes an old copy over a whole note, Ownsync can see it as a fresh edit. It cannot tell that the program meant to keep the newer text.
-- On a phone, an outside save at the same moment as Ownsync's write can go unnoticed and be overwritten. A file link planted from a computer may also go unnoticed on the phone.
+- Use ordinary files and folders edited through Obsidian on every device. The vault APIs can follow filesystem links and cannot prevent another program’s simultaneous save from being overwritten. Avoid linked files and folders and concurrent outside writers.
 - If the only remaining device is a phone and the vault exceeds its opening allowance, it may be unable to publish the sealed list after a device is removed. Use another authorized device that can open the required data when one is available.
 - A later key rotation alone does not make an older version that was omitted from the sealed list safe to adopt automatically. It may still be available for inspection and explicit restore.
 - If a membership fork is found between fetching older text and merging it, a merged draft can remain on the device. Sync stays suspended and the draft is not sent.

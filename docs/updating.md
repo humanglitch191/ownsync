@@ -2,6 +2,8 @@
 
 For 0.3.0, update your Cloudflare Worker first, then follow the path for your vault below. See the [0.3.0 release notes](releases/0.3.0.md) for what changed.
 
+Sync stays automatic. Use an ordinary vault edited through Obsidian, without linked files or folders. Stop other editors and sync services from writing to the same vault at the same time. Their changes could be lost.
+
 ## Update the Worker first
 
 Your Worker updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
@@ -43,18 +45,26 @@ If you need to run 0.2.17 again on an ordinary engine vault, use a separate loca
 
 A legacy handshake can succeed before the Worker refuses a later frame, so a 0.2.6 device can **show offline while its edits are still on that device**. Keep the vault files and old plugin data on every device until that device finishes its own move and backup.
 
-### Check free space on Android
+<a id="check-free-space-on-android"></a>
 
-Before each attempt to **Move this vault** or **Back up local work**, check **Android Settings → Storage**. Enter the free space shown there in GB, rounding down. Ownsync cannot measure the device’s free space directly. If you’re unsure or have less than the minimum shown for this vault, cancel and free up space outside the vault.
+### Check free space before moving
 
-The estimate includes 0.5 GB of working space. Ownsync limits backup writes using the amount you enter. Extra History, large attachments or other apps can still use more space than expected. Start the move on a computer if you can.
+Before each attempt to **Move this vault** or **Back up local work**, check available space on the device holding the vault. Ownsync cannot measure it directly.
 
-Running out of space can close Ownsync’s local database and cause the device to lose its saved identity even after a backup has been verified. If the database closes, save any open, unsaved edits elsewhere before restarting Obsidian. Free up space outside the vault and keep any backup and all Obsidian app data. Avoid clearing app data or re-pairing the device while recovering.
+- On **desktop**, check your system’s storage settings for the drive holding this vault.
+- On **Android**, check **Settings → Storage**.
+- On **iPhone and iPad**, check available storage yourself. Ownsync shows where the backup goes and skips the free-space prompt.
+
+On desktop and Android, **Check free storage** asks for the available GB. Round down. Ownsync estimates a minimum for this vault and limits backup writes using the amount you enter, reserving 0.5 GB for working space. History and large attachments may need more. If you’re unsure or below the minimum, cancel and free up space outside the vault.
+
+Running out of space can close the local database and put unsent edits and the device’s identity at risk. If that happens, keep Obsidian open, copy unsaved edits somewhere safe and free up space outside the vault. Keep the vault, backups and app data. Don’t leave or pair again. Get help before continuing.
 
 ## Start the legacy vault move
 
+On every platform, Ownsync writes a **plaintext** backup to a hidden `.ownsync-backup-*` folder at the vault root. It shares the vault’s permissions. Ownsync skips it, but other services may sync it. Exclude these folders from other sync tools before starting. Keep a separate private copy outside the vault once verified.
+
 1. If you just finished the table migration, start on that device. Otherwise, choose the most up-to-date device with room for a backup. If the move needs an attachment the phone cannot open, use a computer. The Worker refuses ordinary 0.2.6 writes, so edits still on an old device stay there until it moves. On the chosen device, use Obsidian's **Settings → Community plugins → Check for updates** to install the standard 0.3.0 build when available, then reopen the vault if needed.
-2. In **Move this vault**, press **Move this vault**. On desktop, choose a folder outside the vault. Ownsync makes a backup folder inside the location you choose. On a phone or tablet, look for the hidden `.ownsync-backup-<date>` folder at the root of the vault. Ownsync excludes it from sync. Keep the backup.
+2. [Check free space](#check-free-space-before-moving), then press **Move this vault**. Follow the storage prompt if it appears. To find the backup, show hidden folders in your file manager.
 3. Wait until Ownsync says **Vault moved.** Keep the vault open while the backup and final checks run. Avoid adding or removing devices while the move is being prepared. If the connection drops or you need to close Obsidian, reopen the vault and continue on the same device.
 
 Ownsync reads back what it copies and checks it against the inventory. On any device, a vault file above the device’s opening allowance stays in the vault, uncopied. The move screen names it. The backup records its path, size and modification time, and Ownsync checks those details again at the end of the backup.
@@ -64,6 +74,14 @@ The archive can include local edits, old History, snapshots and deleted copies. 
 The Worker pauses old sync for the final check and switch. Before the switch, the owner can use **Cancel move** in the dashboard's **Storage** page. After the switch, the Worker rejects the old plugin. A 0.2.6 plugin shows **offline** until updated; updated devices and the dashboard name it when the Worker knows which device stopped syncing, or show the UTC date if an older device tried to connect before identifying itself (dismiss that date warning once until a later UTC date). Files and existing note links keep their identity through the move. Existing attachment chunks can stay where they are on the Worker.
 
 A damaged 0.2.6 record can stop the move on that device. Ownsync shows the note path when it can recover it. Start the move on another caught-up device. If the move pauses for the daily write allowance, resume after midnight UTC. Free up space if the backup cannot fit. If the move needs the contents of a file the phone cannot open, it stops, names the file and tells you to move the vault on a computer first. Then open it on the phone. If a large note is still open with unsaved changes, the message may also tell you to close it.
+
+### Resume an older desktop move
+
+If the saved Move journal points to a backup outside the vault, Ownsync prompts you to copy it into the vault.
+
+1. Show hidden folders in your file manager. At the vault root, create the exact `.ownsync-backup-legacy-…` folder named in the prompt. Exclude it from other sync tools.
+2. Copy the **entire** `verified` folder from the external path shown into that new folder. Copy real files and folders, without links. Keep the original.
+3. Check that `inventory.json` sits directly inside `.ownsync-backup-legacy-…/verified/`. Retry **Move this vault** on the same computer.
 
 ## Update each device, even one that was away
 
