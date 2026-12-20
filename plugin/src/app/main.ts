@@ -30,10 +30,11 @@ import {SHORT_ID_BYTES} from '../../../server/src/wire';
 import {VaultSession} from '../session';
 import {TypingStore} from '../adapter/typingCopy';
 import {ClientDatabase} from '../engine/client/database';
+import type {UpgradeProgress} from '../engine/client/upgrade';
 import {VaultClient} from '../engine/client/vault';
 import {OpenBudget} from '../engine/client/seal';
 import {fetchRecords} from '../engine/client/membership';
-import {StatusFlow,StatusModal,type SyncStatusState} from '../ui/status';
+import {StatusFlow,StatusModal,upgradeStatus,type SyncStatusState} from '../ui/status';
 import {OwnsyncSettingTab} from './settingsTab';
 export {OwnsyncSettingTab};
 
@@ -79,6 +80,8 @@ const STATUS_TEXT: Partial<Record<State, string>> = {
 };
 
 type Session = VaultSession & { keys:VaultKeys; target:VaultTarget; transport:{readonly status:Status;offer():void;connect():void;disconnect():void} };
+type LocalUpgrade = {active:boolean; ready:boolean; progress?:UpgradeProgress; paint?:number};
+type NamesReply = { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown };
 const unsafeExportName = new RegExp(String.raw`[<>:"|?*\\${String.fromCharCode(0)}-${String.fromCharCode(31)}]`, "g");
 
 export function sanitizeExportName(name: string): string {
@@ -308,7 +311,9 @@ export default class OwnsyncPlugin extends Plugin {
     pathOf=(id:string)=>this.session?.pathOf(id);
 	private sentNames = "";
 	private namesAt = 0;
-	private namesRead?:symbol;
+	private namesRead?: { json: string };
+	private namesReconnect = false;
+	private workerReport?: string;
 
 	/** The vault's settings, from the Worker's last names reply; undefined from an older Worker (or before it answers). */
 	private vaultSettings: VaultSettings | undefined;
@@ -316,7 +321,8 @@ export default class OwnsyncPlugin extends Plugin {
 	/** The owner's dashboard receives the device and vault names in plaintext. */
 	async reportNames(): Promise<void> {
 		const session = this.session;
-		if (!session) return;
+		if (!session || (this.namesReconnect &&
+			(this.status === "offline" || this.status === "connecting" || this.status === "catching up"))) return;
 		const { keys, target: { host, vaultId } } = session;
 		const current = () => session === this.session && host === this.settings.host && vaultId === this.settings.vaultId;
 		if (!current()) return;
@@ -325,21 +331,39 @@ export default class OwnsyncPlugin extends Plugin {
 		const removedDevice = keys.state.dashboardRemovals?.[0];
 		const json = JSON.stringify({ device: shortId(keys.me.id), name: this.deviceName, vault: this.app.vault.getName(), settings, removedDevice });
 		if (json === this.sentNames && Date.now() - this.namesAt < 60 * 60 * 1000) return; // and hourly, for `scoped`
-		const body = new Uint8Array([...(await keys.token()), ...new TextEncoder().encode(json)]);
-		if (!current()) return;
-		const receivedWhileReading = Symbol();
-		this.namesRead = receivedWhileReading;
-		const res = await requestUrl({ url: `${host}/vault/${hex(keys.vaultId)}/names`, method: "POST", body: body.buffer, throw: false }).catch(() => null);
-		if (this.namesRead !== receivedWhileReading) return;
-		if (res?.status !== 200 || !current()) { this.namesRead = undefined; return; }
-		const reply = res.json as { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown };
-		if (removedDevice && reply.removedDevice === removedDevice) await keys.reportedDashboardRemoval(removedDevice);
-		if (this.namesRead !== receivedWhileReading || !current()) return;
-		this.namesRead = undefined;
+		if (this.namesRead?.json === json) return;
+		const read = this.namesRead = { json };
+		const currentRead = () => this.namesRead === read && current();
+		let reply: NamesReply | undefined;
+		try {
+			const token = await keys.token();
+			if (!currentRead()) return;
+			const body = new Uint8Array([...token, ...new TextEncoder().encode(json)]);
+			const res = await requestUrl({ url: `${host}/vault/${hex(keys.vaultId)}/names`, method: "POST", body: body.buffer, throw: false }).catch(() => null);
+			if (!currentRead()) return;
+			try {
+				const data: unknown = res?.status === 200 ? res.json : undefined;
+				if (data && typeof data === "object" && !Array.isArray(data)) reply = data;
+			} catch { /* The response could not be read as JSON. */ }
+			if (removedDevice && reply?.removedDevice === removedDevice) await keys.reportedDashboardRemoval(removedDevice);
+			if (!currentRead()) return;
+		} finally {
+			if (this.namesRead === read) this.namesRead = undefined;
+		}
+		if (!reply) {
+			this.workerReport = "Couldn’t confirm the sync server version.";
+			this.refreshStatus();
+			return;
+		}
 		this.sentNames = json;
 		this.namesAt = Date.now();
 		this.vaultSettings = vaultSettings(reply.settings);this.snapshotDue();
-		session.rememberWorkerVersion(typeof reply.worker === "string" && /^\d+\.\d+\.\d+$/.test(reply.worker) ? reply.worker : undefined);
+		const worker = typeof reply.worker === "string" && /^\d+\.\d+\.\d+$/.test(reply.worker) ? reply.worker : undefined;
+		const description = `Worker ${worker}${this.localUpgrade?.progress ? "" : " (last known)"}`;
+		this.workerReport = !worker ? "Sync server version unknown."
+			: worker === "0.2.17" ? `${description} supports standard vault sync. Use the Worker dashboard to update to 0.3.0.`
+			: description;
+		session.rememberWorkerVersion(worker);
 		const names = deviceNames(reply.names);
 		const left = new Set(Array.isArray(reply.left) ? reply.left.filter((id): id is string => typeof id === "string" && /^[0-9A-F]{8}$/.test(id)) : []);
 		const deviceListChanged = names.size !== this.deviceNames.size || left.size !== this.leftDevices.size ||
@@ -454,9 +478,11 @@ export default class OwnsyncPlugin extends Plugin {
 
 	private setSession(session: Session | null): void {
 		this.session?.keys.removeEventListener("membership", this.refreshSettingsDefinitions);
-		// A replacement session needs its own Worker version discovery. Socket reconnects reuse the session.
+		// A replacement session needs its own Worker version discovery.
 		this.sentNames = "";
 		this.namesRead = undefined;
+		this.namesReconnect = false;
+		this.workerReport = undefined;
 		this.session = session;
 		this.snapshotSchedule = undefined;
 		session?.keys.addEventListener("membership", this.refreshSettingsDefinitions);
@@ -464,6 +490,8 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private stopSession(): Promise<void> {
+		this.stopUpgradePaint();
+		this.localUpgrade = undefined;
 		if (!this.session) return Promise.resolve();
 		const stopped = this.session.stop();
 		this.setSession(null);
@@ -490,12 +518,15 @@ export default class OwnsyncPlugin extends Plugin {
 		const { host, vaultId } = this.settings;
 		if (!host || !vaultId || !this.hasKey()) return this.setStatus("not set up");
 		this.setStatus("starting");
+		const upgrade:LocalUpgrade = {active:true,ready:false};
+		this.localUpgrade = upgrade;
 		try {
-			const session = await this.start(host, vaultId);
+			const session = await this.start(host, vaultId, upgrade);
 			if (this.lifetime.signal.aborted) await session.stop();
 
 		} catch (err) {
 			if (!this.lifetime.signal.aborted) {
+				this.stopUpgradePaint();
 				this.startupFailed = true;
 				this.setStatus("offline");
 				this.problem("starting sync", err);
@@ -534,7 +565,33 @@ export default class OwnsyncPlugin extends Plugin {
         if(!installed)return this.app.secretStorage.getSecret(this.ringId(vaultId))?'unfinished':undefined;
         return hex(old.me.id)===hex(installed.me.id) && hex(old.me.pub)===hex(installed.me.pub)?'moved':'other';
     }
-    private async start(host:string,vaultId:string):Promise<Session>{
+    private localUpgrade?:LocalUpgrade;
+    private stopUpgradePaint(){
+        const upgrade=this.localUpgrade;
+        if(!upgrade)return;
+        upgrade.active=false;
+        if(upgrade.paint!==undefined)window.clearTimeout(upgrade.paint);
+        upgrade.paint=undefined;
+    }
+    private reportUpgrade(upgrade:LocalUpgrade,progress:UpgradeProgress){
+        const current=()=>upgrade.active && upgrade===this.localUpgrade && !this.lifetime.signal.aborted;
+        if(!current())return;
+        const phaseChanged=upgrade.progress?.phase!==progress.phase;
+        upgrade.progress=progress;
+        const paint=()=>{
+            upgrade.paint=undefined;
+            if(!current())return;
+            this.refreshRibbon();
+            this.refreshStatus();
+        };
+        if(phaseChanged){
+            if(upgrade.paint!==undefined)window.clearTimeout(upgrade.paint);
+            paint();
+        }else if(upgrade.paint===undefined){
+            upgrade.paint=window.setTimeout(paint,100);
+        }
+    }
+    private async start(host:string,vaultId:string,upgrade:LocalUpgrade):Promise<Session>{
         const store=new IdbStore(this.identityName(vaultId));
         try{
             let state=await store.get<KeyState>('keys');
@@ -556,7 +613,7 @@ export default class OwnsyncPlugin extends Plugin {
                 onAlert:m=>{if(stagingMove)new Notice(m,0);else this.alert(m)},onProblem:(what,e)=>this.problem(what,e)
             });
             const prefix=this.identityName(vaultId)+':'+hex(keys.me.id);
-            const clientDB=new ClientDatabase(prefix);
+            const clientDB=new ClientDatabase(prefix,indexedDB,moving?undefined:progress=>this.reportUpgrade(upgrade,progress));
             // One-time migration: an installation interrupted mid-setup kept its owner code in localStorage.
             const storedCode=this.app.loadLocalStorage("ownsync-owner-code") as string|null;
             if(storedCode!==null){
@@ -625,7 +682,15 @@ export default class OwnsyncPlugin extends Plugin {
                 ()=>started && (this.status==='synced'||this.status==='daily limit'));
             this.extensions.splice(0,this.extensions.length,session.extension,session.live.extension);
             this.app.workspace.updateOptions();
-            try{await session.start();started=true;this.banners.layout()}catch(e){this.setSession(null);await session.stop();throw e}
+            try{
+                await session.start();
+                if(this.session!==session||this.lifetime.signal.aborted)return session;
+                started=true;
+                this.stopUpgradePaint();
+                upgrade.ready=true;
+                if(upgrade.progress){this.refreshRibbon();this.refreshStatus()}
+                this.banners.layout();
+            }catch(e){this.stopUpgradePaint();this.setSession(null);await session.stop();throw e}
             return session;
         }catch(e){await store.close();throw e}
     }
@@ -633,20 +698,30 @@ export default class OwnsyncPlugin extends Plugin {
     private durability(error:unknown){
         if(error && !this.warning)this.warning=new Notice('Ownsync could not save changes on this device.',0);
         else if(!error){this.warning?.hide();this.warning=undefined}
+        this.refreshRibbon();
         this.refreshStatus();
     }
     private statusRead?:{again:boolean};
+    private get upgradeStarting(){
+        return !!this.localUpgrade?.progress && !this.localUpgrade.ready && !this.startupFailed;
+    }
     private refreshStatus(){
         if(!this.flow)return;
         const running=this.session;
-        if(running && this.flow.redraw && this.statusRead){this.statusRead.again=true;return}
+        const read=running && this.flow.redraw && !this.upgradeStarting;
+        if(read && this.statusRead){this.statusRead.again=true;return}
         const keys=running?.keys;
-        const state:SyncStatusState={connection:this.status==='starting'?'connecting':this.status==='not set up'?'offline':this.status,
+        const connection=this.status==='starting'?'connecting':this.status==='not set up'?'offline':this.status;
+        const worker=running && ((running.transport?.status??connection)==='offline' && !this.upgradeStarting
+            ? 'Offline. Connect to check the sync server.'
+            : this.workerReport ?? 'Sync server version unknown.');
+        const state:SyncStatusState={connection,
+            startupFailed:this.startupFailed,upgrade:this.localUpgrade?.progress,upgradeStarting:this.upgradeStarting,worker:worker ?? undefined,
             localSaveFailed:!!this.warning,waiting:[],missingFiles:0,unsavedOffers:0,oldDevices:[...this.refusedDevices].map(name=>({name,lastSeenLabel:''})),
             devices:(keys?.state.head?.members??[]).map(m=>({id:hex(m.id),here:true,name:hex(m.id)===hex(keys!.me.id)?this.deviceName+' (this device)':this.deviceNames.get(shortId(m.id))||'Device '+shortId(m.id)}))};
-        if(!running||!this.flow.redraw){this.flow.update(state);return}
+        if(!running||!read){this.flow.update(state);return}
         const pass=this.statusRead={again:false},panel=this.panel;
-        const current=()=>!pass.again&&this.session===running&&this.panel===panel&&this.flow.redraw;
+        const current=()=>!pass.again&&this.session===running&&this.panel===panel&&this.flow.redraw&&!this.upgradeStarting;
         void (async()=>{
             state.unsavedOffers=(await running.typingOffers()).length;
             if(!current())return;
@@ -970,7 +1045,27 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	private get statusText() {
-		return STATUS_TEXT[this.status] ?? this.status;
+		return this.ribbonStatus.text;
+	}
+
+	private get ribbonStatus() {
+		const progress = this.localUpgrade?.progress;
+		if (this.warning) return {icon:"circle-alert",text:"Changes could not be saved"};
+		if (this.startupFailed) return {icon:"circle-alert",text:"Sync could not start"};
+		if (progress && progress.phase !== "verified" &&
+			(this.status === "starting" || this.status === "connecting" || this.status === "catching up" || this.status === "synced")) {
+			const {icon,title} = upgradeStatus(progress,false);
+			return {icon,text:title};
+		}
+		if (this.upgradeStarting && this.status === "synced") return {icon:STATUS_ICON["catching up"],text:"Catching up…"};
+		return {icon:STATUS_ICON[this.status],text:STATUS_TEXT[this.status] ?? this.status};
+	}
+
+	private refreshRibbon() {
+		if (!this.ribbonEl) return;
+		const {icon,text} = this.ribbonStatus;
+		setIcon(this.ribbonEl, icon);
+		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${text}`);
 	}
 
 	describe(problems = this.recentProblems): string {
@@ -981,11 +1076,13 @@ export default class OwnsyncPlugin extends Plugin {
 	diagnostics(): string {
 		const os = deviceOS() || "other";
 		const devices = this.session?.keys.state.head?.members.filter(member => !this.leftDevices.has(shortId(member.id))).length;
+		const upgrade = this.localUpgrade?.progress;
 		return [
 			`Ownsync ${this.manifest.version}`,
 			`Obsidian API ${apiVersion}`,
 			`Platform: ${Platform.isMobile ? "mobile" : "desktop"}, ${os}`,
 			`Status: ${this.statusText}`,
+			...(upgrade ? [`Local upgrade: ${upgrade.phase}, ${upgrade.checked} checked, ${upgrade.pending} with pending work at startup, ${upgrade.issues} unresolved`] : []),
 			`Attachments: ${this.settings.attachments ? "on" : "off"}`,
 			...(devices === undefined ? [] : [`Devices: ${devices}`]),
 			`Recent problems (details removed): ${this.problems.length ? "" : "none"}`,
@@ -1005,8 +1102,18 @@ export default class OwnsyncPlugin extends Plugin {
 	private setStatus(status: State): void {
 		const changed = status !== this.status;
 		this.status = status;
-		setIcon(this.ribbonEl, STATUS_ICON[status]);
-		this.ribbonEl.setAttribute("aria-label", `Ownsync: ${this.statusText}`);
+		if (changed && status === "offline" && this.session && this.localUpgrade?.progress) {
+			this.namesReconnect = true;
+			this.sentNames = "";
+			this.namesRead = undefined;
+			this.workerReport = undefined;
+			this.session.rememberWorkerVersion(undefined);
+		}
+		if (status === "synced" && this.namesReconnect) {
+			this.namesReconnect = false;
+			this.sentNames = "";
+		}
+		this.refreshRibbon();
 		this.onStatusChange?.();
 		this.refreshStatus();
 		if(changed)this.banners?.refresh();

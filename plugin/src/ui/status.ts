@@ -1,6 +1,7 @@
 import { Setting, setIcon } from "obsidian";
 import { formatResult, isOfflineError, shown, type Result } from "./flow";
 import { emptyBody, FlowModal } from "./listModal";
+import type { UpgradeProgress } from "../engine/client/upgrade";
 
 export type ConnectionState = keyof typeof CONNECTIONS;
 export type WaitingReason = keyof typeof REASONS;
@@ -29,6 +30,10 @@ interface DeviceInfo {
 
 export interface SyncStatusState {
 	localSaveFailed?:boolean;
+	startupFailed?: boolean;
+	upgrade?: UpgradeProgress;
+	upgradeStarting?: boolean;
+	worker?: string;
 	connection: ConnectionState;
 	resetLabel?: string;
 	waiting: WaitingItem[];
@@ -68,10 +73,27 @@ interface StatusSummary {
 	actionLinks: { target: OpenTarget; label: string }[];
 	oldDevices: OldDeviceInfo[];
 	devicesHere: DeviceInfo[];
+	upgrade?: { title: string; detail: string };
+	worker?: string;
 }
 
 const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `${n} ${many}`;
+
+export function upgradeStatus(progress: UpgradeProgress, failed: boolean) {
+	if (failed && progress.phase !== "verified" && progress.phase !== "attention") return { title: "Local upgrade failed", icon: "alert-circle",
+		detail: "Try again. If the check still fails, keep this vault and its local data, and open diagnostics for support." };
+	switch (progress.phase) {
+		case "blocked": return { title: "Local upgrade blocked", icon: "pause-circle",
+			detail: "Close any other Obsidian windows using this vault. The check resumes when they release local storage." };
+		case "checking": return { title: "Checking local upgrade…", icon: "refresh-cw",
+			detail: "Ownsync is checking this device’s saved sync data." };
+		case "attention": return { title: "Local upgrade needs review", icon: "alert-circle",
+			detail: "Keep this vault and its local data. Open diagnostics for help reviewing the unresolved items." };
+		case "verified": return { title: "Local upgrade verified", icon: "check-circle",
+			detail: "Ownsync checked this device’s saved sync data." };
+	}
+}
 
 interface ConnectionStateInfo {
 	short: string;
@@ -83,6 +105,12 @@ interface ConnectionStateInfo {
 }
 
 const CONNECTIONS = {
+	"local review": {
+		short: "Local upgrade needs review",
+		icon: "alert-circle",
+		text: "The sync connection caught up. Review the local upgrade below.",
+		tail: "none",
+	},
 	synced: {
 		short: "Synced",
 		icon: "check-circle",
@@ -243,12 +271,19 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 		return invalid();
 	}
 	const s = state as SyncStatusState;
-	const { oldDevices, waiting, connection: conn } = s;
+	const { oldDevices, waiting } = s;
+	const upgrade = s.upgrade && upgradeStatus(s.upgrade, !!s.startupFailed);
+	const showUpgrade = upgrade && s.upgrade?.phase !== "verified" &&
+		(s.startupFailed || s.connection === "connecting" || s.connection === "catching up" || s.connection === "synced");
+	const conn = s.startupFailed ? "offline" : s.connection === "synced"
+		? s.upgrade?.phase === "attention" ? "local review"
+			: showUpgrade || s.upgradeStarting ? "catching up" : s.connection
+		: s.connection;
 	const devicesHere = s.devices
 		.filter(d => d.here)
 		.map(d => ({ id: d.id, name: d.name, here: true, editing: d.editing || undefined }));
 
-	let canRetry = conn === "offline" || conn === "connecting";
+	let canRetry = s.startupFailed || (!s.upgradeStarting && (conn === "offline" || conn === "connecting"));
 	const allowsRetry = canRetry || conn === "synced" || conn === "catching up";
 	const tap = (txt: string) => isPhone ? txt.replace(/Click/g, "Tap").replace(/click/g, "tap") : txt;
 	const problem: WaitingRow[] = [], fetchRows: WaitingRow[] = [], pending: WaitingRow[] = [];
@@ -335,16 +370,23 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 	return {
 		valid: true,
 		connection: conn,
-		icon:s.localSaveFailed?"alert-circle":icon,
-		shortText:s.localSaveFailed?"Changes could not be saved":shortText,
-		headline:s.localSaveFailed?"Changes could not be saved":headline,
-		explanation:s.localSaveFailed?"Ownsync could not save changes on this device. Keep this vault open while you restore access to local storage.":explanation,
+		icon:s.localSaveFailed || s.startupFailed ? "alert-circle" : showUpgrade ? upgrade.icon : icon,
+		shortText:s.localSaveFailed ? "Changes could not be saved" : s.startupFailed ? "Sync could not start" : showUpgrade ? upgrade.title : shortText,
+		headline:s.localSaveFailed ? "Changes could not be saved" : s.startupFailed ? "Sync could not start" : showUpgrade && conn !== "local review" ? "Sync waiting for local upgrade" : headline,
+		explanation:s.localSaveFailed ? "Ownsync could not save changes on this device. Keep this vault open while you restore access to local storage." :
+			s.startupFailed ? "Try again or open diagnostics for details." :
+			showUpgrade && conn !== "local review" ? "Check the local upgrade below." : explanation,
 		actionHint: meta.hint && tap(meta.hint),
 		canRetry,
 		waiting: [...problem, ...named, ...pending],
 		actionLinks,
 		oldDevices,
 		devicesHere,
+		upgrade: upgrade && s.upgrade && {
+			title: upgrade.title,
+			detail: `${upgrade.detail} ${s.upgrade.checked} checked · ${s.upgrade.pending} with pending work at startup · ${s.upgrade.issues} unresolved`,
+		},
+		worker: s.worker,
 	};
 }
 
@@ -446,6 +488,8 @@ export class StatusModal extends FlowModal<StatusFlow> {
 			}
 			head.addButton(b => b.setButtonText("Review clashes").onClick(() => flow.callbacks.open("clashes")));
 			this.button(head, "Show diagnostics", () => flow.callbacks.showDetails());
+			if (summary.upgrade) new Setting(bodyEl).setName(summary.upgrade.title).setDesc(summary.upgrade.detail);
+			if (summary.worker) new Setting(bodyEl).setName("Sync server").setDesc(summary.worker);
 			if (summary.actionLinks.length) {
 				new Setting(bodyEl).setName("Needs your attention").setHeading();
 				for (const l of summary.actionLinks) {
