@@ -1,9 +1,9 @@
-import {type App, FileSystemAdapter, Modal, Notice, Platform, Plugin, TFile, apiVersion, requestUrl, requireApiVersion, setIcon} from 'obsidian';
+import {type App, Modal, Notice, Platform, Plugin, TFile, apiVersion, requestUrl, requireApiVersion, setIcon} from 'obsidian';
 import {type Extension} from '@codemirror/state';
 import {WORKER_AUTO_UPDATE} from '../noticeText';
 import {say} from '../notice';
 import {type VaultSettings,carryOver,cleanName,deviceNames,followedSettings,vaultSettings} from '../ui/memberSettings';
-import {hex,sha256,unhex} from '../../../protocol/ownsync';
+import {hex,unhex} from '../../../protocol/ownsync';
 import {createVault,showRemovedDevice,exportRemovedNotes} from '../devices';
 import {redactProblem} from '../diagnostics';
 import {IdbStore} from '../idbStore';
@@ -18,8 +18,9 @@ import {deletedList,historyList} from '../ui/recovery';
 import {ClashBanners} from '../ui/clashBanners';
 import {dayOf} from '../engine/calendar';
 import {snapshotsToPrune} from '../../../server/src/snapshots';
-import {desktopBackup} from '../import/desktopBackup';
-import {chooseExportFolder, reviewPrivateCopies, type PrivateCopy} from '../ui/privateCopies';
+import {mobileBackup,newUnsentExportFolder} from '../import/mobileBackup';
+import {writePrivateExport} from '../import/writer';
+import {confirmUnsentExport, reviewPrivateCopies, type PrivateCopy} from '../ui/privateCopies';
 import {moveScreen} from './moveScreen';
 import {Files} from '../adapter/files';
 import {loadMoveReader} from 'ownsync:move-reader';
@@ -595,18 +596,18 @@ export default class OwnsyncPlugin extends Plugin {
                     const readFile=(path:string)=>files.read(path);
                     const show=(message:string)=>{new Notice(message,0)};
                     const signal=this.lifetime.signal;
-                    const moved=await moveScreen(this.app,reader.moveExplanation,async(folder,budget)=>{
+                    const moved=await moveScreen(this.app,reader.moveExplanation,async budget=>{
                         const {records}=await fetchRecords(host,keys.vaultId,signal);
                         await keys.verifyMembershipForMove(records);
                         signal.throwIfAborted();
                         return reader.move(this.app,dir,host,vaultId,keys,clientDB,engine.client.codec,
-                            folder,readFile,show,async n=>{
+                            readFile,show,async n=>{
                                 const record=await keys.recordForMove(n,records);
                                 if(!record)throw Error('Missing verified membership record for this move.');
                                 return record;
                             },signal,budget);
-                    },signal,async(folder,budget)=>{
-                        const location=await reader.backupLocalWork(this.app,dir,vaultId,keys,engine.client.codec,folder,readFile,show,signal,budget);
+                    },signal,async budget=>{
+                        const location=await reader.backupLocalWork(this.app,dir,vaultId,keys,engine.client.codec,readFile,show,signal,budget);
                         return 'Verified backup saved in '+location+'.';
                     },engine.client.codec.allowance.bytes);
                     if(!moved||this.lifetime.signal.aborted)throw Error('Move this vault to resume sync.');
@@ -764,27 +765,25 @@ export default class OwnsyncPlugin extends Plugin {
                 return;
             }
             await showRemovedDevice(this.app,s.keys,async()=>{
-                const parent=await chooseExportFolder(this.app,this.lifetime.signal);
-                if(!parent||this.session!==s)return;
-                const adapter=this.app.vault.adapter;
-                if(!(adapter instanceof FileSystemAdapter))throw Error('Vault folder unavailable');
-                const fs=window.require('fs/promises') as typeof import('fs/promises'),path=window.require('path') as typeof import('path');
-                const target=await desktopBackup(fs,path,adapter.getBasePath(),parent),out=await target.begin();
+                const folder=newUnsentExportFolder(),signal=this.lifetime.signal;
+                if(!await confirmUnsentExport(this.app,signal,folder+'/verified') || this.session!==s || signal.aborted)return;
+                const target=mobileBackup(this.app.vault.adapter,undefined,undefined,folder);
                 const db=new ClientDatabase(prefix);
                 try{
-                    const write=async(name:string,text:string)=>{
+                    const location=await writePrivateExport(target,()=>{
+                        signal.throwIfAborted();
                         if(this.session!==s)throw Error('Vault changed during export');
-                        const safe=sanitizeExportName(name.split('/').pop()!);
-                        const file=crypto.randomUUID()+'/'+(safe.toLowerCase().endsWith('.md')?'Note '+safe:'Note.md');
-                        const bytes=new TextEncoder().encode(text);
-                        await out.write(file,bytes);
-                        if(hex(await sha256(await out.read(file)))!==hex(await sha256(bytes)))throw Error('Export verification failed');
-                    };
-                    await exportRemovedNotes(this.app,s.keys,db,write);
-                    for(const row of await s.savedTypingCopies())await write('Typing copy.md',row.text);
-                    if(this.session!==s)throw Error('Vault changed during export');
-                    new Notice('Saved unsent notes to '+await out.publish());
-                }catch(e){await out.discard();throw e}
+                    },async save=>{
+                        const write=(name:string,text:string)=>{
+                            const safe=sanitizeExportName(name.split('/').pop()!);
+                            const file=crypto.randomUUID()+'/'+(safe.toLowerCase().endsWith('.md')?'Note '+safe:'Note.md');
+                            return save(file,new TextEncoder().encode(text));
+                        };
+                        await exportRemovedNotes(this.app,s.keys,db,write);
+                        for(const row of await s.savedTypingCopies())await write('Typing copy.md',row.text);
+                    });
+                    new Notice('Saved unsent notes to '+location+' inside this vault.');
+                }
                 finally{await db.close()}
             });
         }catch(error){this.problem('Saving unsent notes',error)}

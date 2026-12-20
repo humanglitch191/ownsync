@@ -1,5 +1,5 @@
 import {validVaultPath} from '../engine/client/seal';
-import {FileSystemAdapter, MarkdownView, Platform, requestUrl, type App} from 'obsidian';
+import {MarkdownView, Platform, requestUrl, type App} from 'obsidian';
 import {concat,hex} from '../../../protocol/ownsync';
 import {visiblePath} from '../core/table/path';
 import {discoverVaultFiles} from '../adapter/inventory';
@@ -8,25 +8,22 @@ import type {ItemSeal} from '../engine/client/seal';
 import type {VaultKeys} from '../keys';
 import {backupEditor,writeReturningBackup,type LegacyPrivateSource} from './backup';
 import {legacyBackupReads} from './backupReads';
-import {desktopBackup,desktopBackupDirectory} from './desktopBackup';
-import {mobileBackup,mobileBackupDirectory,mobileBackupMessage} from './mobileBackup';
+import {mobileBackup,moveBackupDirectory,mobileBackupMessage} from './mobileBackup';
 import {frozenReads} from './frozen';
 import {moveVault,type MoveHost} from './moveVault';
 export {moveExplanation} from './move';
 
-async function localBackup(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
-    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
-    backupBytes?:number,mobileVerified?:(location:string)=>void){
-    if(Platform.isAndroidApp && (!Number.isSafeInteger(backupBytes) || !backupBytes || backupBytes<0))
-        throw Error('Check free storage in Android Settings before creating a backup.');
+function localBackup(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
+    readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
+    backupBytes?:number,verified?:(location:string)=>void){
+    const desktop=Platform.isDesktopApp;
+    if((desktop || Platform.isAndroidApp) && (!Number.isSafeInteger(backupBytes) || !backupBytes || backupBytes<0))
+        throw Error('Check free storage '+(desktop?'on the drive that holds this vault':'in Android Settings')+' before creating a backup.');
     const vault=app.vault, a=vault.adapter, scratch=pluginDir+'/attachments/'+vaultId;
-    const desktop=Platform.isDesktopApp && a instanceof FileSystemAdapter?{
-        adapter:a,
-        fs:window.require('fs/promises') as typeof import('fs/promises'),
-        path:window.require('path') as typeof import('path'),
-    }:undefined;
-    const dest=desktop?await desktopBackup(desktop.fs,desktop.path,desktop.adapter.getBasePath(),folder??''):mobileBackup(a,mobileVerified,backupBytes);
-    const directory=(location:string)=>desktop?desktopBackupDirectory(desktop.fs,desktop.path,location):mobileBackupDirectory(a,location);
+    if(/[\\:\0]/.test(scratch) || scratch.split('/').some(part=>!part || part==='.' || part==='..'))
+        throw Error('Invalid scratch folder.');
+    const dest=mobileBackup(a,verified,backupBytes);
+    const directory=(location:string)=>moveBackupDirectory(a,location,desktop);
     const included=(p:string)=>visiblePath(p)&&p!==vault.configDir&&!p.startsWith(vault.configDir+'/');
     const stat=async(p:string)=>{
         const entry=await a.stat(p);
@@ -35,11 +32,6 @@ async function localBackup(app:App, pluginDir:string, vaultId:string, keys:Vault
     const left=new Set<string>();
     async function* privateFiles(dir=scratch):ReturnType<LegacyPrivateSource['privateFiles']>{
         if(!await a.exists(dir))return;
-        if(desktop){
-            const {adapter,fs,path}=desktop;
-            const absolute=path.join(adapter.getBasePath(),dir);
-            if(await fs.realpath(absolute)!==path.join(await fs.realpath(adapter.getBasePath()),dir))throw Error('Unexpected linked scratch folder.');
-        }
         const entries=await a.list(dir);
         for(const p of [...entries.files,...entries.folders]){
             if(!p.startsWith(dir+'/')||p.slice(dir.length+1).includes('/')||!visiblePath(p.slice(scratch.length+1)))throw Error('Unexpected scratch entry.');
@@ -72,9 +64,9 @@ async function localBackup(app:App, pluginDir:string, vaultId:string, keys:Vault
 }
 
 export async function backupLocalWork(app:App, pluginDir:string, vaultId:string, keys:VaultKeys, codec:ItemSeal,
-    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void, signal:AbortSignal,backupBytes?:number):Promise<string>{
+    readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void, signal:AbortSignal,backupBytes?:number):Promise<string>{
     signal.throwIfAborted();
-    const {dest,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,backupBytes);
+    const {dest,localSource,showLeft}=localBackup(app,pluginDir,vaultId,keys,codec,readFile,show,backupBytes);
     try{
         const result=await writeReturningBackup(localSource(),{
             available:()=>dest.available(),
@@ -91,16 +83,16 @@ export async function backupLocalWork(app:App, pluginDir:string, vaultId:string,
             signal.throwIfAborted();
             throw Error(result.reason);
         }
-        show('Your verified backup is in '+result.location+(phone?' inside this vault.':'.')+
+        show('Your verified backup is in '+result.location+' inside this vault.'+
             (result.partial?' An unconfirmed backup folder may remain at '+result.partial+'.':''));
         return result.location;
     }finally{showLeft()}
 }
 
 export async function move(app:App, pluginDir:string, host:string, vaultId:string, keys:VaultKeys, db:ClientDatabase, codec:ItemSeal,
-    folder:string|null, readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
+    readFile:(path:string)=>Promise<Uint8Array>, show:(text:string)=>void,
     membershipRecord:MoveHost['membershipRecord'],signal:AbortSignal,backupBytes?:number){
-    const {dest,directory,localSource,phone,showLeft}=await localBackup(app,pluginDir,vaultId,keys,codec,folder,readFile,show,backupBytes,
+    const {dest,directory,localSource,phone,showLeft}=localBackup(app,pluginDir,vaultId,keys,codec,readFile,show,backupBytes,
         p=>show(mobileBackupMessage(p)));
     const post:MoveHost['post']=async(url,body)=>{
         signal.throwIfAborted();

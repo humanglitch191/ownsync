@@ -4,8 +4,9 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {tmpdir} from 'node:os';
 import type {Stat} from 'obsidian';
-import {mobileBackup,mobileBackupDirectory} from '../../src/import/mobileBackup';
-import {openBackup,writeBackup,type BackupFile} from '../../src/import/writer';
+import {mobileBackup,mobileBackupDirectory,moveBackupDirectory,newUnsentExportFolder} from '../../src/import/mobileBackup';
+import {openBackup,writeBackup,writePrivateExport,type BackupFile} from '../../src/import/writer';
+import {vaultPathIncluded} from '../../src/adapter/inventory';
 
 const file='files/Notes/Plan.md';
 // Android's rmdir is recursive, so an empty container is left in place. Nothing else may remain.
@@ -48,8 +49,69 @@ async function setup(t:TestContext){
         yield {source:'files',path:'Notes/Plan.md',bytes};
     };
     const run=(scope:'full'|'returning device'='returning device',bytes=content)=>writeBackup(capture(bytes),mobileBackup(adapter),scope);
-    return {adapter,run,capture};
+    return {adapter,run,capture,root};
 }
+
+for(const old of [
+    'C:\\Backups\\Ownsync backup 2026-12-20T02-03-04-005Z-'+'a'.repeat(64)+'\\verified',
+    '/Backups\\..\\Archive\t/Ownsync backup 2026-12-20T02-03-04-005Z-'+'a'.repeat(64)+'/verified',
+]) test('old '+(old.startsWith('/')?'POSIX':'Windows')+' desktop journal opens only a manually copied and verified vault folder',async t=>{
+    const {adapter,run,root}=await setup(t);
+    const journal=()=>moveBackupDirectory(adapter,old,true);
+    const stat=t.mock.method(adapter,'stat');
+    let target='';
+    await assert.rejects(openBackup(journal()),(error:Error)=>{
+        assert.ok(error.message.includes(old));
+        assert.match(error.message,/Copy the entire verified folder.*retry Move/);
+        target=error.message.match(/(\.ownsync-backup-legacy-[a-f0-9]{64}\/verified)\/inventory\.json/)?.[1]??'';
+        assert.ok(target);
+        return true;
+    });
+    assert.equal(vaultPathIncluded('.obsidian',target+'/inventory.json'),false);
+    assert.deepEqual(stat.mock.calls.map(call=>call.arguments),[[target]]);
+    if(!old.startsWith('/'))assert.throws(()=>moveBackupDirectory(adapter,old.replace('Backups','..'),true),/invalid backup location/);
+    assert.throws(()=>moveBackupDirectory(adapter,old.replace('a'.repeat(64),'a'.repeat(64)+'\n'),true),/invalid backup location/);
+    assert.throws(()=>moveBackupDirectory(adapter,old.slice(old.indexOf('Ownsync backup')),true),/invalid backup location/);
+    assert.throws(()=>moveBackupDirectory(adapter,old.replace('Backups','Back\0ups'),true),/invalid backup location/);
+    assert.throws(()=>moveBackupDirectory(adapter,'/other/folder/verified',true),/invalid backup location/);
+    assert.throws(()=>moveBackupDirectory(adapter,old,false),/Invalid vault backup folder/);
+    const result=await run('full');
+    assert.equal(result.state,'verified');
+    if(result.state!=='verified')return;
+    await fs.mkdir(path.dirname(path.join(root,target)));
+    await fs.cp(path.join(root,result.location),path.join(root,target),{recursive:true});
+    assert.deepEqual(await (await openBackup(journal())).read(file),content);
+    await adapter.write(target+'/'+file,'changed');
+    await assert.rejects(openBackup(journal()),/Damaged backup file/);
+});
+
+test('unsent export publishes unique hidden folders only after every note verifies',async t=>{
+    const {adapter}=await setup(t);
+    const exportTo=(folder:string)=>mobileBackup(adapter,undefined,undefined,folder);
+    const first=newUnsentExportFolder(),second=newUnsentExportFolder();
+    assert.notEqual(first,second);
+    assert.equal(vaultPathIncluded('.obsidian',first+'/verified/copies/Note.md'),false);
+    const check=()=>{};
+    const location=await writePrivateExport(exportTo(first),check,async write=>{
+        await write('v1/Note.md',content);
+        await write('v2/Note.md',new Uint8Array());
+    });
+    assert.equal(location,first+'/verified');
+    const backup=await openBackup(mobileBackupDirectory(adapter,location));
+    assert.deepEqual(await backup.read('copies/v1/Note.md'),content);
+    assert.deepEqual(await backup.read('copies/v2/Note.md'),new Uint8Array());
+    await assert.rejects(writePrivateExport(exportTo(second),check,async write=>{
+        await write('Note.md',content);
+        await adapter.write(second+'/unverified/copies/Note.md','wrong bytes');
+    }),/Damaged backup file/);
+    assert.deepEqual(await adapter.list(second),{files:[],folders:[]});
+    const cancelled=newUnsentExportFolder(),abort=new AbortController();
+    await assert.rejects(writePrivateExport(exportTo(cancelled),()=>abort.signal.throwIfAborted(),async write=>{
+        await write('Note.md',content);
+        abort.abort();
+    }),{name:'AbortError'});
+    assert.deepEqual(await adapter.list(cancelled),{files:[],folders:[]});
+});
 
 test('mobile backup reports a permission error with the relative path and preserves its cause',async t=>{
     const {adapter,run}=await setup(t);
@@ -280,7 +342,7 @@ for(const scope of ['returning device','full'] as const){
         assert.equal(result.reason,'Could not write files/Attachments/Photo.png to the backup on this device: FILE_NOTCREATED.'+
             ' This can mean the device is low on storage: the backup needs about 3.0 MB ('+result.required+' bytes).'+
             ' Free up space and try again. If it still fails, report this message.'+
-            (scope==='full'?' You can also start the move from a computer.':''));
+            (scope==='full'?' You can also start the move from another device with more free storage.':''));
         assert.equal(result.partial,undefined);
         await assertOnlyEmptyContainers(adapter);
     });
@@ -305,7 +367,7 @@ for(const phase of ['container','delta','unverified'] as const){
         assert.equal(result.needsAnotherDevice,false);
         assert.equal(result.reason,'Could not create '+failedFolder+' for the backup on this device: Unable to create directory, unknown reason.'+
             ' This can mean the device is low on storage: the backup needs about '+result.required+' bytes.'+
-            ' Free up space and try again. If it still fails, report this message. You can also start the move from a computer.');
+            ' Free up space and try again. If it still fails, report this message. You can also start the move from another device with more free storage.');
     });
 }
 
@@ -368,7 +430,7 @@ for(const operation of ['list','exists'] as const){
         const action=operation==='list'?'list':'check';
         assert.equal(result.reason,'Could not '+action+' '+failedPath+' for the backup on this device: FILE_NOTCREATED.'+
             ' This can mean the device is low on storage: the backup needs about '+result.required+' bytes.'+
-            ' Free up space and try again. If it still fails, report this message. You can also start the move from a computer.');
+            ' Free up space and try again. If it still fails, report this message. You can also start the move from another device with more free storage.');
         assert.equal(result.needsAnotherDevice,false);
     });
 }

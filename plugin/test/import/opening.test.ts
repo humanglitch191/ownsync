@@ -11,7 +11,7 @@ import {decodeClient,encodeServer,MAX_CHUNK,type AttachmentRow,type ServerFrame}
 import {backupEditor,writeLegacyBackup,writeReturningBackup,type LegacyBackupSource} from '../../src/import/backup';
 import {legacyBackupReads} from '../../src/import/backupReads';
 import {mobileBackup,mobileBackupDirectory} from '../../src/import/mobileBackup';
-import {desktopBackup,desktopBackupDirectory} from '../../src/import/desktopBackup';
+import {desktopBackup,desktopBackupDirectory} from './desktopBackup.fixture';
 import {openBackup} from '../../src/import/writer';
 import {moveVault} from '../../src/import/moveVault';
 import {MoveCuts} from '../../src/import/moveSource';

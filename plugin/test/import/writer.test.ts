@@ -9,7 +9,7 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import * as Y from 'yjs';
 import { gzipVaultSnapshot, hex, KIND, packVaultSnapshotPart, sealEnvelope, sha256, unhex, VAULT_SNAPSHOT_PART_BYTES } from '../../../protocol/ownsync';
-import { desktopBackup, desktopBackupDirectory } from '../../src/import/desktopBackup';
+import { desktopBackup, desktopBackupDirectory } from './desktopBackup.fixture';
 import { writeLegacyBackup, writeReturningBackup, type LegacyBackupSource } from '../../src/import/backup';
 import { noteHash } from '../../src/import/noteHash';
 import { openBackup, type BackupDestination } from '../../src/import/writer';

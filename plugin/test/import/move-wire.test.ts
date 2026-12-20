@@ -14,7 +14,7 @@ import { MoveHttpError, unbase64 } from "../../src/import/move";
 import type { LegacyBackupSource } from "../../src/import/backup";
 import { ItemSeal, OpenBudget, type Opened, type Value } from "../../src/engine/client/seal";
 import { ClientDatabase } from "../../src/engine/client/database";
-import { desktopBackup, desktopBackupDirectory } from "../../src/import/desktopBackup";
+import { desktopBackup, desktopBackupDirectory } from "./desktopBackup.fixture";
 import type { State } from "../../src/engine/item";
 import { VaultKeys, newRecovery, type Stored } from "../../src/keys";
 import { fetchRecords } from "../../src/engine/client/membership";

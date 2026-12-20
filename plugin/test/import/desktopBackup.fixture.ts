@@ -1,6 +1,6 @@
-// The desktop caller supplies Obsidian's Node modules when it opens the import artifact.
-import {moveFolder,publishedAfterFailure,type Publish} from './backupFolder';
-import type { BackupDestination, BackupDirectory } from './writer';
+// Independent filesystem harness for migration writer and Worker tests.
+import {moveFolder,publishedAfterFailure,type Publish} from '../../src/import/backupFolder';
+import type { BackupDestination, BackupDirectory } from '../../src/import/writer';
 
 type FS = Pick<typeof import('fs/promises'), 'lstat' | 'mkdir' | 'mkdtemp' | 'readFile' | 'readdir' | 'realpath' | 'rename' | 'rm' | 'rmdir' | 'statfs' | 'open'>;
 type Paths = Pick<typeof import('path'), 'join' | 'dirname' | 'relative' | 'isAbsolute' | 'sep'>;

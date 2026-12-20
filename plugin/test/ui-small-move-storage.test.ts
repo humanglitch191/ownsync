@@ -12,10 +12,10 @@ const {MoveHttpError} = jiti('../src/import/move.ts') as typeof import('../src/i
 const {ListModal} = jiti('../src/ui/listModal.ts') as typeof import('../src/ui/listModal');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-test('Android checks storage afresh before either action and defaults to Cancel', async t => {
+for (const desktop of [false, true]) test((desktop?'Desktop':'Android')+' checks storage afresh before either action and defaults to Cancel', async t => {
     const {Modal, Platform} = jiti(stub) as typeof import('./ui-small-obsidian');
-    Object.assign(Platform, {isAndroidApp: true});
-    t.after(() => { Reflect.deleteProperty(Platform, 'isAndroidApp'); });
+    Object.assign(Platform, {isAndroidApp: !desktop, isDesktopApp: desktop});
+    t.after(() => { Reflect.deleteProperty(Platform, 'isAndroidApp'); Platform.isDesktopApp=false; });
     const opened: InstanceType<typeof Modal>[] = [];
     const open = Modal.prototype.open;
     t.mock.method(Modal.prototype, 'open', function(this: InstanceType<typeof Modal>) {
@@ -32,8 +32,8 @@ test('Android checks storage afresh before either action and defaults to Cancel'
     }} as unknown as App;
     const calls: unknown[] = [];
     function action(name: string) {
-        return async (folder: string | null, budget?: number) => {
-            calls.push([name, folder, budget]);
+        return async (budget?: number) => {
+            calls.push([name, budget]);
             return 'Paused.';
         };
     }
@@ -53,7 +53,11 @@ test('Android checks storage afresh before either action and defaults to Cancel'
         const prompt = opened[count]!;
         const body = prompt.contentEl;
         const text = body.all().map(el => el.text).join(' ');
-        assert.match(text, /Android Settings.*Storage/);
+        if(desktop){
+            assert.match(text, /storage settings for the drive that holds this vault/);
+            assert.doesNotMatch(text, /Android/);
+        }else assert.match(text, /Android Settings.*Storage/);
+        assert.match(text, /hidden \.ownsync-backup-\*.*private plaintext.*vault folder’s permissions.*other sync tools/);
         assert.match(text, /local app data.*unsent edits/);
         assert.match(text, /1\.0 GB free.*History.*working space/);
         assert.match(text, /opening limit.*excluded/);
@@ -81,12 +85,12 @@ test('Android checks storage afresh before either action and defaults to Cancel'
     assert.deepEqual(calls, []);
     (await ask(backup)).confirm.onclick!();
     await tick();
-    assert.deepEqual(calls, [[backup, null, 500_000_000]]);
+    assert.deepEqual(calls, [[backup, 500_000_000]]);
     const next = await ask(move);
     next.enter('2,5');
     next.confirm.onclick!();
     await tick();
-    assert.deepEqual(calls, [[backup, null, 500_000_000], [move, null, 2_000_000_000]]);
+    assert.deepEqual(calls, [[backup, 500_000_000], [move, 2_000_000_000]]);
     const pending = await ask(backup);
     controller.abort();
     pending.confirm.onclick!();

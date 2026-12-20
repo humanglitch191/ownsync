@@ -122,8 +122,8 @@ for (const full of [true, false]) test((full ? 'Move' : 'Back up local work') +
         return {status: 200, arrayBuffer: encode(JSON.stringify(status)).buffer};
     };
     const signal = new AbortController().signal, dir = '.obsidian/plugins/ownsync';
-    const run = (budget?: number) => full ? move(app, dir, 'https://fixture.invalid', vaultId, keys, db, codec, null, read, show, undefined, signal, budget)
-        : backupLocalWork(app, dir, vaultId, keys, codec, null, read, show, signal, budget);
+    const run = (budget?: number) => full ? move(app, dir, 'https://fixture.invalid', vaultId, keys, db, codec, read, show, undefined, signal, budget)
+        : backupLocalWork(app, dir, vaultId, keys, codec, read, show, signal, budget);
     const checkOriginals = async () => {
         for (const [p, bytes] of originals) assert.deepEqual(await read(p), bytes, p);
     };

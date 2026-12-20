@@ -17,18 +17,17 @@ function choice<T>(modal:Modal,signal:AbortSignal,cancel:T,draw:(finish:(value:T
     });
 }
 
-export function chooseExportFolder(app:App,signal:AbortSignal,moving=false){
+export function confirmUnsentExport(app:App,signal:AbortSignal,location:string){
     const modal=new Modal(app);
-    return choice<string|null>(modal,signal,null,finish=>{
-        modal.titleEl.setText(moving?'Choose a backup folder':'Save unsent notes');
-        modal.contentEl.createEl('p',{text:moving?'The verified backup includes your files, unsaved edits, deleted text and available History. Very large files stay in the vault and are named on screen. Choose where to keep it.':'This saves plain Markdown files, including locally deleted notes, conflict copies, typing copies and Markdown files that were never synced.'});
-        const label=modal.contentEl.createEl('label',{text:'Folder outside this vault'});
-        const folder=label.createEl('input',{type:'text',placeholder:'Full path of an existing folder'});
+    return choice(modal,signal,false,finish=>{
+        modal.titleEl.setText('Save unsent notes');
+        modal.contentEl.createEl('p',{text:'Save private plaintext Markdown, including locally deleted notes, conflict copies, typing copies and notes that were never synced. Local access follows the vault folder’s permissions.'});
+        modal.contentEl.createEl('p',{text:'Destination inside this vault: '+location+'. Enable hidden folders in your file manager to find it. Ownsync excludes this folder. Exclude it from any other sync tools before saving.'});
         const buttons=modal.contentEl.createDiv({cls:'modal-button-container'});
-        buttons.createEl('button',{text:'Cancel'}).onclick=()=>finish(null);
-        const save=buttons.createEl('button',{text:'Save',cls:'mod-cta'});
-        save.disabled=true;folder.oninput=()=>{save.disabled=!folder.value.trim()};
-        save.onclick=()=>finish(folder.value.trim());folder.focus();
+        const cancel=buttons.createEl('button',{text:'Cancel'});
+        cancel.onclick=()=>finish(false);
+        buttons.createEl('button',{text:'Save',cls:'mod-cta'}).onclick=()=>finish(true);
+        cancel.focus();
     });
 }
 

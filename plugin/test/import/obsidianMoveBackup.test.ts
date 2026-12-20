@@ -98,11 +98,11 @@ async function setup(t:TestContext, vaultId:string, incomplete=false){
     const codec={allowance:{bytes:4096}} as ItemSeal;
     const notices:string[]=[];
     const reads:string[]=[];
-    const run=(signal=new AbortController().signal,onRead?:(p:string)=>void)=>backupLocalWork(app,scratch,vaultId,keys,codec,null,async p=>{
+    const run=(signal=new AbortController().signal,onRead?:(p:string)=>void,budget?:number)=>backupLocalWork(app,scratch,vaultId,keys,codec,async p=>{
         reads.push(p);
         onRead?.(p);
         return new Uint8Array(await adapter.readBinary(p));
-    },message=>notices.push(message),signal);
+    },message=>notices.push(message),signal,budget);
     return {root,adapter,run,notices,reads,scratchFile};
 }
 
@@ -127,6 +127,18 @@ test('local backup verifies private work without reaching the Worker or opening 
     assert.equal((await adapter.stat('Big.bin'))?.size,4097);
     assert.equal(decode(new Uint8Array(await adapter.readBinary(scratchFile))),'private scratch copy');
     assert.deepEqual(await indexedDB.databases(),databases);
+});
+
+test('desktop requires a storage confirmation and writes through the same vault adapter',async t=>{
+    obsidian.Platform.isDesktopApp=true;
+    t.after(()=>{obsidian.Platform.isDesktopApp=false});
+    const {adapter,run,notices}=await setup(t,'backup-desktop');
+    await assert.rejects(run(),error=>error instanceof Error && /drive that holds this vault/.test(error.message) && !error.message.includes('Android'));
+    assert.deepEqual((await adapter.list('/')).folders,['.obsidian']);
+    const location=await run(undefined,undefined,1_000_000);
+    const backup=await openBackup(mobileBackupDirectory(adapter,location));
+    assert.equal(decode(await backup.read('files/Plan.md')),'Plan');
+    assert.ok(notices.some(message=>message.includes(location+' inside this vault')));
 });
 
 test('incomplete local History fails safely without a verified destination',async t=>{

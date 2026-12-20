@@ -12,7 +12,7 @@ export interface BackupDestination {
     forMove?(key:string,delta:boolean):Promise<BackupDestination>;
     existing?:{directory:BackupDirectory;location:string};
     available(): Promise<number>;
-    // Creates a fresh private directory outside the vault. Until published its
+    // Creates a fresh private directory. Until published its
     // name must identify it as unverified, including after process death.
     begin(): Promise<BackupDirectory & {
         write(path: string, bytes: Uint8Array): Promise<void>;
@@ -101,6 +101,35 @@ function possiblyOutOfSpace(error: unknown) {
     return !!error && typeof error === 'object' && 'code' in error && error.code === 'EMAYBESPACE';
 }
 
+/** Stream the removed device's copies once, then reopen every saved file before publish. */
+export async function writePrivateExport(destination: BackupDestination, checkCurrent: () => void,
+    capture: (write: (path: string, bytes: Uint8Array) => Promise<void>) => Promise<void>) {
+    checkCurrent();
+    const output=await destination.begin();
+    try {
+        const files: RecordInfo[] = [], inventory=empty();
+        await capture(async (path, bytes) => {
+            checkCurrent();
+            const row={path:'copies/'+path,size:bytes.length,hash:await digest(bytes)};
+            add(inventory,files,row);
+            await output.write(row.path,bytes);
+        });
+        checkCurrent();
+        const listing=encode.encode(JSON.stringify({format:'ownsync-0.2.6',scope:'returning device',files}));
+        await output.write(manifest,listing);
+        await verify(output,files);
+        if(await digest(await output.read(manifest))!==await digest(listing))throw Error('Export inventory changed during verification.');
+        checkCurrent();
+        return await output.publish();
+    }catch(error){
+        const leftover=await output.discard().catch(()=>output.location);
+        const partial=error && typeof error==='object' && 'partial' in error && typeof error.partial==='string'?error.partial:undefined;
+        const paths=[...new Set([partial,leftover].filter(Boolean))];
+        if(paths.length)throw Object.assign(Error(String(error)+' An unconfirmed export may remain at '+paths.join(' and ')+'.'),{cause:error});
+        throw error;
+    }
+}
+
 export async function writeBackup(capture: (includeWorker: boolean) => AsyncIterable<BackupFile>, destination: BackupDestination, scope: Scope = 'full'): Promise<BackupResult> {
     let output: Awaited<ReturnType<BackupDestination['begin']>> | undefined;
     let required: number | undefined;
@@ -184,7 +213,7 @@ export async function writeBackup(capture: (includeWorker: boolean) => AsyncIter
             if (!/[.!?]$/.test(reason)) reason += '.';
             reason += ' This can mean the device is low on storage' + (size ? ': the backup needs about ' + size : '') +
                 '. Free up space and try again. If it still fails, report this message.';
-            if (scope === 'full') reason += ' You can also start the move from a computer.';
+            if (scope === 'full') reason += ' You can also start the move from another device with more free storage.';
         } else if (noRoom) {
             if (scope === 'returning device') {
                 reason = 'This device ran out of space for the backup. Free up ' + (size ? 'about ' + size : 'space') +

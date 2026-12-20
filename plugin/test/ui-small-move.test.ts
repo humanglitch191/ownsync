@@ -9,7 +9,27 @@ const jiti=createJiti(import.meta.url,{alias:{obsidian:stub},tryNative:false});
 const {moveScreen}=jiti('../src/app/moveScreen.ts') as typeof import('../src/app/moveScreen');
 const {MoveHttpError}=jiti('../src/import/move.ts') as typeof import('../src/import/move');
 const {ListModal}=jiti('../src/ui/listModal.ts') as typeof import('../src/ui/listModal');
+const {confirmUnsentExport}=jiti('../src/ui/privateCopies.ts') as typeof import('../src/ui/privateCopies');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('desktop unsent notes discloses the exact destination and defaults to Cancel',async t=>{
+    const {Modal}=jiti(stub) as typeof import('./ui-small-obsidian');
+    let modal:InstanceType<typeof Modal>|undefined;
+    t.mock.method(Modal.prototype,'open',function(this:InstanceType<typeof Modal>){modal=this});
+    const signal=new AbortController().signal,location='.ownsync-backup-unsent-example/verified';
+    const confirm=()=>confirmUnsentExport({} as never,signal,location);
+    const button=(label:string)=>modal!.contentEl.all().find(e=>e.tag==='button'&&e.text===label)!;
+    const cancelled=confirm();
+    const text=modal!.contentEl.all().map(e=>e.text).join(' ');
+    assert.ok(text.includes(location));
+    assert.match(text,/private plaintext.*vault folder’s permissions.*other sync tools/);
+    assert.ok(button('Cancel').focused);
+    button('Cancel').onclick!();
+    assert.equal(await cancelled,false);
+    const saved=confirm();
+    button('Save').onclick!();
+    assert.equal(await saved,true);
+});
 
 test('Move displays typed refusals and clears stale results when either action starts',async t=>{
     let content:FakeEl|undefined;
@@ -23,13 +43,13 @@ test('Move displays typed refusals and clears stale results when either action s
     let attempts=0,backups=0,completed=false;
     let resumeBackup!:()=>void;
     const blockedBackup=new Promise<void>(resolve=>{resumeBackup=resolve});
-    const result=moveScreen({} as never,'Move explanation.',async folder=>{
-        assert.equal(folder,null);
+    const result=moveScreen({} as never,'Move explanation.',async budget=>{
+        assert.equal(budget,undefined);
         if(++attempts===1)throw new MoveHttpError(401,'Unauthorized');
         if(attempts===2)throw new MoveHttpError(409,'Move already in progress.');
         return 'Vault moved.';
-    },signal.signal,async folder=>{
-        assert.equal(folder,null);
+    },signal.signal,async budget=>{
+        assert.equal(budget,undefined);
         if(++backups===1){
             await blockedBackup;
             throw Error('Backup folder is full.');

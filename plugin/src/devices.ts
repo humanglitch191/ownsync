@@ -158,7 +158,7 @@ export class RecoverModal extends Modal {
 	}
 }
 
-/** The external writer creates a fresh file for every call, including versions sharing a path. */
+/** The writer creates a fresh file for every call, including versions sharing a path. */
 export async function exportRemovedNotes(app: App, keys: VaultKeys, db: ClientDatabase,
 		write: (path: string, text: string) => Promise<void>) {
 	if (!keys.state.removed) throw Error("This device is still a member.");
@@ -196,10 +196,10 @@ export async function exportRemovedNotes(app: App, keys: VaultKeys, db: ClientDa
 }
 
 /** The settings action can be used again after cancelling or saving elsewhere. */
-export const showRemovedDevice = guarded(async (app: App, keys: VaultKeys, saveOutsideVault: () => Promise<void>) => {
+export const showRemovedDevice = guarded(async (app: App, keys: VaultKeys, saveNotes: () => Promise<void>) => {
 	if (!keys.state.removed) return;
 	const choice = await ask(app, "This device was removed", keys.state.removed +
-		" You can save unsent notes as plain files outside this vault. To sync again, leave this vault and pair from a remaining device.",
+		" You can save unsent notes as plain files in a hidden folder in this vault. To sync again, leave this vault and pair from a remaining device.",
 		["Save unsent notes", "Close"]);
-	if (choice === 0) await saveOutsideVault();
+	if (choice === 0) await saveNotes();
 });

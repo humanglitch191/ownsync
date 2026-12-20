@@ -14,7 +14,7 @@ import {vaultPathIncluded} from '../src/adapter/inventory.ts';
 import {conflictName} from '../src/core/places.ts';
 import {Item, storedPath, type Header, type State} from '../src/engine/item.ts';
 import {OpenBudget,validVaultPath} from '../src/engine/client/seal.ts';
-import {desktopBackup} from '../src/import/desktopBackup.ts';
+import {desktopBackup} from './import/desktopBackup.fixture.ts';
 import {inspectNote, readFile} from '../src/import/file.ts';
 import {places, type IndexValue} from '../src/import/legacyPlaces.ts';
 import {legacyItemId} from '../src/legacyItemId.ts';
