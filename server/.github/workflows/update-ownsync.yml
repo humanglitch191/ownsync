@@ -5,8 +5,9 @@ name: Update Ownsync
 # stable waits 24 hours (default), immediate skips the wait, conservative waits 72 hours.
 # Set the OWNSYNC_UPDATE_CHANNEL repository variable or link the dashboard with the OWNSYNC_UPDATE_LINK
 # repository secret. A linked dashboard controls the channel and receives this updater's last status.
-# "Run workflow" skips the wait and allows storage changes, but still verifies releases. Automatic
-# runs fail on storage changes so GitHub can notify you. First observations live in refs/notes/ownsync-update
+# "Run workflow" skips the wait and allows storage changes, but still verifies releases.
+# Select report_only to check the dashboard link and report the installed version if it is current.
+# Automatic runs fail on storage changes so GitHub can notify you. First observations live in refs/notes/ownsync-update
 # so recording them doesn't redeploy your Worker. Replace this workflow manually to update the updater.
 # To stay on your version, disable this workflow (Actions → Update Ownsync → ⋯ → Disable workflow).
 
@@ -14,6 +15,11 @@ on:
   schedule:
     - cron: "41 * * * *"
   workflow_dispatch:
+    inputs:
+      report_only:
+        description: Check reporting only
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,11 +34,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the newest signed Ownsync release
+      - name: Run the Ownsync updater
         env:
           GH_TOKEN: ${{ github.token }}
           OWNSYNC_UPDATE_LINK: ${{ secrets.OWNSYNC_UPDATE_LINK }}
           OWNSYNC_UPDATE_CHANNEL: ${{ vars.OWNSYNC_UPDATE_CHANNEL }}
+          REPORT_ONLY: ${{ inputs.report_only }}
         run: |
           set +x
           set -euo pipefail
@@ -43,6 +50,10 @@ jobs:
           as_updater() { git -c user.name="Ownsync updater" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" "$@"; }
           with_token() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" "$@"; }
           when() { date -ud "@$1" '+%-d %B, %H:%M UTC'; }
+          report_only=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "${REPORT_ONLY:-}" = true ]; then
+            report_only=true
+          fi
 
           # Split once. Neither the link nor its parts belong in command arguments, logs or git's environment.
           link=${OWNSYNC_UPDATE_LINK:-}
@@ -54,42 +65,83 @@ jobs:
             if [[ ${#link} -le 326 && $link =~ $pattern ]]; then
               update_origin=${link%#*}
               update_token=${link##*#}
+            elif [ "$report_only" = true ]; then
+              fail "Report-only mode requires a valid Ownsync update link."
             elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
               echo "::warning::Invalid Ownsync update link. Continuing without status reports."
             else
               fail "Invalid Ownsync update link. Fix the repository secret or run manually."
             fi
+          elif [ "$report_only" = true ]; then
+            fail "Report-only mode requires the OWNSYNC_UPDATE_LINK repository secret."
           fi
           unset link
 
-          # Only a validated channel and generation can reach stdout. Never log HTTP errors or response bodies.
+          # Only validated settings reach stdout. Diagnostics use fixed text and allowlisted codes.
           post() {
             UPDATE_ORIGIN="$update_origin" UPDATE_TOKEN="$update_token" CHECKED_GENERATION="$generation" \
               node --input-type=module - "$@" <<'JS'
-          try {
-            const [phase, target, eligibleAt] = process.argv.slice(2);
+          const [phase, target, eligibleAt] = process.argv.slice(2);
+          const diagnose = (reason) => {
+            const operation = phase === "check" ? "check" : "report";
+            process.stderr.write(`Ownsync dashboard ${operation} failed: ${reason}.\n`);
+            process.exitCode = 1;
+          };
+          function httpReason(status) {
+            if (status === 401) return "HTTP 401 (authorization rejected)";
+            if (status === 403) return "HTTP 403 (request forbidden)";
+            if (status === 404) return "HTTP 404 (update endpoint unavailable)";
+            if (status === 409) return "HTTP 409 (update settings conflict)";
+            if (status === 429) return "HTTP 429 (rate limited)";
+            if ([500, 502, 503, 504].includes(status)) return `HTTP ${status} (server error)`;
+            if (Number.isInteger(status) && status >= 500 && status < 600) return "HTTP 5xx (server error)";
+            if (Number.isInteger(status) && status >= 400 && status < 500) return "HTTP 4xx (request rejected)";
+            if (Number.isInteger(status) && status >= 300 && status < 400) return "HTTP 3xx (redirect rejected)";
+            return "unexpected HTTP status";
+          }
+          async function run() {
             const response = await fetch(process.env.UPDATE_ORIGIN + "/api/update-run", {
-              method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
-              headers: { Authorization: "Bearer " + process.env.UPDATE_TOKEN, "Content-Type": "application/json" },
+              method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
+              headers: { Authorization: "Bearer " + process.env.UPDATE_TOKEN, "Content-Type": "application/json",
+                Accept: "application/json", "User-Agent": "Ownsync updater" },
               body: JSON.stringify({ phase, target, eligibleAt: eligibleAt ? Number(eligibleAt) : undefined,
                 generation: phase === "check" ? undefined : Number(process.env.CHECKED_GENERATION) }),
             });
-            if (!response.ok) process.exit(1);
-            if (phase === "check") {
-              let body = "";
-              for await (const chunk of response.body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true }))) {
-                if (body.length + chunk.length > 4096) process.exit(1);
-                body += chunk;
-              }
-              const { channel, generation } = JSON.parse(body);
-              if (!["stable", "immediate", "conservative"].includes(channel)) process.exit(1);
-              if (!Number.isSafeInteger(generation) || generation < 0) process.exit(1);
-              process.stdout.write(channel + " " + generation);
-            } else {
-              await response.body?.cancel();
+            if (response.headers.get("cf-mitigated") === "challenge") return diagnose("Cloudflare challenge");
+            if (response.status === 403) {
+              const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+              if (mediaType === "text/html") return diagnose("HTTP 403 (request forbidden, HTML reply)");
             }
-          } catch {
-            process.exitCode = 1;
+            if (!response.ok) return diagnose(httpReason(response.status));
+            if (!response.body) return diagnose("invalid reply");
+            let body = "";
+            for await (const chunk of response.body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true }))) {
+              if (body.length + chunk.length > 4096) return diagnose("oversized reply");
+              body += chunk;
+            }
+            let reply;
+            try { reply = JSON.parse(body); }
+            catch { return diagnose("non-JSON reply"); }
+            if (!reply || typeof reply !== "object" || Array.isArray(reply)) return diagnose("invalid reply");
+            if (phase === "check") {
+              const { channel, generation } = reply;
+              if (!["stable", "immediate", "conservative"].includes(channel)) return diagnose("invalid channel");
+              if (!Number.isSafeInteger(generation) || generation < 0) return diagnose("invalid generation");
+              process.stdout.write(channel + " " + generation);
+            } else if (reply.ok !== true) {
+              diagnose("invalid report acknowledgement");
+            }
+          }
+          try { await run(); }
+          catch (error) {
+            const code = error?.cause?.code ?? error?.code;
+            if (error?.name === "TimeoutError" || ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT",
+              "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code)) diagnose("request timed out");
+            else if (["ENOTFOUND", "EAI_AGAIN", "EAI_FAIL"].includes(code)) diagnose("DNS lookup failed");
+            else if (typeof code === "string" && /^(ERR_(TLS|SSL)_|CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE$|UNABLE_TO_GET_ISSUER_CERT|DEPTH_ZERO_SELF_SIGNED_CERT$|SELF_SIGNED_CERT_IN_CHAIN$)/.test(code)) {
+              diagnose("TLS connection failed");
+            } else if (code === "ERR_ENCODING_INVALID_ENCODED_DATA") diagnose("invalid UTF-8 reply");
+            else diagnose("network request failed");
           }
           JS
           }
@@ -99,18 +151,25 @@ jobs:
               post "$@" || echo "::warning::Couldn't report Ownsync update status."
             fi
           }
-          trap 'finish failed' EXIT
+          if [ "$report_only" != true ]; then
+            trap 'finish failed' EXIT
+          fi
 
           # Manual repair must work even if the Worker is down. Never fall back from a linked schedule.
           channel=${OWNSYNC_UPDATE_CHANNEL:-stable}
           if [ -n "$update_origin" ]; then
             if checked=$(post check); then
               read -r channel generation <<<"$checked"
+            elif [ "$report_only" = true ]; then
+              fail "Couldn't confirm dashboard settings in report-only mode."
             elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
               echo "::warning::Couldn't confirm dashboard settings. Continuing without status reports."
             else
               fail "Couldn't confirm the dashboard update channel. Nothing installed."
             fi
+          fi
+          if [ "$report_only" = true ]; then
+            echo "Dashboard update channel: $channel."
           fi
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
             case "$channel" in
@@ -121,22 +180,16 @@ jobs:
             esac
           fi
 
-          # The only key Ownsync releases may be signed with.
-          signers=$RUNNER_TEMP/allowed_signers
-          cat > "$signers" <<'EOF'
-          * namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKmGr6jezQ/ds6snzV6svfiMo5oSsip77TgPhJq5Gdaq
-          EOF
-          if grep -q PLACEHOLDER "$signers"; then fail "This updater has no release key yet, so it installs nothing."; fi
-
           # The Worker is this repository's root (or its server/ folder, if the whole project was copied).
           dir=.
           if [ ! -f wrangler.toml ] && [ -f server/src/dashboard.ts ]; then dir=server; fi
           version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          installed=$(sed -n 's/^export const VERSION = "\(.*\)";$/\1/p' "$dir/src/dashboard.ts")
+          installed=$(sed -n 's/^export const VERSION = "\(.*\)";$/\1/p' "$dir/src/dashboard.ts" 2>/dev/null) \
+            || fail "Couldn't read the installed Ownsync version. Nothing installed."
           [[ ${#installed} -le 32 && $installed =~ $version_pattern ]] || fail "Couldn't find your Ownsync version in $dir/src/dashboard.ts. Nothing installed."
 
           # Published releases newer than yours, newest first, by version number (not the one marked "latest").
-          releases=$(gh api --paginate "repos/$upstream/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name') \
+          releases=$(gh api --paginate "repos/$upstream/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' 2>/dev/null) \
             || fail "Couldn't list Ownsync's releases. Nothing installed."
           newer=()
           while read -r t; do
@@ -144,7 +197,23 @@ jobs:
             if [ "$t" != "$installed" ] && [ "$(printf '%s\n%s\n' "$t" "$installed" | sort -V | tail -n 1)" = "$t" ]; then newer+=("$t"); fi
             [ ${#newer[@]} -lt 5 ] || break # shortcut: only the 5 newest are tracked; enough unless 5 ship within 3 days
           done < <(grep -E "$version_pattern" <<<"$releases" | sort -urV)
+          if [ "$report_only" = true ]; then
+            if [ ${#newer[@]} -gt 0 ]; then
+              echo "A newer Ownsync release is listed. Report-only mode stopped without sending a status."
+              exit 0
+            fi
+            post current "$installed" || fail "Couldn't report the installed Ownsync version in report-only mode."
+            echo "Reported Ownsync $installed as current."
+            exit 0
+          fi
           [ ${#newer[@]} -gt 0 ] || { echo "Ownsync $installed is up to date."; finish current "$installed"; exit 0; }
+
+          # The only key Ownsync releases may be signed with.
+          signers=$RUNNER_TEMP/allowed_signers
+          cat > "$signers" <<'EOF'
+          * namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKmGr6jezQ/ds6snzV6svfiMo5oSsip77TgPhJq5Gdaq
+          EOF
+          if grep -q PLACEHOLDER "$signers"; then fail "This updater has no release key yet, so it installs nothing."; fi
 
           # Fetch each tag itself and check its signature. From here on only the commit it signs is used.
           src=$RUNNER_TEMP/ownsync

@@ -267,44 +267,46 @@ test("the workflow post script reports a wait that both clients see and rejects 
 
 	async function post(generation: string, ...args: string[]) {
 		let stdout = "";
+		let stderr = "";
 		let status: number | undefined;
 		const process = {
 			argv: ["node", "-", ...args],
 			env: { UPDATE_ORIGIN: ORIGIN, UPDATE_TOKEN: token, CHECKED_GENERATION: generation },
 			stdout: { write(chunk: string) { stdout += chunk; } },
+			stderr: { write(chunk: string) { stderr += chunk; } },
 			exitCode: 0,
-			exit(code: number) {
-				process.exitCode = code;
-				throw new Error("synthetic process exit");
-			},
 		};
 		async function fetch(input: string, init: RequestInit) {
 			const request = new Request(input, init);
 			assert.equal(request.url, ORIGIN + "/api/update-run");
 			assert.equal(request.method, "POST");
-			assert.equal(request.redirect, "error");
+			assert.equal(request.redirect, "manual");
 			assert.equal(request.headers.get("authorization"), `Bearer ${token}`);
+			assert.equal(request.headers.get("accept"), "application/json");
+			assert.equal(request.headers.get("user-agent"), "Ownsync updater");
 			const response = await f.dispatch(request);
 			status = response.status;
 			return response;
 		}
 		await runInNewContext(`(async () => {\n${script}\n})()`, { process, fetch, AbortSignal, TextDecoderStream });
-		return { stdout, status, exitCode: process.exitCode };
+		return { stdout, stderr, status, exitCode: process.exitCode };
 	}
 
 	const checked = await post("", "check");
-	assert.deepEqual(checked, { stdout: "stable 0", status: 200, exitCode: 0 });
+	assert.deepEqual(checked, { stdout: "stable 0", stderr: "", status: 200, exitCode: 0 });
 	const [channel, generation] = checked.stdout.split(" ");
 	const before = Date.now();
 	const eligibleAt = before + 24 * 3600_000;
-	assert.deepEqual(await post(generation!, "waiting", "1.2.3", String(eligibleAt)), { stdout: "", status: 200, exitCode: 0 });
+	assert.deepEqual(await post(generation!, "waiting", "1.2.3", String(eligibleAt)), { stdout: "", stderr: "", status: 200, exitCode: 0 });
 	const status = (await owner.overview()).updateStatus;
 	assert.ok(status.reportedAt >= before && status.reportedAt <= Date.now());
 	assert.deepEqual(status, { channel, phase: "waiting", target: "1.2.3", eligibleAt, reportedAt: status.reportedAt });
 	assert.deepEqual((await f.names()).body.updateStatus, status);
 
 	assert.equal((await owner.post("/api/update-channel", { channel: "immediate" })).status, 200);
-	assert.deepEqual(await post(generation!, "deploying", "1.2.3"), { stdout: "", status: 409, exitCode: 1 });
+	assert.deepEqual(await post(generation!, "deploying", "1.2.3"), {
+		stdout: "", stderr: "Ownsync dashboard report failed: HTTP 409 (update settings conflict).\n", status: 409, exitCode: 1,
+	});
 	assert.ok(!("updateStatus" in await owner.overview()));
 	assert.ok(!("updateStatus" in (await f.names()).body));
 });

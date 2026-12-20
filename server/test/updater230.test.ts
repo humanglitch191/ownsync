@@ -27,6 +27,7 @@ const python = systemPython.status === 0 ? systemPython :
 assert.equal(python.status, 0, "Python 3.11+ is required to exercise the workflow's storage guard");
 
 const git = `
+if [[ $REPORT_ONLY = true ]]; then echo unexpected-git >> events; exit 9; fi
 while [[ $1 = -c || $1 = -C ]]; do shift 2; done
 case $1 in
   init|fetch|add|commit) ;;
@@ -84,13 +85,31 @@ global.fetch = async (url, init) => {
     timeout: signal instanceof AbortSignal, args: process.argv}) + "\\n");
   fs.appendFileSync("events", payload.phase + "\\n");
   const e = process.env;
-  if (e.REPLY === "offline" || (payload.phase !== "check" && e.REPORT_FAIL))
-    throw Error(url + headers.Authorization);
-  if (e.REPLY === "redirect") return Response.redirect(url);
-  if (e.REPLY === "unavailable") return new Response(headers.Authorization, {status: 503});
-  if (e.REPLY === "malformed") return new Response("!" + headers.Authorization);
-  if (e.REPLY === "huge") return new Response(" ".repeat(5000) + '{"channel":"immediate","generation":1}');
+  const fault = payload.phase === "check" ? e.REPLY : e.REPORT_FAIL;
+  const sensitive = url + headers.Authorization + "::error::injected";
+  if (fault === "offline") throw Error(sensitive);
+  if (fault === "timeout") throw new DOMException(sensitive, "TimeoutError");
+  if (fault.startsWith("cause:")) throw Error(sensitive, { cause: Object.assign(Error(sensitive), { code: fault.slice(6) }) });
+  if (fault === "html-403") return new Response(sensitive, { status: 403, headers: {
+    "Content-Type": 'Text/HTML ; boundary="' + sensitive + '"', "cf-mitigated": "challenge, " + sensitive,
+  } });
+  if (fault === "lookalike-403") return new Response(sensitive, { status: 403, headers: {
+    "Content-Type": "text/html-injected; detail=" + sensitive, "cf-mitigated": "Challenge",
+  } });
+  if (fault.startsWith("challenge:")) return Response.json({ channel: "stable", generation: 17, ok: true }, {
+    status: Number(fault.slice(10)), headers: { "cf-mitigated": "challenge", "x-private": sensitive },
+  });
+  if (fault.startsWith("http:")) return new Response(sensitive, { status: Number(fault.slice(5)), statusText: "injected" });
+  if (fault === "redirect") return Response.redirect(sensitive);
+  if (fault === "unavailable") return new Response(sensitive, {status: 503});
+  if (fault === "malformed") return new Response(sensitive);
+  if (fault === "huge") return new Response(sensitive.repeat(500));
+  if (fault === "utf8") return new Response(Uint8Array.of(255));
+  if (fault === "empty") return new Response(null, {status: 204});
+  if (fault === "null") return Response.json(null);
+  if (fault === "bad-ack") return Response.json({ok: sensitive});
   if (payload.phase !== "check" && e.STALE) return new Response("stale", {status: 409});
+  if (payload.phase !== "check") return Response.json({ok: true});
   return Response.json({channel: e.REPLY, ...JSON.parse(e.SETTINGS)});
 };`;
 
@@ -103,7 +122,8 @@ interface Options {
 	installedConfig?: string | null;
 	candidateConfig?: string | null;
 	manual?: boolean;
-	reportFail?: boolean;
+	reportOnly?: boolean;
+	reportFail?: boolean | string;
 	fault?: string;
 	releases?: string;
 	state?: string;
@@ -120,7 +140,7 @@ set -eo pipefail
 if [[ -n $OWNSYNC_UPDATE_LINK$UPDATE_TOKEN$UPDATE_ORIGIN ]]; then echo leaked >> events; exit 9; fi
 ${script}`);
 		stub("git", git);
-		stub("gh", '[[ $FAULT != releases ]] && printf "%s\\n" "$RELEASES"');
+		stub("gh", 'if [[ $FAULT = releases ]]; then echo injected >&2; exit 1; fi; printf "%s\\n" "$RELEASES"');
 		stub("date", 'if [[ $1 = +%s ]]; then echo "$NOW"; else /bin/date "$@"; fi');
 		stub("rsync", 'echo copy >> events; [[ $FAULT != copy ]]');
 		put("http.cjs", http);
@@ -129,7 +149,7 @@ ${script}`);
 		if (options.installedConfig !== null) put("wrangler.toml", options.installedConfig ?? config);
 		if (options.candidateConfig !== null) put("candidate.toml", options.candidateConfig ?? config);
 		if (options.state) put("state", options.state);
-		const result = spawnSync("/bin/bash", ["-e", "-c", shell], {
+		const result = spawnSync("/bin/bash", ["-e", "-c", "exec 2>stderr\n" + shell], {
 			cwd: dir, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
 			env: {
 				PATH: [dir, dirname(python.stdout.trim()), dirname(process.execPath), "/usr/bin", "/bin"].join(":"),
@@ -137,28 +157,33 @@ ${script}`);
 				NODE_OPTIONS: "--require=./http.cjs",
 				RUNNER_TEMP: dir, GITHUB_REF: "refs/heads/main", GH_TOKEN: "synthetic",
 				GITHUB_EVENT_NAME: options.manual ? "workflow_dispatch" : "schedule",
+				REPORT_ONLY: options.reportOnly ? "true" : "false",
 				OWNSYNC_UPDATE_LINK: options.link ?? link, OWNSYNC_UPDATE_CHANNEL: options.variable ?? "",
 				FIRST: first, SECOND: second, RELEASES: options.releases ?? "1.0.1", NOW: String(options.time ?? now),
-				FAULT: options.fault ?? "", REPLY: options.reply ?? "stable", REPORT_FAIL: options.reportFail ? "1" : "",
+				FAULT: options.fault ?? "", REPLY: options.reply ?? "stable",
+				REPORT_FAIL: options.reportFail === true ? "offline" : options.reportFail || "",
 				SETTINGS: JSON.stringify(options.settings ?? { generation }), STALE: options.stale ? "1" : "",
 			},
 		});
 		assert.ifError(result.error);
-		const log = result.stdout + result.stderr;
+		const stderr = result.stderr + readFileSync(join(dir, "stderr"), "utf8");
+		const log = result.stdout + stderr;
 		for (const secret of [token, origin, "synthetic", "Bearer ", "injected"]) assert.ok(!log.includes(secret), log);
 		const events = read("events").split("\n").filter(Boolean);
 		assert.ok(!events.includes("leaked"));
 		const posts = read("requests").split("\n").filter(Boolean).map(line => {
 			const { args, payload, ...request } = JSON.parse(line);
 			assert.deepEqual(request, {
-				url: origin + "/api/update-run", method: "POST", redirect: "error", timeout: true,
-				headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+				url: origin + "/api/update-run", method: "POST", redirect: "manual", timeout: true,
+				headers: { Authorization: "Bearer " + token, "Content-Type": "application/json",
+					Accept: "application/json", "User-Agent": "Ownsync updater" },
 			});
 			assert.ok(!JSON.stringify(args).includes(token) && !JSON.stringify(args).includes(origin));
 			return payload;
 		});
 		assert.ok(!existsSync(join(dir, "injected")));
-		return { code: result.status, log, events, posts, state: read("state"), pushed: events.includes("pushed") };
+		return { code: result.status, log, stdout: result.stdout, stderr,
+			events, posts, state: read("state"), pushed: events.includes("pushed") };
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -172,6 +197,8 @@ const manualRequired = { phase: "manual", target: "1.0.1", generation };
 test("hourly and manual triggers, secrets only via env, published stable filter and pinned verification", () => {
 	assert.match(workflow, /cron: "41 \* \* \* \*"/);
 	assert.match(workflow, /workflow_dispatch:/);
+	assert.match(workflow, /report_only:\n +description: Check reporting only\n +type: boolean\n +default: false/);
+	assert.ok(workflow.includes("REPORT_ONLY: ${{ inputs.report_only }}"));
 	assert.ok(workflow.includes("OWNSYNC_UPDATE_LINK: ${{ secrets.OWNSYNC_UPDATE_LINK }}"));
 	assert.ok(workflow.includes("OWNSYNC_UPDATE_CHANNEL: ${{ vars.OWNSYNC_UPDATE_CHANNEL }}"));
 	assert.ok(!shell.includes("${{"));
@@ -222,6 +249,78 @@ test("current identifies the installed repository version and never downgrades",
 	assert.equal(result.code, 0, result.log);
 	assert.deepEqual(result.events, ["check", "current"]);
 	assert.deepEqual(result.posts, [check, { phase: "current", target: "1.0.0", generation }]);
+});
+
+const diagnostic = { manual: true, reportOnly: true };
+
+test("report-only submits current with the checked generation and leaves Git and notes alone", () => {
+	const state = `1.0.1 ${first} ${now}`;
+	const result = run({ ...diagnostic, releases: "1.0.0\n0.9.9\n2.0.0-rc", reply: "conservative", state });
+	assert.equal(result.code, 0, result.log);
+	assert.equal(result.stdout, "Dashboard update channel: conservative.\nReported Ownsync 1.0.0 as current.\n");
+	assert.equal(result.stderr, "");
+	assert.deepEqual(result.posts, [check, { phase: "current", target: "1.0.0", generation }]);
+	assert.deepEqual(result.events, ["check", "current"]);
+	assert.equal(result.state, state);
+});
+
+test("report-only stops for a newer listing, broken link, or failed listing without repairing or reporting", () => {
+	const newer = run(diagnostic);
+	assert.equal(newer.code, 0, newer.log);
+	assert.match(newer.stdout, /A newer Ownsync release is listed/);
+	assert.deepEqual(newer.events, ["check"]);
+	assert.deepEqual(newer.posts, [check]);
+	for (const options of [{ link: "" }, { link: link + "!" }, { fault: "releases" }]) {
+		const result = run({ ...diagnostic, ...options });
+		assert.equal(result.code, 1, result.log);
+		assert.deepEqual(result.events, options.fault ? ["check"] : []);
+		assert.deepEqual(result.posts, options.fault ? [check] : []);
+	}
+});
+
+test("dashboard diagnostics expose only fixed reasons on stderr for check and report", () => {
+	for (const [reply, reason] of [
+		["http:401", "HTTP 401 (authorization rejected)"],
+		["http:403", "HTTP 403 (request forbidden)"],
+		["html-403", "HTTP 403 (request forbidden, HTML reply)"],
+		["lookalike-403", "HTTP 403 (request forbidden)"],
+		["challenge:403", "Cloudflare challenge"],
+		["challenge:200", "Cloudflare challenge"],
+		["http:404", "HTTP 404 (update endpoint unavailable)"],
+		["http:409", "HTTP 409 (update settings conflict)"],
+		["http:422", "HTTP 4xx (request rejected)"],
+		["http:429", "HTTP 429 (rate limited)"],
+		["http:503", "HTTP 503 (server error)"],
+		["http:522", "HTTP 5xx (server error)"],
+		["redirect", "HTTP 3xx (redirect rejected)"],
+		["malformed", "non-JSON reply"],
+		["huge", "oversized reply"],
+		["utf8", "invalid UTF-8 reply"],
+		["empty", "invalid reply"],
+		["null", "invalid reply"],
+		["offline", "network request failed"],
+		["cause:ENOTFOUND", "DNS lookup failed"],
+		["cause:CERT_HAS_EXPIRED", "TLS connection failed"],
+		["cause:UND_ERR_CONNECT_TIMEOUT", "request timed out"],
+		["timeout", "request timed out"],
+	]) {
+		for (const phase of ["check", "report"]) {
+			const result = run({ ...diagnostic, releases: "1.0.0", ...(phase === "check" ? { reply } : { reportFail: reply }) });
+			assert.equal(result.code, 1, result.log);
+			assert.equal(result.stderr, `Ownsync dashboard ${phase} failed: ${reason}.\n`);
+			assert.deepEqual(result.events, phase === "check" ? ["check"] : ["check", "current"]);
+			assert.doesNotMatch(result.stdout, /Reported Ownsync/);
+		}
+	}
+	for (const [options, reason] of [
+		[{ reply: "$(touch injected)" }, "check failed: invalid channel"],
+		[{ settings: { generation: link } }, "check failed: invalid generation"],
+		[{ reportFail: "bad-ack" }, "report failed: invalid report acknowledgement"],
+	] as const) {
+		const result = run({ ...diagnostic, ...options, releases: "1.0.0" });
+		assert.equal(result.code, 1, result.log);
+		assert.equal(result.stderr, `Ownsync dashboard ${reason}.\n`);
+	}
 });
 
 test("wait for the next eligible release and select the newest eligible signed commit", () => {
