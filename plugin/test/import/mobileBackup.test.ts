@@ -496,7 +496,8 @@ test('standalone mobile backup keeps verified when publish completes but its ren
     assert.deepEqual(await backup.read(file),content);
 });
 
-test('standalone mobile discard removes unverified and an empty container but never verified',async t=>{
+test('standalone discard preserves verified data and refuses to reuse a backup timestamp',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:1000});
     const {adapter}=await setup(t);
     const output=await mobileBackup(adapter).begin();
     const container=path.posix.dirname(output.location);
@@ -506,6 +507,9 @@ test('standalone mobile discard removes unverified and an empty container but ne
     assert.equal(await output.discard(),undefined);
     assert.equal(await adapter.exists(output.location),false);
     assert.equal(await adapter.exists(container+'/verified/kept.md'),true);
+    await assert.rejects(mobileBackup(adapter).begin(),/A backup already exists/);
+    assert.equal(await adapter.exists(container+'/verified/kept.md'),true);
+    t.mock.timers.tick(1);
     const empty=await mobileBackup(adapter).begin();
     assert.equal(await empty.discard(),undefined);
     assert.equal(await adapter.exists(path.posix.dirname(empty.location)),true);
@@ -546,6 +550,7 @@ async function copyTree(adapter:Awaited<ReturnType<typeof setup>>['adapter'],fro
 }
 
 test('an ambiguous standalone publish that left an unrelated valid backup is a failure and keeps it',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:1000});
     const {adapter,run,capture}=await setup(t);
     const old=await run('returning device',new Uint8Array([1]));
     assert.equal(old.state,'verified');
@@ -555,6 +560,7 @@ test('an ambiguous standalone publish that left an unrelated valid backup is a f
         await rename(from,from+'-moved');
         throw Error('native acknowledgement lost');
     };
+    t.mock.timers.tick(1);
     const result=await writeBackup(capture(new Uint8Array([2])),mobileBackup(adapter),'returning device');
     assert.equal(result.state,'not verified',JSON.stringify(result));
     const folders=(await adapter.list('/')).folders;
@@ -628,6 +634,7 @@ test('mobile never removes a container folder',async t=>{
 });
 
 test('the manifest is read once: a backup replaced after the comparison is not accepted',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:1000});
     const {adapter,capture}=await setup(t);
     const old=await writeBackup(capture(new Uint8Array([1])),mobileBackup(adapter),'returning device');
     assert.equal(old.state,'verified');
@@ -646,6 +653,7 @@ test('the manifest is read once: a backup replaced after the comparison is not a
         }
         return readBinary(p);
     };
+    t.mock.timers.tick(1);
     const result=await writeBackup(capture(new Uint8Array([2])),mobileBackup(adapter),'returning device');
     assert.equal(manifestReads,1,'inventory.json is read once after the ambiguous rename');
     assert.equal(result.state,'verified',JSON.stringify(result));
@@ -695,6 +703,7 @@ test('a completed rename followed by a manifest read error reports the unconfirm
 });
 
 test('an identical re-backup whose rename failed without moving removes its staging folder, or reports it',async t=>{
+    t.mock.timers.enable({apis:['Date'],now:1000});
     for(const denied of [false,true]){
         const {adapter,capture}=await setup(t);
         const first=await writeBackup(capture(content),mobileBackup(adapter),'returning device');
@@ -710,6 +719,7 @@ test('an identical re-backup whose rename failed without moving removes its stag
             await rmdir(p,recursive);
         };
         void rename;
+        t.mock.timers.tick(1);
         const result=await writeBackup(capture(content),mobileBackup(adapter),'returning device');
         if(result.state!=='verified'){
             // The copied manifest matches only if this attempt wrote identical bytes.
