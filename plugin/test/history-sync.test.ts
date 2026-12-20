@@ -100,11 +100,15 @@ generated('workspace sweep covers every individually open note',96,pick=>{
 
 generated('closed note compare and readback reject stale samples, late opens and short writes',96,async pick=>{
     const before='old'+note(pick),incoming='new'+note(pick),mode=pick(5);
-    const file={path:'A.md'} as TFile;
     const initial=mode===0?'outside'+note(pick):mode===1?incoming:before;
+    const file={path:'A.md',stat:{size:new TextEncoder().encode(initial).length,mtime:1,ctime:1}} as TFile;
     let disk=initial,writes=0;
     const workspace={rootSplit:{doc:{querySelectorAll:()=>[]}},iterateAllLeaves(){},activeEditor:null as null|{file:TFile}};
-    const vault={adapter:{stat:async()=>({type:'file'}),readBinary:async()=>new TextEncoder().encode(disk).buffer},
+    const vault={getFileByPath:(path:string)=>path===file.path?file:null,
+        adapter:{
+            stat:async()=>({type:'file',...file.stat,size:new TextEncoder().encode(disk).length}),
+            readBinary:async()=>new TextEncoder().encode(disk).buffer,
+        },
         async process(_file:TFile,change:(text:string)=>string){
             if(mode===2)workspace.activeEditor={file};
             const target=change(disk);

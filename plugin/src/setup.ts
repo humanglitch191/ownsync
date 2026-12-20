@@ -3,6 +3,7 @@
 // syncs. The setup key is only ever typed on the dashboard.
 
 import { Modal } from "obsidian";
+import { VAULT_WRITES } from "./noticeText";
 import { say } from "./notice";
 import { RecoverModal, type DevicesHost } from "./devices";
 import { paramsOfPairLink, parseVaultCode, trimHost } from "./links";
@@ -49,6 +50,7 @@ export class SetupModal extends Modal {
 		const el = this.contentEl;
 		el.empty();
 		this.titleEl.empty();
+		if (this.screen !== "done") el.createEl("p", { text: VAULT_WRITES });
 		if (this.screen === "choose") {
 			this.titleEl.setText("Set up Ownsync");
 			el.createEl("p", { cls: "ownsync-lead", text: "Sync this vault between your devices. Notes are encrypted on this device before they leave it." });

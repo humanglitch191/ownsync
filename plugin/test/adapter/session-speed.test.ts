@@ -171,7 +171,9 @@ test('saving B cannot change A’s durable state '+(reopen?'after a failed proje
         exists:async(p:string)=>files.has(p),stat:async(p:string)=>files.has(p)?{type:'file',size:files.get(p)!.text.length}:null,
         readBinary:async(p:string)=>new TextEncoder().encode(files.get(p)!.text).buffer},
         create:async(path:string,text:string)=>{
-            assert.ok(!files.has(path));const file={path,text,extension:'md'};files.set(path,file);return file;
+            assert.ok(!files.has(path));const file={path,text,extension:'md',
+                get stat(){return {ctime:1,mtime:1,size:new TextEncoder().encode(this.text).length}}};
+            files.set(path,file);return file;
         },
         process:async(file:File,fn:(text:string)=>string)=>{
             const next=fn(file.text);

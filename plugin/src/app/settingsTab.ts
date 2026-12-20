@@ -6,6 +6,7 @@ import {shortId,vaultIdOf} from '../keys';
 import {RecoverModal,removeEngineDevice,replaceRecovery} from '../devices';
 import {showPairingCode} from '../pairing';
 import {openDashboard} from '../setup';
+import { VAULT_WRITES } from "../noticeText";
 import {MAX_MARK} from '../../../server/src/wire';
 import {UNFINISHED_MOVE,OTHER_IDENTITY,openPluginUpdate,STUCK} from './main';
 import type OwnsyncPlugin from './main';
@@ -143,7 +144,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 		const { plugin } = this;
 		const showStatus = () => {
 			const problems = plugin.problems;
-			status.setDesc(`${plugin.describe(problems)}\nWorker: ${plugin.settings.host}`);
+			status.setDesc(`${plugin.describe(problems)}\nWorker: ${plugin.settings.host}\n${VAULT_WRITES}`);
 			status.controlEl.empty();
 			if (plugin.status === "update needed") status.addButton(b => b.setButtonText("Update").setCta().onClick(() => { openPluginUpdate(); }));
 			if(plugin.status==="removed")status.addButton(b=>b.setButtonText(Platform.isDesktopApp?"Save unsent notes":"Unsaved typing").onClick(()=>plugin.removedOptions()));

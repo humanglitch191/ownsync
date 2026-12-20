@@ -1,9 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import {createRequire} from 'node:module';
-import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createJiti} from 'jiti';
 import {EditorState} from '@codemirror/state';
@@ -16,41 +12,34 @@ const jiti=createJiti(import.meta.url,{alias:{obsidian:stub}});
 const {Files,inspectPath}=jiti('../../src/adapter/files.ts') as typeof import('../../src/adapter/files.ts');
 const {notePort,attachmentPort}=jiti('./ports.ts') as typeof import('./ports.ts');
 const {editNote,hasOpenNote,openNotePaths}=jiti('../../src/adapter/editor.ts') as typeof import('../../src/adapter/editor.ts');
-const {FileSystemAdapter}=jiti(stub);
+const {Platform}=jiti(stub);
 const {Transaction}=jiti('@codemirror/state') as typeof import('@codemirror/state');
-const text=new TextEncoder(), decode=(b:ArrayBuffer)=>new TextDecoder().decode(b);
-const file={path:'p'} as TFile;
-function phone(){
+const text=new TextEncoder(), decode=(b:ArrayBuffer)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(b);
+const file={path:'p',stat:{size:3,mtime:1,ctime:1}} as TFile;
+function phone(indexed=file){
+    Platform.isMobileApp=true;
     let bytes:ArrayBuffer|undefined=text.encode('old').buffer;
     const writes:string[]=[];
     const adapter={
-        stat:async (_p:string)=>bytes?{type:'file'}:null,
+        stat:async (_p:string)=>bytes?{type:'file',size:bytes.byteLength,ctime:1,mtime:1}:null,
         readBinary:async (_p:string)=>{if(!bytes)throw Error('missing');return bytes.slice(0)},
         writeBinary:async (_p:string,b:ArrayBuffer)=>{writes.push('write');bytes=b.slice(0)}
     };
     const workspace={rootSplit:{doc:{querySelectorAll:()=>[]}},activeEditor:null as {file:TFile}|null,getLeavesOfType:()=>[],iterateAllLeaves:(_visit:(leaf:unknown)=>void)=>{}};
-    const vault={adapter,async process(f:TFile,cb:(s:string)=>string){
+    const vault={adapter,getFileByPath:(path:string):TFile|null=>path===indexed.path?indexed:null,async process(f:TFile,cb:(s:string)=>string){
         const value=cb(decode(await adapter.readBinary(f.path)));
         await adapter.writeBinary(f.path,text.encode(value).buffer);return value;
     }};
     const app={workspace,vault} as unknown as App;
     return {app,adapter,vault,workspace,writes,files:new Files(app),set:(b?:ArrayBuffer)=>{bytes=b}};
 }
-function desktop(p:ReturnType<typeof phone>,t:import('node:test').TestContext){
-    Object.assign(globalThis, {window: {require: createRequire(import.meta.url)}});
-    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ownsync-compare-'));
-    fs.writeFileSync(path.join(dir,file.path),'outside');
-    Object.setPrototypeOf(p.adapter,FileSystemAdapter.prototype);
-    Object.assign(p.adapter,{getBasePath:()=>dir});
-    t.after(()=>fs.rmSync(dir,{recursive:true}));
-}
 test('phone installs a closed note and a binary through the public adapter and verifies both',async()=>{
     const p=phone();let reads=0;const read=p.adapter.readBinary;
     p.adapter.readBinary=async path=>{reads++;return read(path)};
     assert.equal((await p.files.note(file,'old','Ω')).kind,'installed');
-    assert.equal(reads,2);
+    assert.equal(reads,3);
     assert.equal((await p.files.attachment(file,text.encode('Ω'),Uint8Array.of(255,0))).kind,'installed');
-    assert.equal(reads,4);assert.deepEqual(new Uint8Array(await read(file.path)),Uint8Array.of(255,0));
+    assert.equal(reads,5);assert.deepEqual(new Uint8Array(await read(file.path)),Uint8Array.of(255,0));
 });
 test('pre-write mismatch returns changed without a file write',async()=>{
     const p=phone();
@@ -58,8 +47,8 @@ test('pre-write mismatch returns changed without a file write',async()=>{
     assert.equal((await p.files.attachment(file,text.encode('stale'),text.encode('incoming'))).kind,'changed');
     assert.deepEqual(p.writes,[]);
 });
-test('an active embedded editor with no Markdown leaf bars the closed-note write',async t=>{
-    const p=phone();desktop(p,t);p.set(text.encode('outside').buffer);p.workspace.activeEditor={file};
+test('an active embedded editor with no Markdown leaf bars the closed-note write',async()=>{
+    const p=phone();p.set(text.encode('outside').buffer);p.workspace.activeEditor={file};
     assert.equal((await p.files.note(file,'outside','incoming')).kind,'blocked');
     assert.deepEqual(p.writes,[]);
 });
@@ -100,30 +89,77 @@ test('failed note write and read-back failure keep the core intent pending',asyn
     p.set(text.encode('old').buffer);p.adapter.writeBinary=async()=>p.set(text.encode('partial').buffer);
     assert.equal((await p.files.attachment(file,text.encode('old'),text.encode('new'))).kind,'unfinished');
 });
-test('desktop descriptor must match the regular file checked by lstat',async t=>{
-    Object.assign(globalThis, {window: {require: createRequire(import.meta.url)}});
-    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ownsync-handle-'));
-    try{
-        for(const n of ['p','other'])fs.writeFileSync(path.join(dir,n),'old');
-        const p=phone();Object.setPrototypeOf(p.adapter,FileSystemAdapter.prototype);
-        Object.assign(p.adapter,{getBasePath:()=>dir});
-        const open=fs.promises.open.bind(fs.promises);
-        // Substitute a different regular file at open, with the expected content.
-        // Supply adjacent inode numbers that alias if converted to Number.
-        const ino=BigInt(2**54),inspect=fs.lstatSync.bind(fs);
-        t.mock.method(fs,'lstatSync',(name:string,options:{bigint:boolean})=>{
-            const stat=inspect(name,options);return Object.assign(stat,{ino:options?.bigint?ino:Number(ino)});
+for(const kind of ['note','attachment']){
+    const install=(p:ReturnType<typeof phone>,target=file)=>kind==='note'?p.files.note(target,'old','new'):
+        p.files.attachment(target,text.encode('old'),text.encode('new'));
+    for(const change of ['rename','replace','remove','mtime','ctime','size','missing','folder','cached stat']){
+        test(kind+' refuses '+change+' during preflight even with the same bytes',async()=>{
+            const target={...file,stat:{...file.stat}} as TFile;
+            const p=phone(target),read=p.adapter.readBinary,stat=p.adapter.stat;
+            p.adapter.readBinary=async path=>{
+                const bytes=await read(path);
+                if(change==='rename')target.path='moved';
+                else if(change==='replace')p.vault.getFileByPath=()=>({...target} as TFile);
+                else if(change==='remove')p.vault.getFileByPath=()=>null;
+                else if(change==='cached stat')target.stat.mtime++;
+                else if(change==='missing')p.set(undefined);
+                else p.adapter.stat=async name=>({...(await stat(name))!,[change==='folder'?'type':change]:change==='folder'?'folder':9});
+                return bytes;
+            };
+            assert.equal((await install(p,target)).kind,'changed');
+            assert.deepEqual(p.writes,[]);
         });
-        t.mock.method(fs.promises,'open',async (_p:string,flags:number)=>{
-            const handle=await open(path.join(dir,'other'),flags),stat=handle.stat.bind(handle);
-            t.mock.method(handle,'stat',async (options:{bigint:boolean})=>
-                Object.assign(await stat(options),{ino:options?.bigint?ino+BigInt(1):Number(ino+BigInt(1))}));
-            return handle;
-        });
-        const r=await p.files.attachment(file,text.encode('old'),text.encode('new'));
-        assert.equal(fs.readFileSync(path.join(dir,'other'),'utf8'),'old');assert.equal(r.kind,'blocked');
-    }finally{t.mock.restoreAll();fs.rmSync(dir,{recursive:true})}
-});
+    }
+    test(kind+' never creates a missing target or adopts a same-path replacement',async()=>{
+        const p=phone();
+        p.set(undefined);
+        assert.equal((await install(p)).kind,'blocked');
+        p.set(text.encode('old').buffer);
+        p.vault.getFileByPath=()=>({...file} as TFile);
+        assert.equal((await install(p)).kind,'changed');
+        assert.deepEqual(p.writes,[]);
+    });
+    test(kind+' cannot settle if the file was replaced during a successful read-back',async()=>{
+        const p=phone(),read=p.adapter.readBinary;
+        p.adapter.readBinary=async path=>{
+            const bytes=await read(path);
+            if(p.writes.length)p.vault.getFileByPath=()=>({...file} as TFile);
+            return bytes;
+        };
+        assert.equal((await install(p)).kind,'unfinished');
+        assert.deepEqual(p.writes,['write']);
+    });
+    test(kind+' can update a nested file while its own write changes the cached stat',async()=>{
+        const target={...file,path:'a/b/p',stat:{...file.stat}} as TFile;
+        const p=phone(target),stat=p.adapter.stat,write=p.adapter.writeBinary;
+        p.adapter.stat=async path=>path==='a'||path==='a/b'?{type:'folder',size:0,ctime:1,mtime:1}:stat(path);
+        p.adapter.writeBinary=async(path,bytes)=>{
+            target.stat.mtime++;
+            await write(path,bytes);
+        };
+        assert.equal((await install(p,target)).kind,'installed');
+        assert.deepEqual(p.writes,['write']);
+        assert.deepEqual(await p.files.read(target.path),text.encode('new'));
+    });
+    test(kind+' refuses a truncated read even when its prefix equals the expected sample',async()=>{
+        const p=phone();
+        p.set(text.encode('old with more text').buffer);
+        p.adapter.readBinary=async()=>text.encode('old').buffer;
+        assert.equal((await install(p)).kind,'changed');
+        assert.deepEqual(p.writes,[]);
+    });
+    test(kind+' refuses invalid paths and non-folder parents before reading',async()=>{
+        for(const path of ['../p','a//p','/p','a\\p','a:p','a\0p','a/./p','parent/p']){
+            const target={...file,path} as TFile,p=phone(target);
+            let reads=0;
+            p.adapter.readBinary=async()=>{reads++;return text.encode('old').buffer};
+            assert.equal((await install(p,target)).kind,'blocked');
+            await assert.rejects(p.files.read(path));
+            assert.equal(reads,0);
+            assert.deepEqual(p.writes,[]);
+        }
+    });
+}
 function cm(value:string){
     const view={state:EditorState.create({doc:value}),dispatch(spec:Parameters<EditorState['update']>[0]){
         view.state=view.state.update(spec).state;
@@ -140,13 +176,13 @@ test('a late state change returns changed on the first attempt',async()=>{
     const r=await editNote(()=>{if(++reads===2)view.dispatch({changes:{from:3,insert:'!'}});return view},'Mon','Fri');
     assert.equal(r.kind,'changed');assert.equal(reads,2);assert.equal(view.state.doc.toString(),'Mon!');
 });
-test('only the core retains the revision-bearing versions of one clash',async t=>{
+test('only the core retains the revision-bearing versions of one clash',async()=>{
     const p=phone(),sample={value:'old',generation:0,diskGeneration:0};
     type Version=Header&{payload:string};
     const base={item:'i',incarnation:'v',rev:2,op:'remote',path:'p',deleted:false,payload:'incoming'} as Version;
     const q={sample:{...sample},base,target:'incoming',diskBase:'old',installed:false};
     const state:State<Version,string>={base,pins:[],writer:'test',intent:q};
-    desktop(p,t);const duplicate:string[]=[];
+    const duplicate:string[]=[];
     const host={sample:()=>({...sample}),alternatePath:()=>file.path,keepBoth:async()=>{duplicate.push('extra')}};
     const port=notePort<Version>(p.app,file,host);
     const item=new Item<Version,string>('local',{read:()=>state,transaction:fn=>fn(state)},{
@@ -158,31 +194,50 @@ test('only the core retains the revision-bearing versions of one clash',async t=
     item.dispatch();item.dispatch();
     assert.deepEqual(state.pins.map(b=>[b.rev,b.payload]),[[2,'incoming'],[2,'outside']]);assert.deepEqual(duplicate,[]);assert.equal(verified.kind,'changed');
 });
-test('desktop can install through a checked handle when O_NOFOLLOW is unavailable',async t=>{
-    const p=phone();desktop(p,t);
-    const dir=(p.adapter as unknown as {getBasePath():string}).getBasePath();
-    p.adapter.readBinary=async name=>Uint8Array.from(fs.readFileSync(path.join(dir,name))).buffer;
-    const nodeModule=require('node:module'),load=nodeModule._load;
-    let usingFallback=false;
-    const filesystem={...fs,constants:{...fs.constants,O_NOFOLLOW:undefined}};
-    t.mock.method(nodeModule,'_load',function(this:unknown,name:string,...args:unknown[]){
-        if(name==='node:fs'){usingFallback=true;return filesystem}
-        return load.call(this,name,...args);
-    });
-    const result=await p.files.attachment(file,text.encode('outside'),text.encode('new'));
-    assert.equal(result.kind,'installed');assert.equal(usingFallback,true);
-    assert.equal(fs.readFileSync(path.join(dir,file.path),'utf8'),'new');
-});
-test('a stale desktop callback and a failing last-moment read both leave the note alone',async t=>{
-    const p=phone();desktop(p,t);
-    assert.equal((await p.files.note(file,'old','remote')).kind,'changed');
-    p.set(text.encode('outside').buffer);
-    const read=fs.readFileSync.bind(fs);
-    t.mock.method(fs,'readFileSync',(name:string,...args:[])=>{
-        if(path.basename(name)==='p')throw Error('fixture read failure');return read(name,...args);
-    });
-    assert.equal((await p.files.note(file,'outside','remote')).kind,'blocked');
+test('a failed preflight leaves the file alone',async()=>{
+    const p=phone();
+    p.adapter.readBinary=async()=>{throw Error('cannot read')};
+    assert.equal((await p.files.note(file,'old','remote')).kind,'blocked');
+    assert.equal((await p.files.attachment(file,text.encode('old'),text.encode('new'))).kind,'blocked');
     assert.deepEqual(p.writes,[]);
+});
+test('a note must agree with both raw bytes and the process callback',async()=>{
+    for(const change of ['text','cached stat','replace','rename','remove']){
+        const target={...file,stat:{...file.stat}} as TFile;
+        const p=phone(target),process=p.vault.process;
+        p.vault.process=async(f,cb)=>{
+            if(change==='text')p.set(text.encode('outside').buffer);
+            if(change==='cached stat')target.stat.mtime++;
+            if(change==='replace')p.vault.getFileByPath=()=>({...target} as TFile);
+            if(change==='rename')target.path='moved';
+            if(change==='remove')p.vault.getFileByPath=()=>null;
+            return process(f,cb);
+        };
+        assert.equal((await p.files.note(target,'old','new')).kind,'changed');
+        assert.deepEqual(p.writes,[]);
+    }
+});
+test('note checks preserve BOM, CRLF and non-BMP text and refuse lossy conversions',async()=>{
+    const p=phone(),old='\uFEFFold\r\n',next='\uFEFFé 🪶\r\n';
+    p.set(text.encode(old).buffer);
+    assert.equal((await p.files.note(file,'old\r\n',next)).kind,'changed');
+    const process=p.vault.process;
+    p.vault.process=async(f,cb)=>process(f,value=>cb(value.slice(1)));
+    assert.equal((await p.files.note(file,old,next)).kind,'changed');
+    p.vault.process=process;
+    assert.equal((await p.files.note(file,old,'\ud800')).kind,'blocked');
+    assert.deepEqual(p.writes,[]);
+    assert.equal((await p.files.note(file,old,next)).kind,'installed');
+    assert.deepEqual(new Uint8Array(await p.adapter.readBinary(file.path)),text.encode(next));
+    p.set(Uint8Array.of(0xff).buffer);
+    assert.equal((await p.files.note(file,'\uFFFD',next)).kind,'blocked');
+    assert.deepEqual(p.writes,['write']);
+});
+test('a writer that strips the BOM leaves the note unfinished',async()=>{
+    const p=phone(),write=p.adapter.writeBinary;
+    p.adapter.writeBinary=(path,bytes)=>write(path,bytes.slice(3));
+    assert.equal((await p.files.note(file,'old','\uFEFFnew')).kind,'unfinished');
+    assert.deepEqual(p.writes,['write']);
 });
 test('an edit of two disjoint words uses remote spans outside local history',async()=>{
     const before='Mon at ten in Paris',after='Tue at ten in Rome';
@@ -214,47 +269,22 @@ test('a late mounted editor in a pop-out frame is checked again inside process',
     assert.equal((await p.files.note(file,'old','new')).kind,'installed');
 });
 
-for(const ino of [BigInt(0),BigInt(-1),BigInt('0xffffffffffffffff')]){
-    test('unusable file number '+ino+' blocks with a displayable reason and leaves the handle alone',async t=>{
-        const p=phone();desktop(p,t);
-        const inspect=fs.lstatSync.bind(fs),open=fs.promises.open.bind(fs.promises);
-        t.mock.method(fs,'lstatSync',(name:string,options:{bigint:boolean})=>Object.assign(inspect(name,options),{ino}));
-        t.mock.method(fs.promises,'open',async(...args:Parameters<typeof open>)=>{
-            const fd=await open(...args),stat=fd.stat.bind(fd);
-            t.mock.method(fd,'stat',async()=>Object.assign(await stat({bigint:true}),{ino}));return fd;
-        });
-        const r=await p.files.attachment(file,text.encode('outside'),text.encode('new'));
-        assert.deepEqual(r,{kind:'blocked',reason:'This drive does not supply a usable file number'});
-        assert.equal(fs.readFileSync(path.join((p.adapter as unknown as {getBasePath():string}).getBasePath(),file.path),'utf8'),'outside');
-    });
-}
-
-for(const ino of [BigInt(0),BigInt(-1),BigInt('0xffffffffffffffff')]){
-    test('Windows file number '+ino+' uses the checked path write',async t=>{
-        const p=phone();desktop(p,t);
-        const platform=jiti(stub).Platform;
-        const prior=platform.isWin;platform.isWin=true;t.after(()=>{platform.isWin=prior});
-        const inspect=fs.lstatSync.bind(fs);
-        t.mock.method(fs,'lstatSync',(name:string,options:{bigint:boolean})=>
-            Object.assign(inspect(name,options),{ino}));
-        t.mock.method(fs.promises,'open',()=>assert.fail('opened an unidentifiable handle'));
-        const base=(p.adapter as unknown as {getBasePath():string}).getBasePath();
-        fs.writeFileSync(path.join(base,file.path),'old');
-        let reads=0;
-        p.adapter.readBinary=async name=>{reads++;return Uint8Array.from(fs.readFileSync(path.join(base,name))).buffer};
-        p.adapter.writeBinary=async(name,data)=>{p.writes.push('write');fs.writeFileSync(path.join(base,name),new Uint8Array(data))};
-        const old=text.encode('old'),next=text.encode('new');
-        assert.equal((await p.files.attachment(file,next,old)).kind,'installed');
-        assert.equal((await p.files.attachment(file,next,next)).kind,'changed');
-        assert.deepEqual(p.writes,[]);
-        assert.equal((await p.files.attachment(file,old,next)).kind,'installed');
-        assert.equal(reads,4);
-        assert.equal(fs.readFileSync(path.join(base,file.path),'utf8'),'new');
-        assert.equal((await p.files.attachment(file,next,old)).kind,'installed');
-        p.adapter.writeBinary=async()=>{};
-        assert.equal((await p.files.attachment(file,old,next)).kind,'unfinished');
-    });
-}
+test('desktop changes only the requested binary slice and catches silent write failure',async()=>{
+    const p=phone(),bytes=Uint8Array.of(9,255,0,7),next=bytes.subarray(1,3);
+    Platform.isMobileApp=false;
+    assert.equal((await p.files.attachment(file,text.encode('old'),next)).kind,'installed');
+    assert.deepEqual(new Uint8Array(await p.adapter.readBinary(file.path)),next);
+    assert.deepEqual(p.writes,['write']);
+    p.adapter.writeBinary=async()=>{};
+    assert.equal((await p.files.attachment(file,next,text.encode('new'))).kind,'unfinished');
+});
+test('desktop failure at the mobile chunk threshold does not mask a delete',async()=>{
+    const p=phone();
+    Platform.isMobileApp=false;
+    p.adapter.writeBinary=async()=>{p.set(undefined);throw Error('failure')};
+    assert.equal((await p.files.attachment(file,text.encode('old'),new Uint8Array(5*1024*1024))).kind,'unfinished');
+    assert.equal(await inspectPath(p.app.vault.adapter,file.path),'missing');
+});
 
 test('only deferred Markdown placeholders allow a file install',async()=>{
     const p=phone();
@@ -294,29 +324,15 @@ test('an Android FILE_NOTCREATED message alone leaves the reason unknown',async(
 });
 
 for(const platform of ['phone','desktop']){
-    test(platform+' acknowledges an already-installed note without publishing it',async t=>{
-        const p=phone(),wanted=platform==='desktop'?'outside':'old';
-        if(platform==='desktop'){desktop(p,t);p.set(text.encode(wanted).buffer)}
-        for(const expected of [wanted,'older sample']){
-            assert.equal((await p.files.note(file,expected,wanted)).kind,'installed');
-            assert.deepEqual(p.writes,[]);
+    test(platform+' acknowledges identical bytes without a note or attachment write',async()=>{
+        const p=phone(),old=text.encode('old');
+        Platform.isMobileApp=platform==='phone';
+        p.vault.process=async()=>assert.fail('unneeded process');
+        for(const expected of ['old','older sample']){
+            assert.equal((await p.files.note(file,expected,'old')).kind,'installed');
+            assert.equal((await p.files.attachment(file,text.encode(expected),old)).kind,'installed');
         }
-    });
-    test(platform+' acknowledges identical attachment bytes without writing, truncating or flushing',async t=>{
-        const p=phone(),wanted=text.encode(platform==='desktop'?'outside':'old');
-        if(platform==='desktop'){
-            desktop(p,t);
-            const open=fs.promises.open.bind(fs.promises);
-            t.mock.method(fs.promises,'open',async(name:string,flags:number)=>{
-                const fd=await open(name,flags);
-                for(const method of ['write','truncate','sync'] as const)t.mock.method(fd,method,()=>assert.fail(method));
-                return fd;
-            });
-        }
-        for(const expected of [wanted,text.encode('older sample')]){
-            assert.equal((await p.files.attachment(file,expected,wanted)).kind,'installed');
-            assert.deepEqual(p.writes,[]);
-        }
+        assert.deepEqual(p.writes,[]);
     });
 }
 for(const size of [5*1024*1024-1,5*1024*1024]){
@@ -341,11 +357,11 @@ test('a native rejection that left the path present does not hide a subsequent d
     assert.equal((await p.files.attachment(file,text.encode('old'),new Uint8Array(5*1024*1024))).kind,'unfinished');
     p.set(undefined);assert.equal(await inspectPath(p.app.vault.adapter,file.path),'missing');
 });
-test('the desktop reread can confirm the wanted bytes even when the callback saw older text',async t=>{
-    const p=phone();desktop(p,t);
-    p.vault.process=async(_f,cb)=>cb('older callback text');
+test('a stale callback cannot override a different outside save observed in preflight',async()=>{
+    const p=phone();
+    p.vault.process=async(_f,cb)=>cb('old');
     p.set(text.encode('outside').buffer);
-    assert.equal((await p.files.note(file,'old','outside')).kind,'installed');
+    assert.equal((await p.files.note(file,'old','remote')).kind,'changed');
     assert.deepEqual(p.writes,[]);
 });
 test('an older read completing after another writer failed cannot clear its missing-file mark',async()=>{

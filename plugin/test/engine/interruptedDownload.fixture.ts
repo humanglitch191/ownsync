@@ -3,7 +3,7 @@ import '../sim.ts';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {createJiti} from 'jiti';
-import type {App} from 'obsidian';
+import type {App,FileStats} from 'obsidian';
 import type {VaultKeys} from '../../src/keys';
 import type {TypingStore} from '../../src/adapter/typingCopy';
 import type {Opened,Value} from '../../src/engine/client/seal';
@@ -22,23 +22,33 @@ export const downloaded='First download',edited=downloaded+'\nEdited outside Obs
 export function device(){
     const name=crypto.randomUUID();
     const keys={vaultId:new Uint8Array(16),epoch:0,keyFor:()=>new Uint8Array(32),state:{}} as unknown as VaultKeys;
-    type File={path:string;extension:string;text:string};
+    type File={path:string;name:string;basename:string;extension:string;text:string;stat:FileStats};
+    const encoder=new TextEncoder();
+    let timestamp=Date.now();
+    function makeFile(text:string):File{
+        const time=++timestamp;
+        return {path,name:path,basename:'Journal',extension:'md',text,stat:{ctime:time,mtime:time,size:encoder.encode(text).byteLength}};
+    }
+    function updateFile(f:File,text:string){
+        f.text=text;
+        f.stat={...f.stat,mtime:++timestamp,size:encoder.encode(text).byteLength};
+    }
     let file:File|undefined,db:InstanceType<typeof ClientDatabase>,sends=0,writes=0;
     let session:InstanceType<typeof VaultSession>;
     const issues:unknown[]=[];
     const vault={configDir:'.obsidian',getFileByPath:(p:string)=>p===path?file:null,
-        adapter:{exists:async(p:string)=>p===path&&!!file,stat:async(p:string)=>p===path&&file?{type:'file',size:file.text.length}:null,
-            readBinary:async()=>new TextEncoder().encode(file!.text).buffer},
+        adapter:{exists:async(p:string)=>p===path&&!!file,stat:async(p:string)=>p===path&&file?{type:'file',...file.stat}:null,
+            readBinary:async()=>encoder.encode(file!.text).buffer},
         create:async(p:string,text:string)=>{
             assert.equal(p,path);assert.equal(file,undefined);
-            return file={path,extension:'md',text};
+            return file=makeFile(text);
         },
-        process:async(f:File,change:(text:string)=>string)=>{f.text=change(f.text);writes++}};
+        process:async(f:File,change:(text:string)=>string)=>{updateFile(f,change(f.text));writes++}};
     const app={vault,workspace:{rootSplit:{doc:{querySelectorAll:()=>[]}},iterateAllLeaves(){},getLeavesOfType:()=>[]}} as unknown as App;
     async function boot(outside?:string|null){
         await db?.close();
         if(outside===null)file=undefined;
-        else if(outside!==undefined)file!.text=outside;
+        else if(outside!==undefined)updateFile(file!,outside);
         db=new ClientDatabase(name);
         session=new VaultSession(app,'',keys,db,{} as TypingStore,'phone',new OpenBudget(100000),{
             problem:(_,e)=>issues.push(e),status(){},notice:async()=>{},durability(e){if(e)issues.push(e)},deviceName:()=>'phone'});
@@ -64,7 +74,7 @@ export function device(){
     }
     async function unsent(mine:string,configure?:(row:State<Opened,Value>)=>void){
         const client=await boot();
-        file={path,extension:'md',text:downloaded};
+        file=makeFile(downloaded);
         const base={...client['initial'](item,inc,'note'),rev:1,op:'3'.repeat(32),deleted:false,path,content:downloaded};
         const row:State<Opened,Value>={base,pins:[],writer:'4'.repeat(32),dirty:true,mine};
         configure?.(row);

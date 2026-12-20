@@ -1,4 +1,4 @@
-import {FileSystemAdapter,Platform,type App,type DataAdapter,type TFile} from 'obsidian';
+import {Platform,type App,type DataAdapter,type FileStats,type TFile} from 'obsidian';
 import type {Adapter,Header,Projection,Sample} from '../engine/item.ts';
 import {hasOpenNote} from './editor.ts';
 
@@ -8,32 +8,28 @@ const equal=(a:Uint8Array,b:Uint8Array)=>a.length===b.length&&a.every((v,i)=>v==
 const blocked=(reason:string):Install=>({kind:'blocked',reason});
 
 export function failed(error:unknown,writing:boolean):Install {
-    if((error as NodeJS.ErrnoException|null)?.code==='ENOSPC')
+    if((error as {code?:string}|null)?.code==='ENOSPC')
         return {kind:'no-room',reopen:true,reason:'no room for this file on this device'};
     return writing?{kind:'unfinished',reopen:true,reason:String(error)}:blocked(String(error));
 }
-const usable=(ino:bigint)=>ino!==BigInt(0)&&BigInt.asIntN(64,ino)!==BigInt(-1);
 
-function desktopFile(adapter:FileSystemAdapter,path:string){
-    if(!Platform.isDesktopApp)throw Error('Desktop file access unavailable');
-    const fs=window.require('node:fs') as typeof import('node:fs');
-    const nodePath=window.require('node:path') as typeof import('node:path');
-    const parts=path.split('/');
-    let full=adapter.getBasePath();
-    for(const [i,part] of parts.entries()){
-        if(!part||part==='.'||part==='..'||/[\\:\0]/.test(part))throw Error('Invalid vault path');
-        full=nodePath.join(full,part);
-        const stat=fs.lstatSync(full,{bigint:true});
-        if(i===parts.length-1&&stat.isFile())return {fs,full,stat,adapter};
-        if(!stat.isDirectory())throw Error('Link or special file');
-    }
-    throw Error('Expected regular file');
-}
+const changed=Error('File changed during verification');
+const sameStat=(a:FileStats,b:FileStats)=>a.size===b.size&&a.ctime===b.ctime&&a.mtime===b.mtime;
+
+// Public stat can follow links. Only ordinary vault folders are supported.
 async function regular(adapter:DataAdapter,path:string){
-    // Mobile stat can follow a link planted over USB.
-    return adapter instanceof FileSystemAdapter?!!desktopFile(adapter,path):(await adapter.stat(path))?.type==='file';
+    const parts=path.split('/');
+    if(parts.some(part=>!part||part==='.'||part==='..'||/[\\:\0]/.test(part)))throw Error('Invalid vault path');
+    let prefix='';
+    for(const part of parts.slice(0,-1)){
+        prefix=prefix?prefix+'/'+part:part;
+        if((await adapter.stat(prefix))?.type!=='folder')throw Error('Unverified folder');
+    }
+    const stat=await adapter.stat(path);
+    if(stat?.type!=='file')throw Error('Unverified file');
+    return stat;
 }
-const decode=(data:ArrayBuffer|Uint8Array)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
+const decode=(data:Uint8Array)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
 
 // Native chunked writes can unlink their target on error. Marks live only in this vault session.
 const phoneWrites=new WeakMap<DataAdapter,Map<string,{writing:boolean}>>();
@@ -51,102 +47,98 @@ export async function inspectPath(adapter:DataAdapter,path:string):Promise<'pres
 export class Files {
     constructor(private app:App){}
     async read(path:string){
-        if(!await regular(this.app.vault.adapter,path))throw Error('Unverified file');
-        return new Uint8Array(await this.app.vault.adapter.readBinary(path));
+        const a=this.app.vault.adapter;
+        await regular(a,path);
+        return new Uint8Array(await a.readBinary(path));
     }
+
+    // The vault index tracks Obsidian renames and replacements. It cannot lock
+    // a pathname against simultaneous writes made outside Obsidian.
+    private guard(file:TFile){
+        const {vault}=this.app,path=file.path,cached={...file.stat};
+        const check=(beforeWrite:boolean)=>{
+            if(file.path!==path||vault.getFileByPath(path)!==file||
+                (beforeWrite&&!sameStat(cached,file.stat)))throw changed;
+        };
+        const read=async(beforeWrite:boolean)=>{
+            check(beforeWrite);
+            const before={...await regular(vault.adapter,path)};
+            check(beforeWrite);
+            const bytes=new Uint8Array(await vault.adapter.readBinary(path));
+            check(beforeWrite);
+            const after=await vault.adapter.stat(path);
+            check(beforeWrite);
+            if(after?.type!=='file'||!sameStat(before,after)||bytes.length!==after.size)throw changed;
+            return bytes;
+        };
+        return {check,read};
+    }
+
     async note(file:TFile,expected:string,incoming:string):Promise<Install>{
-        const path=file.path,{vault}=this.app,a=vault.adapter,changed=Error('Sample changed'),already=Error('Already installed');
+        const path=file.path,{vault}=this.app;
         let writing=false;
         try{
-            if(hasOpenNote(this.app,path)||!await regular(a,path))return blocked('Open or unverified note');
+            if(hasOpenNote(this.app,path))return blocked('Open or unverified note');
+            if(/[\uD800-\uDFFF]/u.test(incoming))return blocked('Invalid Unicode in note');
+            const guard=this.guard(file);
+            const disk=decode(await guard.read(true));
+            guard.check(true);
+            if(hasOpenNote(this.app,path))throw changed;
+            if(disk===incoming)return {kind:'installed'};
+            if(disk!==expected)throw changed;
             await vault.process(file,actual=>{
-                if(file.path!==path||hasOpenNote(this.app,path))throw changed;
-                if(a instanceof FileSystemAdapter){
-                    const {fs,full}=desktopFile(a,path);
-                    const disk=decode(fs.readFileSync(full));
-                    if(disk===incoming)throw already;
-                    if(disk!==actual)throw changed;
-                }
-                if(actual===incoming)throw already;
-                if(actual!==expected)throw changed;
+                guard.check(true);
+                if(hasOpenNote(this.app,path)||actual!==disk)throw changed;
                 writing=true;
                 return incoming;
-            }).catch(e=>{if(e!==already)throw e});
-            if(file.path!==path||!await regular(a,path))throw Error('Verification path changed');
-            if(decode(await a.readBinary(path))!==incoming){
-                if(!writing)throw changed;
-                throw Error('Published note differs on read-back');
-            }
+            });
+            if(decode(await guard.read(false))!==incoming)throw Error('Published note differs on read-back');
+            guard.check(false);
             return {kind:'installed'};
         }catch(e){
-            return e===changed?{kind:'changed'}:failed(e,writing);
+            return e===changed&&!writing?{kind:'changed'}:failed(e,writing);
         }
     }
+
     async attachment(file:TFile,expected:Uint8Array,incoming:Uint8Array):Promise<Install>{
         const path=file.path,a=this.app.vault.adapter;
         let writing=false;
         try{
-            const desktop=a instanceof FileSystemAdapter?desktopFile(a,path):undefined;
-            if(desktop&&!(Platform.isWin&&!usable(desktop.stat.ino))){
-                const {fs,full,stat}=desktop;
-                const flags=fs.constants.O_RDWR|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0);
-                const fd=await fs.promises.open(full,flags);
-                try{
-                    const opened=await fd.stat({bigint:true});
-                    if(!usable(stat.ino)||!usable(opened.ino))return blocked('This drive does not supply a usable file number');
-                    if(!opened.isFile()||opened.ino!==stat.ino||opened.dev!==stat.dev)return blocked('File identity changed');
-                    const actual=await fd.readFile();
-                    if(file.path!==path)return {kind:'changed'};
-                    if(equal(actual,incoming)){
-                        const current=desktopFile(desktop.adapter,path).stat;
-                        return {kind:current.dev===opened.dev&&current.ino===opened.ino?'installed':'changed'};
-                    }
-                    if(!equal(actual,expected))return {kind:'changed'};
-                    writing=true;
-                    let offset=0;
-                    while(offset<incoming.length){
-                        const {bytesWritten}=await fd.write(incoming,offset,incoming.length-offset,offset);
-                        if(!bytesWritten)throw Error('Short write');
-                        offset+=bytesWritten;
-                    }
-                    await fd.truncate(incoming.length);
-                    await fd.sync();
-                }finally{await fd.close()}
-            }else{
-                if((await a.stat(path))?.type!=='file')return blocked('Unverified attachment');
-                const prior=phoneWrites.get(a)?.get(path);
-                if(prior?.writing)return blocked('Attachment write in progress');
-                const actual=new Uint8Array(await a.readBinary(path));
-                let marks=phoneWrites.get(a);
-                if(file.path!==path||marks?.get(path)!==prior)return {kind:'changed'};
-                marks?.delete(path); // A complete read observed the file present again.
-                if(equal(actual,incoming))return {kind:'installed'};
-                if(!equal(actual,expected))return {kind:'changed'};
-                if(desktop)desktopFile(desktop.adapter,path);
-                const bytes=incoming.buffer instanceof ArrayBuffer&&incoming.byteOffset===0&&incoming.byteLength===incoming.buffer.byteLength
-                    ?incoming.buffer:Uint8Array.from(incoming).buffer;
-                if(!desktop&&bytes.byteLength>=5*1024*1024){
-                    if(!marks)phoneWrites.set(a,marks=new Map<string,{writing:boolean}>());
-                    const mark={writing:true};
-                    marks.set(path,mark);
-                    writing=true;
-                    try{await a.writeBinary(path,bytes)}
-                    catch(e){
-                        mark.writing=false;
-                        // Retain uncertain absence on a stat error. The host can inspect again.
-                        await inspectPath(a,path).catch(()=>{});
-                        throw e;
-                    }
-                    marks.delete(path);
-                }else{
-                    writing=true;
-                    await a.writeBinary(path,bytes);
+            const prior=phoneWrites.get(a)?.get(path);
+            if(prior?.writing)return blocked('Attachment write in progress');
+            const guard=this.guard(file);
+            const actual=await guard.read(true);
+            guard.check(true);
+            let marks=phoneWrites.get(a);
+            if(marks?.get(path)!==prior)throw changed;
+            marks?.delete(path); // A complete read observed the file present again.
+            if(equal(actual,incoming))return {kind:'installed'};
+            if(!equal(actual,expected))throw changed;
+            const bytes=incoming.buffer instanceof ArrayBuffer&&incoming.byteOffset===0&&incoming.byteLength===incoming.buffer.byteLength
+                ?incoming.buffer:Uint8Array.from(incoming).buffer;
+            if(Platform.isMobileApp&&bytes.byteLength>=5*1024*1024){
+                if(!marks)phoneWrites.set(a,marks=new Map<string,{writing:boolean}>());
+                const mark={writing:true};
+                marks.set(path,mark);
+                writing=true;
+                try{await a.writeBinary(path,bytes)}
+                catch(e){
+                    mark.writing=false;
+                    // Retain uncertain absence on a stat error. The host can inspect again.
+                    await inspectPath(a,path).catch(()=>{});
+                    throw e;
                 }
+                marks.delete(path);
+            }else{
+                writing=true;
+                await a.writeBinary(path,bytes);
             }
-            if(file.path!==path||!await regular(a,path))throw Error('Verification path changed');
-            if(!equal(new Uint8Array(await a.readBinary(path)),incoming))throw Error('Published bytes differ on read-back');
+            if(!equal(await guard.read(false),incoming))throw Error('Published bytes differ on read-back');
+            guard.check(false);
             return {kind:'installed'};
-        }catch(e){return failed(e,writing)}
+        }catch(e){
+            return e===changed&&!writing?{kind:'changed'}:failed(e,writing);
+        }
     }
 }
 

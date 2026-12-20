@@ -422,10 +422,14 @@ property('Avatars · 26e606f c80dd93 1ba6459 · pop-out moves retarget header an
 property('Atomic · cd95d3e 09be184 · recheck both path and text inside the atomic update',async pick=>{
     const original='[[Original]] '+text(pick),incoming='[[Incoming]] '+text(pick);
     for(const change of ['none','rename','outside','reopen']){
-        const file={path:'A.md'} as TFile;
+        const file={path:'A.md',stat:{size:new TextEncoder().encode(original).length,mtime:1,ctime:1}} as TFile;
         let disk=original,writes=0;
         const workspace={rootSplit:{doc:{querySelectorAll:()=>[]}},iterateAllLeaves(){},activeEditor:null as null|{file:TFile}};
-        const vault={adapter:{stat:async()=>({type:'file'}),readBinary:async()=>new TextEncoder().encode(disk).buffer},
+        const vault={getFileByPath:(path:string)=>path===file.path?file:null,
+            adapter:{
+                stat:async()=>({type:'file',...file.stat,size:new TextEncoder().encode(disk).length}),
+                readBinary:async()=>new TextEncoder().encode(disk).buffer,
+            },
             async process(current:TFile,update:(actual:string)=>string){
                 assert.equal(current,file);
                 if(change==='rename')file.path='Moved.md';
