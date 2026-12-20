@@ -44,6 +44,11 @@ function setup() {
 	return { plugin, flow, label: () => label };
 }
 
+const localStorage = (values = new Map<string, unknown>()) => ({
+	loadLocalStorage: (key: string) => values.get(key),
+	saveLocalStorage: (key: string, value: unknown) => { values.set(key, value); },
+});
+
 test("blocked opens paint before a session, and checking coalesces without scanning an open panel", t => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -95,7 +100,7 @@ test("names replies distinguish an older compatible Worker, an unknown version a
 	const target = { host: "https://worker.example", vaultId: "0123456789abcdef0123456789abcdef" };
 	Object.assign(plugin.settings, target);
 	Object.assign(plugin, {
-		app: { vault: { getName: () => "Notes" }, secretStorage: { setSecret() {} } },
+		app: { vault: { getName: () => "Notes" }, secretStorage: { setSecret() {} }, ...localStorage() },
 		manifest: { version: "0.3.0" },
 	});
 	const transport = { status: "synced" };
@@ -140,7 +145,7 @@ test("an upgrade session rediscovers the Worker on reconnect and discards stale 
 	const target = { host: "https://worker.example", vaultId: "0123456789abcdef0123456789abcdef" };
 	Object.assign(plugin.settings, target);
 	Object.assign(plugin, {
-		app: { vault: { getName: () => "Notes" }, secretStorage: { setSecret() {} } },
+		app: { vault: { getName: () => "Notes" }, secretStorage: { setSecret() {} }, ...localStorage() },
 		manifest: { version: "0.3.0" },
 	});
 	const transport = { status: "synced" };
@@ -205,4 +210,195 @@ test("an upgrade session rediscovers the Worker on reconnect and discards stale 
 	await stale;
 	assert.equal(flow.summary.worker, "Worker 0.3.1");
 	assert.deepEqual(versions, ["0.2.17", undefined, "0.3.0", undefined, "0.3.1"]);
+});
+
+test("Worker notice classes are independent, and a restart announces only observed installation", async t => {
+	const obsidian = jiti(stub) as typeof import("obsidian");
+	type Fragment = { copy: string[]; actions: { label: string; click: () => void }[] };
+	const notices: { message: string | Fragment; duration: number; visible: boolean }[] = [];
+	t.mock.method(obsidian, "Notice", function (message: string | Fragment, duration: number) {
+		const notice = { message, duration, visible: true };
+		notices.push(notice);
+		return {
+			containerEl: { get isConnected() { return notice.visible; } },
+			hide() { notice.visible = false; },
+			setMessage(next: Fragment) { notice.message = next; },
+		};
+	});
+	function fragment(build: (fragment: DocumentFragment) => void) {
+		const message: Fragment = { copy: [], actions: [] };
+		build({
+			createDiv(options: { text?: string }) {
+				if (options.text) message.copy.push(options.text);
+				return {
+					createEl(_tag: string, { text }: { text: string }) {
+						return { addEventListener: (_event: string, click: () => void) => message.actions.push({ label: text, click }) };
+					},
+				};
+			},
+		} as unknown as DocumentFragment);
+		return message;
+	}
+	Object.defineProperty(globalThis, "createFragment", { configurable: true, value: fragment });
+	t.after(() => Reflect.deleteProperty(globalThis, "createFragment"));
+	const opened: string[] = [];
+	Object.defineProperty(globalThis, "window", { configurable: true, value: { open: (url: string) => opened.push(url) } });
+	t.after(() => Reflect.deleteProperty(globalThis, "window"));
+
+	const target = { host: "https://worker.example", vaultId: "0123456789abcdef0123456789abcdef" };
+	const stored = localStorage();
+	const load = (version = "0.3.0", connection = target) => {
+		const { plugin, flow } = setup();
+		Object.assign(plugin.settings, connection);
+		Object.assign(plugin, {
+			app: { vault: { getName: () => "Notes" }, ...stored },
+			manifest: { version },
+		});
+		const keys = {
+			vaultId: new Uint8Array(16), me: { id: new Uint8Array(16) }, state: {},
+			token: async () => new Uint8Array(32), removeEventListener() {},
+		};
+		plugin.session = {
+			target: connection, keys, transport: { status: "synced" }, rememberWorkerVersion() {}, stop: async () => {},
+		} as unknown as NonNullable<typeof plugin.session>;
+		plugin.status = "synced";
+		return { plugin, flow };
+	};
+	const now = Date.now();
+	let worker = "0.2.17";
+	let phase = "waiting";
+	let latest = "0.3.1";
+	const requests = t.mock.method(obsidian, "requestUrl", async () => ({
+		status: 200, json: { worker, latest, updateStatus: {
+			channel: "stable", phase, target: latest, reportedAt: now,
+			...(phase === "waiting" ? { eligibleAt: now + 86_400_000 } : {}),
+		} },
+	}));
+	const first = load();
+	await first.plugin.reportNames();
+	assert.equal(notices.length, 1);
+	assert.equal(first.flow.summary.updates?.[1]?.action, "Update sooner");
+	assert.match(first.flow.summary.worker!, /0\.2\.17/);
+	const routine = notices[0]!.message as Fragment;
+	assert.deepEqual(routine.actions.map(a => a.label), ["Update plugin", "Release notes", "Dismiss", "Update sooner", "Release notes", "Dismiss"]);
+	routine.actions[0]!.click();
+	routine.actions[3]!.click();
+	routine.actions[4]!.click();
+	assert.deepEqual(opened, [
+		"obsidian://show-plugin?id=ownsync",
+		"https://worker.example/#updates",
+		"https://github.com/humanglitch191/ownsync/releases/tag/0.3.1",
+	]);
+	await first.plugin.refreshNames();
+	assert.equal(notices.length, 1);
+	routine.actions[5]!.click();
+	assert.deepEqual((notices[notices.length - 1]!.message as Fragment).actions.map(a => a.label), ["Update plugin", "Release notes", "Dismiss"]);
+
+	phase = "manual";
+	await first.plugin.refreshNames();
+	assert.match((notices[notices.length - 1]!.message as Fragment).copy[1]!, /manual update/);
+	(notices[notices.length - 1]!.message as Fragment).actions[5]!.click();
+	phase = "failed";
+	await first.plugin.refreshNames();
+	assert.match((notices[notices.length - 1]!.message as Fragment).copy[1]!, /failed/);
+	phase = "current";
+	await first.plugin.refreshNames();
+	assert.equal(first.flow.summary.updates?.[1]?.title, "Waiting for Cloudflare deployment");
+	assert.equal(notices.some(n => n.duration > 0), false);
+	first.plugin.onunload();
+	assert.equal(notices.some(n => n.visible), false);
+
+	worker = latest;
+	const restarted = load(latest);
+	await restarted.plugin.reportNames();
+	await restarted.plugin.refreshNames();
+	assert.equal(restarted.flow.summary.updates?.[0]?.title, "Worker updated to 0.3.1");
+	assert.deepEqual(notices.filter(n => n.duration > 0).map(n => n.message), ["Worker updated to 0.3.1."]);
+	restarted.plugin.onunload();
+	assert.equal(notices.some(n => n.visible), false);
+
+	await load(latest, { ...target, host: "https://other.example" }).plugin.reportNames();
+	assert.equal(notices.filter(n => n.duration > 0).length, 1, "first observation on another host is quiet");
+	assert.equal(requests.mock.callCount(), 8);
+
+	latest = "0.3.2";
+	const required = load("0.3.1");
+	required.plugin["setStatus"]("update needed");
+	(notices[notices.length - 1]!.message as Fragment).actions[1]!.click();
+	const later = load("0.3.2");
+	later.plugin["setStatus"]("update needed");
+	assert.match((notices[notices.length - 1]!.message as Fragment).copy[0]!, /resume syncing/);
+	later.plugin.onunload();
+
+	phase = "waiting";
+	const unavailable = load("0.3.1", { ...target, host: "https://storage-unavailable.example" });
+	const failStorage = () => { throw Error("Local storage unavailable"); };
+	Object.assign(unavailable.plugin.app, { loadLocalStorage: failStorage, saveLocalStorage: failStorage });
+	await unavailable.plugin.reportNames();
+	const both = notices[notices.length - 1]!.message as Fragment;
+	assert.equal(both.copy.length, 2);
+	both.actions[5]!.click();
+	const remaining = notices[notices.length - 1]!;
+	assert.match((remaining.message as Fragment).copy[0]!, /Ownsync plugin/);
+	assert.equal((remaining.message as Fragment).copy.length, 1);
+	await unavailable.plugin.refreshNames();
+	assert.equal(notices[notices.length - 1], remaining, "dismissal lasts for the session even when storage throws");
+	unavailable.plugin.onunload();
+});
+
+test("hourly names polling requires a visible synced session and stops after unload", async t => {
+	const { plugin } = setup();
+	const now = 10 * 60 * 60 * 1000;
+	t.mock.timers.enable({ apis: ["Date"], now });
+	const document = { hidden: true };
+	Object.defineProperty(globalThis, "activeDocument", { configurable: true, value: document });
+	t.after(() => Reflect.deleteProperty(globalThis, "activeDocument"));
+	const names = t.mock.method(plugin, "reportNames", async () => {});
+	plugin.session = {} as NonNullable<typeof plugin.session>;
+	plugin.status = "synced";
+	plugin["pollNames"]();
+	document.hidden = false;
+	plugin.status = "offline";
+	plugin["pollNames"]();
+	assert.equal(names.mock.callCount(), 0);
+	plugin.status = "synced";
+	plugin["namesAt"] = now;
+	plugin["pollNames"]();
+	t.mock.timers.tick(60 * 60 * 1000 - 1);
+	plugin["pollNames"]();
+	assert.equal(names.mock.callCount(), 0);
+	t.mock.timers.tick(1);
+	plugin["pollNames"]();
+	plugin["pollNames"]();
+	assert.equal(names.mock.callCount(), 1);
+	plugin.session = null;
+	plugin.onunload();
+	plugin.session = {} as NonNullable<typeof plugin.session>;
+	t.mock.timers.tick(60 * 60 * 1000);
+	plugin["pollNames"]();
+	assert.equal(names.mock.callCount(), 1);
+});
+
+test("Worker reports have a strict shape and go stale only after three hours", () => {
+	const { parseUpdateReport, releaseNotes, workerUpdate } = jiti("../src/ui/updates.ts") as typeof import("../src/ui/updates");
+	const reportedAt = 1_000_000;
+	const waiting = { channel: "conservative", phase: "waiting", target: "0.3.1", reportedAt, eligibleAt: reportedAt + 259_200_000 };
+	const report = parseUpdateReport(waiting);
+	assert.ok(report);
+	assert.equal(workerUpdate("0.2.17", "0.3.1", report, false, reportedAt + 10_800_000)?.title, "Worker 0.3.1 is waiting");
+	assert.equal(workerUpdate("0.2.17", "0.3.1", report, false, reportedAt + 10_800_001)?.title, "Worker 0.3.1 update status is stale");
+	for (const invalid of [
+		{ ...waiting, channel: "nightly" },
+		{ ...waiting, target: "https://example.org/0.3.1" },
+		{ ...waiting, target: undefined },
+		{ ...waiting, eligibleAt: undefined },
+		{ ...waiting, reportedAt: "yesterday" },
+		{ ...waiting, phase: "failed" },
+	]) assert.equal(parseUpdateReport(invalid), undefined);
+	assert.equal(releaseNotes("0.3.1#other"), undefined);
+	const fallback = workerUpdate("0.2.17", "0.3.1", undefined, false);
+	assert.equal(fallback?.title, "Worker 0.3.1 is available");
+	assert.equal(fallback?.action, "Open dashboard");
+	assert.doesNotMatch(fallback?.detail ?? "", /day|scheduled|installed/);
+	assert.equal(workerUpdate(undefined, "0.3.1", undefined, false), undefined);
 });

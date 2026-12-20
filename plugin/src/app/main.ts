@@ -1,6 +1,6 @@
 import {type App, Modal, Notice, Platform, Plugin, TFile, apiVersion, requestUrl, requireApiVersion, setIcon} from 'obsidian';
 import {type Extension} from '@codemirror/state';
-import {WORKER_AUTO_UPDATE} from '../noticeText';
+import {NAMES_INTERVAL,newerRelease,parseUpdateReport,pluginUpdate,releaseNotes,releaseVersion,reportStale,workerUpdate,type UpdateView} from '../ui/updates';
 import {say} from '../notice';
 import {type VaultSettings,carryOver,cleanName,deviceNames,followedSettings,vaultSettings} from '../ui/memberSettings';
 import {hex,unhex} from '../../../protocol/ownsync';
@@ -81,7 +81,7 @@ const STATUS_TEXT: Partial<Record<State, string>> = {
 
 type Session = VaultSession & { keys:VaultKeys; target:VaultTarget; transport:{readonly status:Status;offer():void;connect():void;disconnect():void} };
 type LocalUpgrade = {active:boolean; ready:boolean; progress?:UpgradeProgress; paint?:number};
-type NamesReply = { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown };
+type NamesReply = { latest?: unknown; worker?: unknown; names?: unknown; settings?: unknown; left?: unknown; updateNeeded?: unknown; unidentifiedUpdateAt?: unknown; removedDevice?: unknown; updateStatus?: unknown };
 const unsafeExportName = new RegExp(String.raw`[<>:"|?*\\${String.fromCharCode(0)}-${String.fromCharCode(31)}]`, "g");
 
 export function sanitizeExportName(name: string): string {
@@ -90,7 +90,7 @@ export function sanitizeExportName(name: string): string {
 
 export default class OwnsyncPlugin extends Plugin {
 	// Only the creating device may send the owner code. Paired devices must never create a vault.
-	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false, skipUpdate: "" };
+	settings = { host: "", vaultId: "", deviceName: "", createdHere: "", maxFileMB: 20, attachments: true, backUpHistoryToWorker: true, snapshots: false, welcomed: false };
 	session: Session | null = null;
 	private transitions = Promise.resolve();
 	private setupAttempt?: symbol;
@@ -113,7 +113,7 @@ export default class OwnsyncPlugin extends Plugin {
 
 	private unidentifiedUpdate(at: unknown) {
 		if (typeof at !== "number" || !Number.isSafeInteger(at) || !Number.isFinite(new Date(at).getTime())) return;
-		if (at <= Number(this.app.loadLocalStorage(this.updateDismissalKey) ?? 0) || at <= (this.unidentifiedUpdateAt ?? 0)) return;
+		if (at <= Number(this.loadUpdateStorage(this.updateDismissalKey) ?? 0) || at <= (this.unidentifiedUpdateAt ?? 0)) return;
 		this.unidentifiedUpdateAt = at;
 		this.setStatus(this.status);
 	}
@@ -159,6 +159,8 @@ export default class OwnsyncPlugin extends Plugin {
             open:target=>this.openList(target),
             retryNow:async()=>{if(this.session)this.session.client.connect();else await this.restart()},
             showDetails:()=>this.showDiagnostics(),
+            updateAction:kind=>this.openUpdate(kind),
+            releaseNotes:version=>this.openReleaseNotes(version),
             fetch:async id=>{await this.session?.client.retryItem(id);return 'done'}
         },s=>say(s),Platform.isPhone);
         this.flow.mountBar(this.addStatusBarItem(),show);
@@ -170,8 +172,9 @@ export default class OwnsyncPlugin extends Plugin {
         this.registerEvent(this.app.workspace.on('file-open',()=>this.banners?.layout()));
         this.registerDomEvent(window,'online',()=>{void this.retryLeaveReports()});
         this.registerDomEvent(activeDocument,'visibilitychange',()=>{
-            if(!activeDocument.hidden){void this.reportNames().catch(()=>{});this.snapshotDue()}
+            if(!activeDocument.hidden){void this.reportNames().catch(()=>{});this.snapshotDue();this.refreshUpdateAge()}
         });
+        this.registerInterval(window.setInterval(() => this.pollNames(), 60_000));
         this.addCommand({id:'show-note-history',name:'Show note history',callback:()=>this.openHistory()});
         this.addCommand({id:'recently-deleted-notes',name:'Recently deleted notes',callback:()=>this.openDeleted()});
         this.addCommand({id:'vault-snapshots',name:'Vault snapshots',callback:()=>this.openSnapshotsModal()});
@@ -314,6 +317,30 @@ export default class OwnsyncPlugin extends Plugin {
 	private namesRead?: { json: string };
 	private namesReconnect = false;
 	private workerReport?: string;
+	private updateReport?: ReturnType<typeof parseUpdateReport>;
+	private observedWorker?: string;
+	private runningWorker?: string;
+	private latestRelease?: string;
+	private workerUpdated = false;
+	private updateStale = false;
+	private namesPollAt = 0;
+
+	private pollNames() {
+		if (this.lifetime.signal.aborted || activeDocument.hidden || this.status !== "synced" || !this.session) return;
+		this.refreshUpdateAge();
+		const now = Date.now();
+		if (now - Math.max(this.namesAt, this.namesPollAt) < NAMES_INTERVAL) return;
+		this.namesPollAt = now;
+		void this.reportNames().catch(() => {});
+	}
+
+	private refreshUpdateAge() {
+		const stale = reportStale(this.updateReport);
+		if (stale === this.updateStale) return;
+		this.updateStale = stale;
+		this.refreshStatus();
+		this.offerUpdates();
+	}
 
 	/** The vault's settings, from the Worker's last names reply; undefined from an older Worker (or before it answers). */
 	private vaultSettings: VaultSettings | undefined;
@@ -330,7 +357,7 @@ export default class OwnsyncPlugin extends Plugin {
 		const settings = this.status==="synced" ? carryOver(this.settings) : undefined;
 		const removedDevice = keys.state.dashboardRemovals?.[0];
 		const json = JSON.stringify({ device: shortId(keys.me.id), name: this.deviceName, vault: this.app.vault.getName(), settings, removedDevice });
-		if (json === this.sentNames && Date.now() - this.namesAt < 60 * 60 * 1000) return; // and hourly, for `scoped`
+		if (json === this.sentNames && Date.now() - this.namesAt < NAMES_INTERVAL) return;
 		if (this.namesRead?.json === json) return;
 		const read = this.namesRead = { json };
 		const currentRead = () => this.namesRead === read && current();
@@ -359,9 +386,14 @@ export default class OwnsyncPlugin extends Plugin {
 		this.namesAt = Date.now();
 		this.vaultSettings = vaultSettings(reply.settings);this.snapshotDue();
 		const worker = typeof reply.worker === "string" && /^\d+\.\d+\.\d+$/.test(reply.worker) ? reply.worker : undefined;
+		this.runningWorker = releaseVersion(worker);
+		const installed = this.runningWorker && this.observeWorker(this.runningWorker);
+		this.latestRelease = releaseVersion(reply.latest);
+		this.updateReport = parseUpdateReport(reply.updateStatus);
+		this.updateStale = reportStale(this.updateReport);
 		const description = `Worker ${worker}${this.localUpgrade?.progress ? "" : " (last known)"}`;
 		this.workerReport = !worker ? "Sync server version unknown."
-			: worker === "0.2.17" ? `${description} supports standard vault sync. Use the Worker dashboard to update to 0.3.0.`
+			: worker === "0.2.17" ? `${description} supports standard vault sync. Open the Worker dashboard for update options.`
 			: description;
 		session.rememberWorkerVersion(worker);
 		const names = deviceNames(reply.names);
@@ -378,7 +410,7 @@ export default class OwnsyncPlugin extends Plugin {
 			for (const id of this.refusedDevices) if (!refused.has(id)) this.deviceUpdateNeeded(id, false);
 			for (const id of refused) this.deviceUpdateNeeded(id, true);
 		}
-		this.offerUpdate(reply);
+		this.offerUpdates(installed);
 	}
 
 	/** Names the devices gave themselves, by short ID, as the Worker last reported them (unverified, like "paired by"). */
@@ -407,28 +439,111 @@ export default class OwnsyncPlugin extends Plugin {
 		return JSON.stringify([[...this.deviceNames], [...this.leftDevices]]) !== before;
 	}
 
-	/**
-	 * One notice per new release. Obsidian doesn't let a plugin update itself, so the notice points to where Obsidian
-	 * does it (or, when only the Worker is behind, to the dashboard). An older Worker sends no versions: nothing shows.
-	 */
-	private offerUpdate({ latest, worker }: { latest?: unknown; worker?: unknown }): void {
-		const behind = (v: unknown) => typeof latest === "string" && /^\d+\.\d+\.\d+$/.test(latest) && typeof v === "string" && latest.localeCompare(v, undefined, { numeric: true }) > 0;
-		const plugin = behind(this.manifest.version);
-		if ((!plugin && !behind(worker)) || latest === this.settings.skipUpdate) return;
-		const notice = new Notice(createFragment((f) => {
-			f.createDiv({ text: plugin ? `Ownsync ${latest} is out.` : `Ownsync ${latest as string} is out. ${WORKER_AUTO_UPDATE}` });
-			const row = f.createDiv({ cls: "ownsync-notice-actions" });
-			row.createEl("button", { text: plugin ? "Update" : "Open dashboard", cls: "mod-cta" }).addEventListener("click", () => {
-				if (plugin) openPluginUpdate();
-				else openDashboard(this);
-				notice.hide();
-			});
-			row.createEl("button", { text: "Not now" }).addEventListener("click", () => {
-				this.settings.skipUpdate = latest as string;
-				void this.saveData(this.settings);
-				notice.hide();
-			});
-		}), 0);
+	private updateNotice?: { notice: Notice; keys: string[]; content: string };
+	private updateSuccess?: Notice;
+	private shownUpdates = new Set<string>();
+
+	private loadUpdateStorage(key: string): unknown {
+		try { return this.app.loadLocalStorage?.(key); }
+		catch { return undefined; }
+	}
+
+	private saveUpdateStorage(key: string, value: string | number | boolean): void {
+		try { this.app.saveLocalStorage?.(key, value); }
+		catch { /* Update history and dismissals are optional. */ }
+	}
+
+	private observeWorker(running: string): string | undefined {
+		const key = "ownsync-observed-worker:" + JSON.stringify(this.vaultTarget());
+		const observed = this.observedWorker ?? releaseVersion(this.loadUpdateStorage(key));
+		const advanced = newerRelease(running, observed);
+		this.workerUpdated = advanced || (this.workerUpdated && running === observed);
+		// Keep the highest observed version so a rollback and recovery cannot repeat a success notice.
+		this.observedWorker = !observed || advanced ? running : observed;
+		if (this.observedWorker !== observed) this.saveUpdateStorage(key, running);
+		return advanced ? running : undefined;
+	}
+
+	private openUpdate(kind: UpdateView["kind"]) {
+		if (kind === "plugin") openPluginUpdate();
+		else openDashboard(this, "updates");
+	}
+
+	private openReleaseNotes(version: string) {
+		const url = releaseNotes(version);
+		if (url) window.open(url);
+	}
+
+	private updateViews(): UpdateView[] {
+		const plugin = pluginUpdate(this.latestRelease, this.manifest?.version, this.status === "update needed");
+		const worker = workerUpdate(this.runningWorker, this.latestRelease, this.updateReport, this.workerUpdated);
+		return [plugin, worker].filter((view): view is UpdateView => !!view);
+	}
+
+	private hideUpdateNotice() {
+		this.updateNotice?.notice.hide();
+		this.updateNotice = undefined;
+	}
+
+	private offerUpdates(installed?: string, dismissed?: string) {
+		const scope = JSON.stringify(this.vaultTarget());
+		const previous = this.updateNotice;
+		const rows = this.updateViews().flatMap(view => {
+			if (!view.notice) return [];
+			const version = view.notice === "required"
+				? JSON.stringify([this.manifest?.version, view.version])
+				: view.version ?? this.runningWorker;
+			const key = `ownsync-dismissed-release:${scope}:${view.kind}:${view.notice}:${version ?? "unknown"}`;
+			if (key === dismissed || this.loadUpdateStorage(key) === true) return [];
+			const stillVisible = previous?.keys.includes(key) && previous.notice.containerEl?.isConnected;
+			if (!stillVisible && this.shownUpdates.has(key)) return [];
+			return [{ view, key }];
+		});
+		const keys = rows.map(row => row.key);
+		const sameKeys = previous && JSON.stringify(keys) === JSON.stringify(previous.keys);
+		const success = installed ? `Worker updated to ${installed}.` : undefined;
+		const content = JSON.stringify([success, rows]);
+		if (sameKeys && previous.content === content) return;
+		if (!rows.length) {
+			this.hideUpdateNotice();
+			if (success) {
+				this.updateSuccess?.hide();
+				this.updateSuccess = new Notice(success, 4000);
+			}
+			return;
+		}
+		this.updateSuccess?.hide();
+		this.updateSuccess = undefined;
+		const fragment = createFragment(f => {
+			if (success) f.createDiv({ text: success });
+			for (const { view, key } of rows) {
+				f.createDiv({ text: `${view.title}. ${view.detail}` });
+				const actions = f.createDiv({ cls: "ownsync-notice-actions" });
+				actions.createEl("button", { text: view.action, cls: "mod-cta" }).addEventListener("click", () => {
+					this.openUpdate(view.kind);
+					if (rows.length === 1) this.hideUpdateNotice();
+				});
+				if (view.version) {
+					const release = view.version;
+					actions.createEl("button", { text: "Release notes" }).addEventListener("click", () => this.openReleaseNotes(release));
+				}
+				actions.createEl("button", { text: "Dismiss" }).addEventListener("click", () => {
+					this.saveUpdateStorage(key, true);
+					this.offerUpdates(undefined, key);
+				});
+			}
+		});
+		if (sameKeys) {
+			previous.notice.setMessage(fragment);
+			previous.content = content;
+			return;
+		}
+		this.hideUpdateNotice();
+		for (const key of keys) {
+			this.shownUpdates.add(key);
+			if (this.shownUpdates.size > 32) this.shownUpdates.delete(this.shownUpdates.values().next().value!);
+		}
+		this.updateNotice = { notice: new Notice(fragment, 0), keys, content };
 	}
 
 	/** A note's web link, for anyone who syncs this vault. */
@@ -458,7 +573,7 @@ export default class OwnsyncPlugin extends Plugin {
 	}
 
 	onunload(): void {
-		this.lifetime.abort();this.panel?.close();this.localHistory?.close();this.setup?.close();
+		this.lifetime.abort();this.hideUpdateNotice();this.updateSuccess?.hide();this.panel?.close();this.localHistory?.close();this.setup?.close();
 		const stopped = this.stopSession();
 		void Promise.all([this.transitions, stopped]).catch(error => console.error("Ownsync could not finish shutting down", error));
 	}
@@ -483,6 +598,13 @@ export default class OwnsyncPlugin extends Plugin {
 		this.namesRead = undefined;
 		this.namesReconnect = false;
 		this.workerReport = undefined;
+		this.runningWorker = this.observedWorker = this.latestRelease = undefined;
+		this.updateReport = undefined;
+		this.workerUpdated = this.updateStale = false;
+		this.namesAt = this.namesPollAt = 0;
+		this.hideUpdateNotice();
+		this.updateSuccess?.hide();
+		this.updateSuccess = undefined;
 		this.session = session;
 		this.snapshotSchedule = undefined;
 		session?.keys.addEventListener("membership", this.refreshSettingsDefinitions);
@@ -717,6 +839,7 @@ export default class OwnsyncPlugin extends Plugin {
             : this.workerReport ?? 'Sync server version unknown.');
         const state:SyncStatusState={connection,
             startupFailed:this.startupFailed,upgrade:this.localUpgrade?.progress,upgradeStarting:this.upgradeStarting,worker:worker ?? undefined,
+            updates:this.updateViews(),
             localSaveFailed:!!this.warning,waiting:[],missingFiles:0,unsavedOffers:0,oldDevices:[...this.refusedDevices].map(name=>({name,lastSeenLabel:''})),
             devices:(keys?.state.head?.members??[]).map(m=>({id:hex(m.id),here:true,name:hex(m.id)===hex(keys!.me.id)?this.deviceName+' (this device)':this.deviceNames.get(shortId(m.id))||'Device '+shortId(m.id)}))};
         if(!running||!read){this.flow.update(state);return}
@@ -1119,13 +1242,7 @@ export default class OwnsyncPlugin extends Plugin {
 		if(changed)this.banners?.refresh();
 		if(status==='synced' && changed){this.app.secretStorage.setSecret("ownsync-owner-code","");void this.reportNames().catch(()=>{})}
         if (!changed) return; // problems call this again in the same state: tell once per change
-		if (status === "update needed") {
-			const notice = new Notice(createFragment(f => {
-				f.createDiv({text: "Update needed. Update Ownsync on this device to resume syncing."});
-				f.createDiv({cls: "ownsync-notice-actions"}).createEl("button", {text: "Update", cls: "mod-cta"})
-					.addEventListener("click", () => { openPluginUpdate(); notice.hide(); });
-			}), 0);
-		}
+		if (status === "update needed" || this.updateNotice) this.offerUpdates();
 		if(status==="removed")void this.removedOptions();
 		if (status === "unauthorized") say("Ownsync: the Worker rejected this vault's key. Pair this device again from one that syncs.", 15000);
 		if (status === "needs owner code") say("Ownsync: the Worker refused this vault's code: it was already used or has expired. Use Settings → Ownsync → Leave this vault, then connect again with a new code from your Worker's dashboard.", 15000);
@@ -1154,7 +1271,7 @@ export default class OwnsyncPlugin extends Plugin {
 	clearProblems(): void {
 		if (!this.problems.length) return;
 		if (this.unidentifiedUpdateAt !== undefined) {
-			this.app.saveLocalStorage(this.updateDismissalKey, this.unidentifiedUpdateAt);
+			this.saveUpdateStorage(this.updateDismissalKey, this.unidentifiedUpdateAt);
 			this.unidentifiedUpdateAt = undefined;
 		}
 		this.recentProblems = [];

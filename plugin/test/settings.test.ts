@@ -82,6 +82,47 @@ test("a replacement session discovers the Worker inside the names throttle", asy
 	assert.equal(requests.mock.callCount(), 4, "settings for a different vault must not use the old session");
 });
 
+test("names apply the Worker version, vault settings and device changes when update storage throws", async t => {
+	const obsidian = jiti(stub) as Pick<typeof import("obsidian"), "requestUrl">;
+	const reportedAt = Date.now();
+	t.mock.method(obsidian, "requestUrl", async () => ({
+		status: 200, json: {
+			worker: "0.2.13", settings: { snapshots: false, historyBackup: false },
+			names: { AAAAAAAA: "Phone" }, left: ["BBBBBBBB"],
+			unidentifiedUpdateAt: reportedAt, updateNeeded: ["AAAAAAAA", "BBBBBBBB"],
+		},
+	}));
+	const storageUnavailable = () => { throw Error("Local storage unavailable"); };
+	const loadLocalStorage = t.mock.fn(storageUnavailable);
+	const saveLocalStorage = t.mock.fn(storageUnavailable);
+	const plugin = new Ownsync({} as never, {} as never);
+	Object.assign(plugin, {
+		app: { vault: { getName: () => "Notes" }, loadLocalStorage, saveLocalStorage },
+		ribbonEl: { setAttribute() {} },
+		manifest: { version: "0.2.13" },
+	});
+	const target = { host: "https://worker.example", vaultId: "0123456789abcdef0123456789abcdef" };
+	Object.assign(plugin.settings, target);
+	plugin.status = "synced";
+	const rememberWorkerVersion = t.mock.fn();
+	plugin.session = {
+		target, rememberWorkerVersion,
+		keys: { vaultId: new Uint8Array(16), me: { id: new Uint8Array(16) }, state: {}, token: async () => new Uint8Array(32) },
+	} as unknown as NonNullable<Plugin["session"]>;
+
+	await plugin.reportNames();
+	assert.deepEqual(rememberWorkerVersion.mock.calls.map(call => call.arguments), [["0.2.13"]]);
+	assert.deepEqual(plugin["vaultSettings"], { snapshots: false, historyBackup: false });
+	assert.deepEqual([...plugin.deviceNames], [["AAAAAAAA", "Phone"]]);
+	assert.deepEqual([...plugin.leftDevices], ["BBBBBBBB"]);
+	assert.deepEqual([...plugin["refusedDevices"]], ["AAAAAAAA"]);
+	assert.equal(plugin["unidentifiedUpdateAt"], reportedAt);
+	assert.equal(loadLocalStorage.mock.callCount(), 2);
+	assert.equal(saveLocalStorage.mock.callCount(), 1);
+	plugin.clearProblems();
+	assert.deepEqual(plugin.problems, []);
+});
+
 function setup(actions: { hasKey?: boolean; vaultId?: string; attachments?: boolean; members?: boolean; recovery?: boolean } = {}) {
 	const me = new Uint8Array(16).fill(1), other = new Uint8Array(16).fill(2), left = new Uint8Array(16).fill(3);
 	const members = [

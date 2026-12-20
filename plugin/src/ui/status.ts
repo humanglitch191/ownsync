@@ -2,6 +2,7 @@ import { Setting, setIcon } from "obsidian";
 import { formatResult, isOfflineError, shown, type Result } from "./flow";
 import { emptyBody, FlowModal } from "./listModal";
 import type { UpgradeProgress } from "../engine/client/upgrade";
+import type { UpdateView } from "./updates";
 
 export type ConnectionState = keyof typeof CONNECTIONS;
 export type WaitingReason = keyof typeof REASONS;
@@ -34,6 +35,7 @@ export interface SyncStatusState {
 	upgrade?: UpgradeProgress;
 	upgradeStarting?: boolean;
 	worker?: string;
+	updates?: UpdateView[];
 	connection: ConnectionState;
 	resetLabel?: string;
 	waiting: WaitingItem[];
@@ -49,6 +51,8 @@ interface StatusCallbacks {
 	showDetails: () => void;
 	fetch: (id: string) => Promise<Result>;
 	onOpenPanel?: () => void;
+	updateAction?: (kind: UpdateView["kind"]) => void;
+	releaseNotes?: (version: string) => void;
 }
 
 interface WaitingRow {
@@ -75,6 +79,7 @@ interface StatusSummary {
 	devicesHere: DeviceInfo[];
 	upgrade?: { title: string; detail: string };
 	worker?: string;
+	updates?: UpdateView[];
 }
 
 const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -387,6 +392,7 @@ export function summarizeStatus(raw: unknown, isPhone = false): StatusSummary {
 			detail: `${upgrade.detail} ${s.upgrade.checked} checked · ${s.upgrade.pending} with pending work at startup · ${s.upgrade.issues} unresolved`,
 		},
 		worker: s.worker,
+		updates: s.updates,
 	};
 }
 
@@ -490,6 +496,12 @@ export class StatusModal extends FlowModal<StatusFlow> {
 			this.button(head, "Show diagnostics", () => flow.callbacks.showDetails());
 			if (summary.upgrade) new Setting(bodyEl).setName(summary.upgrade.title).setDesc(summary.upgrade.detail);
 			if (summary.worker) new Setting(bodyEl).setName("Sync server").setDesc(summary.worker);
+			for (const update of summary.updates ?? []) {
+				const row = new Setting(bodyEl).setName(update.title).setDesc(update.detail);
+				const { version, action } = update;
+				if (action) this.button(row, action, () => flow.callbacks.updateAction?.(update.kind));
+				if (version) this.button(row, "Release notes", () => flow.callbacks.releaseNotes?.(version));
+			}
 			if (summary.actionLinks.length) {
 				new Setting(bodyEl).setName("Needs your attention").setHeading();
 				for (const l of summary.actionLinks) {
