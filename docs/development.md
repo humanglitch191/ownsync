@@ -32,4 +32,6 @@ The checkpoint variant requests the [checkpoint note format](PROTOCOL.md#optiona
 
 ## Releasing
 
-`node scripts/sync-manifest.mjs 0.2.7` sets the version in `plugin/manifest.json` and `plugin/package.json`, updates `server/src/dashboard.ts`, and updates `manifest.json` and `versions.json` at the root. Commit, then sign and tag with `scripts/sign-release.sh` and push the tag: the release workflow builds the plugin and publishes `main.js`, `manifest.json` and `styles.css` with build provenance, where Obsidian's plugin browser picks them up.
+1. Run `node scripts/sync-manifest.mjs 0.3.1` with the new version and commit the generated changes. Keep public `main` on the published version. Obsidian offers whatever version it sees there, even if the downloads are missing.
+2. On the signing machine, fast-forward local `main` to the tested commit. Run `scripts/sign-release.sh 0.3.1` with the new version. Push only the signed tag to start the **Release** workflow.
+3. Wait for **Release** to succeed. Check that the release downloads for `main.js`, `manifest.json` and `styles.css` all work and that the manifest matches the tag. Then use the second command printed by the signing script to update public `main` and `release` together.

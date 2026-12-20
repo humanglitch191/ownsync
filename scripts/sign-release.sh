@@ -12,5 +12,9 @@ grep -q "\"version\": \"$v\"" plugin/manifest.json || fail "plugin/manifest.json
 grep -qx "export const VERSION = \"$v\";" server/src/dashboard.ts || fail "server/src/dashboard.ts isn't at $v."
 git -c gpg.format=ssh tag -s "$v" -m "$v"
 scripts/verify-release-tag.sh "$v" > /dev/null || { git tag -d "$v" > /dev/null; fail "Deleted tag $v: it doesn't pass the updater's check."; }
-# The release branch is what the Deploy button installs. --atomic: a rejected part publishes nothing.
-echo "Signed $v. Publish it with: git push --atomic origin main $v $v^{commit}:refs/heads/release"
+# Obsidian reads main before downloading the assets from the tagged release.
+echo "Signed $v. Start the release build with"
+echo "  git push origin refs/tags/$v"
+echo "Wait for Release to succeed and check that main.js, manifest.json and styles.css download from $v."
+echo "Then update the Obsidian catalog and the Deploy branch together with"
+echo "  git push --atomic origin $v^{commit}:refs/heads/main $v^{commit}:refs/heads/release"
