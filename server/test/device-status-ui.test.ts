@@ -85,15 +85,29 @@ test("the dashboard identifies a stopped device and explains automatic Worker up
 	assert.match(page, /add or replace .*update-ownsync.yml/);
 	assert.match(page, /Create link/);
 	assert.match(page, /Stable.*Wait 24 hours.*Immediate.*Next check.*Conservative.*Wait 72 hours/);
-	assert.match(page, /Run workflow skips the wait and still checks the signature/);
+	assert.match(page, /A manual install skips the wait and still checks the signature/);
 	assert.match(page, /Use it to approve storage changes/);
 	assert.match(render('workflowFile'), /^https:\/\/github\.com\/humanglitch191\/ownsync\/blob\/release\/server\/\.github\/workflows\/update-ownsync\.yml$/);
+});
+
+test("a created update link guides the owner through getting the first report", () => {
+	const render = dashboard();
+	const page = render('o={version:"0.3.1",repo:"example/worker",updateChannel:"stable",updateLinked:true};updatesPage()');
+	assert.match(page, /Link created\. No workflow report received yet/);
+	assert.match(page, /Confirm that .*OWNSYNC_UPDATE_LINK.*GitHub repository’s .*Actions secrets/);
+	assert.match(page, /Open workflow → Run workflow.*Check reporting only.*select Refresh/);
+	assert.match(page, /If the checkbox is missing, replace .*\.github\/workflows\/update-ownsync\.yml.*once with .*workflow from a signed release.*0\.3\.1 or later/);
+	assert.match(page, /Scheduled installs stop if the workflow can’t confirm the linked channel/);
+	assert.match(page, /A manual run can succeed with warnings even if no report is received/);
+	assert.match(page, /Replace link.*Revoke link/);
+	assert.doesNotMatch(page, /Report received just now/);
+	assert.equal(render('actionsSecrets().attributes.href'), "https://github.com/example/worker/settings/secrets/actions");
+	assert.match(render('delete o.repo;updatesPage()'), /Settings → Secrets and variables → Actions.*In GitHub Actions, open Update Ownsync → Run workflow/);
 });
 
 test("update status distinguishes repository reports from the live Worker and never infers failure from silence", () => {
 	const render = dashboard();
 	render('o={version:"0.3.0",updateChannel:"stable",updateLinked:true}');
-	assert.match(render('updateSummary()'), /Waiting for a report/);
 	const summary = (phase: string, age = 0) => render('o.updateStatus={phase:'+JSON.stringify(phase)+',target:"0.3.1",channel:"stable",reportedAt:Date.now()-'+age+',eligibleAt:Date.now()+60000};updateSummary()');
 	assert.match(summary("current"), /Waiting for Cloudflare/);
 	assert.match(summary("deploying"), /Waiting for Cloudflare/);
@@ -101,10 +115,15 @@ test("update status distinguishes repository reports from the live Worker and ne
 	assert.match(summary("manual"), /requires a Worker storage review/);
 	assert.match(summary("failed"), /reported a failure/);
 	assert.match(summary("failed",10800001), /over three hours old/);
-	assert.match(render('updatesPage()'), /Replace link.*Revoke link/);
 	summary("waiting");
-	assert.match(render('o.updateChannel="immediate";updateSummary()'), /Waiting for a report with the new schedule/);
-	assert.match(render('o.updateChannel="stable";o.version="0.3.1";updateSummary()'), /0.3.1 is running/);
+	assert.match(render('o.updateChannel="immediate";updatesPage()'), /Channel saved\. Waiting for a report for the new channel.*OWNSYNC_UPDATE_LINK/);
+	assert.match(render('delete o.updateStatus;updateStatusContent(true)'), /Channel saved\. Waiting for a report for the new channel.*OWNSYNC_UPDATE_LINK/);
+	summary("current");
+	const healthy = render('o.updateChannel="stable";o.version="0.3.1";updatesPage()');
+	assert.match(healthy, /Worker 0.3.1 is running\. No newer version was reported/);
+	assert.match(healthy, /Report received just now/);
+	assert.match(healthy, /Replace link.*Revoke link/);
+	assert.doesNotMatch(healthy, /No workflow report received|OWNSYNC_UPDATE_LINK|over three hours old|Waiting for a report for the new channel/);
 });
 
 test("the vault dashboard dismisses an unnamed refusal until a newer one arrives", () => {

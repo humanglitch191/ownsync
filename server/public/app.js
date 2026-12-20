@@ -514,22 +514,43 @@ const upstream = "https://github.com/humanglitch191/ownsync";
 const workflowFile = `${upstream}/blob/release/server/.github/workflows/update-ownsync.yml`;
 /** @param {string} href @param {string} label */
 const newTab = (href, label) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, label);
+const actionsSecrets = () => o.repo ? newTab(`https://github.com/${o.repo}/settings/secrets/actions`, "Actions secrets") : "Settings → Secrets and variables → Actions";
 
-function updateSummary() {
+function updateSummary(channelChanged = false) {
 	const r = o.updateStatus;
 	const available = o.update ? `Ownsync ${o.update} is available.` : "";
-	if (!r) return [available, o.updateLinked ? "Waiting for a report from the linked workflow." : "No schedule confirmed. Check your GitHub workflow."].filter(Boolean).join(" ");
+	if (o.updateLinked && channelChanged) return "Channel saved. Waiting for a report for the new channel.";
+	if (!r) return [available, o.updateLinked ? "Link created. No workflow report received yet." : "No schedule confirmed. Check your GitHub workflow."].filter(Boolean).join(" ");
 	if (Date.now() - r.reportedAt > 3 * 3600000) return "The last report is over three hours old. Check GitHub Actions for the latest run.";
+	if (r.channel !== o.updateChannel) return "Channel saved. Waiting for a report for the new channel.";
 	const newer = r.target && r.target.localeCompare(o.version, undefined, { numeric: true }) > 0;
 	if (r.phase === "failed") return "The updater reported a failure. Open the latest run in GitHub Actions to see what happened.";
-	if (r.channel !== o.updateChannel) return "Channel saved. Waiting for a report with the new schedule.";
 	if (!newer) return available || `Worker ${o.version} is running. No newer version was reported.`;
 	if (r.phase === "manual") return `Version ${r.target} requires a Worker storage review. Check wrangler.toml, then choose Run workflow on GitHub.`;
 	if (r.phase === "waiting") return `Version ${r.target} is eligible from ${new Date(r.eligibleAt).toLocaleString()}. A scheduled run can install it after that time.`;
 	return `Your repository has ${r.target}. Waiting for Cloudflare to deploy it. If this persists, check the build log.`;
 }
 
-function channels() {
+function updateStatusContent(channelChanged = false) {
+	const r = o.updateStatus;
+	const needsReport = o.updateLinked && (!r || r.channel !== o.updateChannel);
+	return [
+		h("p", {}, updateSummary(channelChanged)),
+		r ? h("p", { class: "quiet" }, `Report received ${ago(r.reportedAt)}.`) : null,
+		needsReport ? h("div", {},
+			h("p", {}, "Confirm that ", h("code", {}, "OWNSYNC_UPDATE_LINK"), " is set in your GitHub repository’s ", actionsSecrets(), ". ",
+				o.repo ? "Choose Open workflow → Run workflow" : "In GitHub Actions, open Update Ownsync → Run workflow",
+				", select ", h("b", {}, "Check reporting only"),
+				", and run it. When it finishes, select Refresh."),
+			h("p", {}, "If the checkbox is missing, replace ", h("code", {}, ".github/workflows/update-ownsync.yml"), " once with ",
+				newTab(workflowFile, "the workflow from a signed release"), " 0.3.1 or later."),
+			h("p", { class: "quiet" }, "Scheduled installs stop if the workflow can’t confirm the linked channel. A manual run can succeed with warnings even if no report is received.")
+		) : null,
+	];
+}
+
+/** @param {() => void} onChannelChange */
+function channels(onChannelChange) {
 	const saved = h("span", { role: "status", class: "quiet" });
 	/** @type {[Overview["updateChannel"], string, string][]} */
 	const choices = [
@@ -551,14 +572,13 @@ function channels() {
 		try {
 			const reply = await api("/api/update-channel", { channel });
 			if (reply.channel !== channel) throw Error(FAILED);
-			if (o.updateChannel !== channel) {
-				delete o.updateStatus;
-				select.ownerDocument.getElementById("update-reported")?.remove();
-			}
+			const changed = o.updateChannel !== channel;
 			o.updateChannel = reply.channel;
 			saved.textContent = "Saved for the next linked check.";
-			const summary = select.ownerDocument.getElementById("update-summary");
-			if (summary) summary.textContent = updateSummary();
+			if (changed) {
+				delete o.updateStatus;
+				onChannelChange();
+			}
 		} finally { select.disabled = false; }
 	}, "btn");
 	return h("section", { class: "card panel" }, select,
@@ -567,7 +587,6 @@ function channels() {
 }
 
 function updateLink() {
-	const flow = flowOf();
 	const box = h("div");
 	const create = async () => {
 		const { link } = await api("/api/update-link", { action: "create" });
@@ -586,8 +605,7 @@ function updateLink() {
 			}
 		}, "btn small");
 		const done = h("button", { class: "btn", onclick: () => { field.value = ""; box.replaceChildren(); void dashboard("updates"); } }, "Done");
-		const secrets = flow ? newTab(`https://github.com/${o.repo}/settings/secrets/actions`, "Actions secrets") : "Settings → Secrets and variables → Actions";
-		box.replaceChildren(h("p", {}, "Copy this private link now. Save it as a repository secret named ", h("code", {}, "OWNSYNC_UPDATE_LINK"), " in ", secrets, ". Anyone with the link can submit update reports."),
+		box.replaceChildren(h("p", {}, "Link created. Copy this private link now. Save it as a repository secret named ", h("code", {}, "OWNSYNC_UPDATE_LINK"), " in ", actionsSecrets(), ". Anyone with the link can submit update reports."),
 			h("div", { class: "row" }, field, copy.button, copied, done), copy.error);
 		copy.button.focus();
 	};
@@ -611,15 +629,17 @@ function updateLink() {
 function updatesPage() {
 	const flow = flowOf();
 	const refresh = action("Refresh", () => dashboard("updates"), "btn small");
+	const status = h("div", {}, updateStatusContent());
+	const channelOptions = channels(() => status.replaceChildren(...updateStatusContent(true).filter((child) => child !== null)));
+	const link = updateLink();
 	return [head("Your Worker", "Updates"), h("div", { class: "stack updates" },
 		h("section", { class: "card panel" },
 			h("h4", {}, `Running Ownsync ${o.version}`),
-			h("p", { id: "update-summary" }, updateSummary()),
-			o.updateStatus ? h("p", { class: "quiet", id: "update-reported" }, "Last report ", ago(o.updateStatus.reportedAt)) : null,
+			status,
 			h("div", { class: "row" }, flow ? h("a", { class: "btn small primary", href: flow }, "Open workflow") : "GitHub → Actions → Update Ownsync",
 				refresh.button, newTab(upstream + "/releases", "Release notes")), refresh.error),
-		o.updateLinked ? [channels(), updateLink()] : [updateLink(), channels()],
-		h("p", { class: "quiet" }, "Run workflow skips the wait and still checks the signature. Use it to approve storage changes. To stay on this version, disable the workflow in GitHub Actions. ", newTab(upstream + "/blob/release/docs/updating.md", "Update guide")))];
+		o.updateLinked ? [channelOptions, link] : [link, channelOptions],
+		h("p", { class: "quiet" }, "For a manual install, use Run workflow with reporting only turned off. A manual install skips the wait and still checks the signature. Use it to approve storage changes. To stay on this version, disable the workflow in GitHub Actions. ", newTab(upstream + "/blob/release/docs/updating.md", "Update guide")))];
 }
 
 const NOTICE = "ownsync-notice-0.1.1";
