@@ -30,11 +30,11 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
-	private namesAsked = false; // the Worker is asked for device names once per opening of the settings
+	private namesRequest: Promise<boolean> | null = null; // one request per opening of the settings
 
 	hide(): void {
 		this.plugin.onStatusChange = null;
-		this.namesAsked = false;
+		this.namesRequest = null;
 	}
 
 	// Both renderers consume these definitions. Indexing them has no side effects.
@@ -118,6 +118,10 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 	}
 
 	display(): void {
+		this.renderLegacy();
+	}
+
+	private renderLegacy(): void {
 		const { containerEl, plugin } = this;
 		containerEl.empty();
 		containerEl.addClass("ownsync-settings");
@@ -132,7 +136,7 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 
 	private redraw(): void {
 		if (requireApiVersion("1.13.0")) this.update();
-		else this.display();
+		else this.renderLegacy();
 	}
 
 	private renderStatus(status: Setting): () => void {
@@ -225,9 +229,12 @@ export class OwnsyncSettingTab extends PluginSettingTab {
 		const rows = [
 			this.row(legacy ? "Devices" : "", "Who paired each device, and when, is what the pairing device reported; it isn't verified. A stolen device can pair others until you remove it.", setting => {
 				if (legacy) setting.setHeading();
-				if (!keys || !head || this.namesAsked) return;
-				this.namesAsked = true;
-				void plugin.refreshNames().then(changed => { if (changed && legacy) this.display(); });
+				if (!keys || !head || this.namesRequest) return;
+				const request = this.namesRequest = plugin.refreshNames();
+				void request.then(changed => {
+					// On modern hosts the names reply already updates the definitions.
+					if (changed && legacy && this.namesRequest === request) this.renderLegacy();
+				});
 			}, hasKey, false),
 		];
 		if (keys && head) {

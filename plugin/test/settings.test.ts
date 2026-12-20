@@ -91,6 +91,7 @@ function setup(actions: { hasKey?: boolean; vaultId?: string; attachments?: bool
 	];
 	let refreshes = 0;
 	const plugin = {
+		onStatusChange: null as Plugin["onStatusChange"],
 		settings: { vaultId: actions.vaultId ?? "", maxFileMB: 20, deviceName: "Laptop", host: "https://worker.example" },
 		hasKey: () => !!actions.hasKey,
 		attachments: actions.attachments ?? true,
@@ -104,7 +105,7 @@ function setup(actions: { hasKey?: boolean; vaultId?: string; attachments?: bool
 	const tab = new OwnsyncSettingTab({} as never, plugin as unknown as Plugin);
 	const rows: Row[] = [];
 	Object.assign(tab, { containerEl: { rows, empty: () => { rows.length = 0; }, addClass() {} } });
-	return { tab, rows, refreshes: () => refreshes };
+	return { tab, rows, plugin, refreshes: () => refreshes };
 }
 
 function visible(value: boolean | (() => boolean) | undefined) {
@@ -172,23 +173,53 @@ for (const [state, options, expected] of cases) {
 	});
 }
 
-test("attachment toggle runs its handler and redraws the legacy tab", async () => {
+test("attachment toggle runs its handler and redraws the legacy tab", async t => {
 	const { tab, rows } = setup();
+	const display = t.mock.method(tab, "display");
 	tab.display();
 	const change = rows.find(row => row.name === "Sync attachments")?.change;
 	assert.ok(change);
 	await change(false);
 	assert.deepEqual(rows.map(row => row.name), [...setupRows, ...thisDevice, "Advanced"]);
+	assert.equal(display.mock.callCount(), 1);
+});
+
+test("a changed names reply redraws an open legacy tab and leaves a closed tab cleaned up", async t => {
+	const { tab, rows, plugin } = setup({ hasKey: true, members: true });
+	const replies: ((changed: boolean) => void)[] = [];
+	const refresh = t.mock.method(plugin, "refreshNames", () =>
+		new Promise<boolean>(resolve => replies.push(resolve)));
+	const display = t.mock.method(tab, "display");
+
+	tab.display();
+	assert.ok(rows.some(row => row.name === "Phone (02020202)"));
+	plugin.deviceNames.set("02020202", "Tablet");
+	replies[0]!(true);
+	await tick();
+	assert.ok(rows.some(row => row.name === "Tablet (02020202)"));
+	assert.match(rows.find(row => row.name === devices[2])?.desc ?? "", /by Tablet \(02020202\)/);
+	assert.equal(display.mock.callCount(), 1);
+	assert.equal(refresh.mock.callCount(), 1);
+
+	tab.hide();
+	tab.display();
+	tab.hide();
+	replies[1]!(true);
+	await tick();
+	assert.equal(plugin.onStatusChange, null);
+	assert.equal(refresh.mock.callCount(), 2);
 });
 
 test("attachment toggle uses update for the 1.13 declarative tab", async t => {
-	const obsidian = jiti(stub) as { requireApiVersion(version: string): boolean };
+	const obsidian = jiti(stub) as typeof import("obsidian");
 	const api = t.mock.method(obsidian, "requireApiVersion", (version: string) => version === "1.13.0");
 	const { tab, rows } = setup();
-	tab.display();
+	tab.display = () => assert.fail("the legacy renderer should not run for a declarative redraw");
+	const device = tab.getSettingDefinitions().find(item => "type" in item && item.heading === "This device");
+	assert.ok(device && "type" in device);
+	for (const row of device.items) row.render(new obsidian.Setting({ rows } as never));
 	const change = rows.find(row => row.name === "Sync attachments")?.change;
 	assert.ok(change);
-	tab.display = () => assert.fail("the legacy renderer should not run for a declarative redraw");
 	let updates = 0;
 	tab.update = () => {
 		updates++;
