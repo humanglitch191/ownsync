@@ -1,20 +1,18 @@
 name: Update Ownsync
 
-# Your copy of Ownsync's Worker, made by the Deploy to Cloudflare button. Once a day this looks for a new Ownsync
-# release and installs it, and Cloudflare redeploys your Worker from it. It installs a release only if:
-# - its tag is signed with the author's release key (below; the private half never leaves the author's laptop),
-# - it's newer than yours (never older),
-# - this updater first saw it, unchanged, 3 days ago or more. If several are newer, it installs the newest one
-#   that has waited 3 days. Pressing "Run workflow" installs the newest now, without the wait, but never without
-#   the signature. When each release was first seen is kept in refs/notes/ownsync-update, not on a branch, so
-#   keeping it doesn't redeploy your Worker.
-# A release that changes how your Worker stores data never installs on its own: the daily run fails and GitHub
-# emails you, and "Run workflow" installs it. Any check that fails installs nothing and fails the run.
+# Every hour, check for newer published stable releases signed with the author's release key.
+# Push the newest one that has waited since first observation, then Cloudflare redeploys your Worker.
+# stable waits 24 hours (default), immediate skips the wait, conservative waits 72 hours.
+# Set the OWNSYNC_UPDATE_CHANNEL repository variable or link the dashboard with the OWNSYNC_UPDATE_LINK
+# repository secret. A linked dashboard controls the channel and receives this updater's last status.
+# "Run workflow" skips the wait and allows storage changes, but still verifies releases. Automatic
+# runs fail on storage changes so GitHub can notify you. First observations live in refs/notes/ownsync-update
+# so recording them doesn't redeploy your Worker. Replace this workflow manually to update the updater.
 # To stay on your version, disable this workflow (Actions → Update Ownsync → ⋯ → Disable workflow).
 
 on:
   schedule:
-    - cron: "41 3 * * *" # daily, 03:41 UTC
+    - cron: "41 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -33,15 +31,95 @@ jobs:
       - name: Install the newest signed Ownsync release
         env:
           GH_TOKEN: ${{ github.token }}
+          OWNSYNC_UPDATE_LINK: ${{ secrets.OWNSYNC_UPDATE_LINK }}
+          OWNSYNC_UPDATE_CHANNEL: ${{ vars.OWNSYNC_UPDATE_CHANNEL }}
         run: |
+          set +x
           set -euo pipefail
+          export LC_ALL=C
           upstream=humanglitch191/ownsync
           state_ref=refs/notes/ownsync-update
-          delay=259200 # 3 days
           fail() { echo "::error::$*"; exit 1; }
           as_updater() { git -c user.name="Ownsync updater" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" "$@"; }
           with_token() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" "$@"; }
           when() { date -ud "@$1" '+%-d %B, %H:%M UTC'; }
+
+          # Split once. Neither the link nor its parts belong in command arguments, logs or git's environment.
+          link=${OWNSYNC_UPDATE_LINK:-}
+          unset OWNSYNC_UPDATE_LINK
+          update_origin='' update_token='' generation=''
+          label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+          pattern="^https://($label\.)+[a-zA-Z]{2,63}#[0-9a-f]{64}$"
+          if [ -n "$link" ]; then
+            if [[ ${#link} -le 326 && $link =~ $pattern ]]; then
+              update_origin=${link%#*}
+              update_token=${link##*#}
+            elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              echo "::warning::Invalid Ownsync update link. Continuing without status reports."
+            else
+              fail "Invalid Ownsync update link. Fix the repository secret or run manually."
+            fi
+          fi
+          unset link
+
+          # Only a validated channel and generation can reach stdout. Never log HTTP errors or response bodies.
+          post() {
+            UPDATE_ORIGIN="$update_origin" UPDATE_TOKEN="$update_token" CHECKED_GENERATION="$generation" \
+              node --input-type=module - "$@" <<'JS'
+          try {
+            const [phase, target, eligibleAt] = process.argv.slice(2);
+            const response = await fetch(process.env.UPDATE_ORIGIN + "/api/update-run", {
+              method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+              headers: { Authorization: "Bearer " + process.env.UPDATE_TOKEN, "Content-Type": "application/json" },
+              body: JSON.stringify({ phase, target, eligibleAt: eligibleAt ? Number(eligibleAt) : undefined,
+                generation: phase === "check" ? undefined : Number(process.env.CHECKED_GENERATION) }),
+            });
+            if (!response.ok) process.exit(1);
+            if (phase === "check") {
+              let body = "";
+              for await (const chunk of response.body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true }))) {
+                if (body.length + chunk.length > 4096) process.exit(1);
+                body += chunk;
+              }
+              const { channel, generation } = JSON.parse(body);
+              if (!["stable", "immediate", "conservative"].includes(channel)) process.exit(1);
+              if (!Number.isSafeInteger(generation) || generation < 0) process.exit(1);
+              process.stdout.write(channel + " " + generation);
+            } else {
+              await response.body?.cancel();
+            }
+          } catch {
+            process.exitCode = 1;
+          }
+          JS
+          }
+          finish() {
+            trap - EXIT
+            if [ -n "$generation" ]; then
+              post "$@" || echo "::warning::Couldn't report Ownsync update status."
+            fi
+          }
+          trap 'finish failed' EXIT
+
+          # Manual repair must work even if the Worker is down. Never fall back from a linked schedule.
+          channel=${OWNSYNC_UPDATE_CHANNEL:-stable}
+          if [ -n "$update_origin" ]; then
+            if checked=$(post check); then
+              read -r channel generation <<<"$checked"
+            elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              echo "::warning::Couldn't confirm dashboard settings. Continuing without status reports."
+            else
+              fail "Couldn't confirm the dashboard update channel. Nothing installed."
+            fi
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            case "$channel" in
+              stable) delay=86400 ;;
+              immediate) delay=0 ;;
+              conservative) delay=259200 ;;
+              *) fail "Invalid Ownsync update channel. Nothing installed." ;;
+            esac
+          fi
 
           # The only key Ownsync releases may be signed with.
           signers=$RUNNER_TEMP/allowed_signers
@@ -51,31 +129,34 @@ jobs:
           if grep -q PLACEHOLDER "$signers"; then fail "This updater has no release key yet, so it installs nothing."; fi
 
           # The Worker is this repository's root (or its server/ folder, if the whole project was copied).
-          dir=.; [ -f wrangler.toml ] || dir=server
+          dir=.
+          if [ ! -f wrangler.toml ] && [ -f server/src/dashboard.ts ]; then dir=server; fi
+          version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           installed=$(sed -n 's/^export const VERSION = "\(.*\)";$/\1/p' "$dir/src/dashboard.ts")
-          [ -n "$installed" ] || fail "Couldn't find your Ownsync version in $dir/src/dashboard.ts. Nothing installed."
+          [[ ${#installed} -le 32 && $installed =~ $version_pattern ]] || fail "Couldn't find your Ownsync version in $dir/src/dashboard.ts. Nothing installed."
 
           # Published releases newer than yours, newest first, by version number (not the one marked "latest").
           releases=$(gh api --paginate "repos/$upstream/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name') \
             || fail "Couldn't list Ownsync's releases. Nothing installed."
           newer=()
           while read -r t; do
+            [ "${#t}" -le 32 ] || continue
             if [ "$t" != "$installed" ] && [ "$(printf '%s\n%s\n' "$t" "$installed" | sort -V | tail -n 1)" = "$t" ]; then newer+=("$t"); fi
             [ ${#newer[@]} -lt 5 ] || break # shortcut: only the 5 newest are tracked; enough unless 5 ship within 3 days
-          done < <(grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$releases" | sort -urV)
-          [ ${#newer[@]} -gt 0 ] || { echo "Ownsync $installed is up to date."; exit 0; }
+          done < <(grep -E "$version_pattern" <<<"$releases" | sort -urV)
+          [ ${#newer[@]} -gt 0 ] || { echo "Ownsync $installed is up to date."; finish current "$installed"; exit 0; }
 
           # Fetch each tag itself and check its signature. From here on only the commit it signs is used.
           src=$RUNNER_TEMP/ownsync
           git init --quiet "$src"
-          declare -A commit_of seen_commit seen_at
+          declare -A commit_of seen_commit seen_at changed
           for t in "${newer[@]}"; do
             git -C "$src" fetch --quiet --no-tags --depth 1 "https://github.com/$upstream" "refs/tags/$t:refs/tags/$t" \
               || fail "Couldn't download Ownsync $t. Nothing installed."
             [ "$(git -C "$src" cat-file -t "refs/tags/$t")" = tag ] || fail "Ownsync $t isn't a signed tag. Nothing installed."
             head=$(git -C "$src" cat-file tag "refs/tags/$t" | sed '/^$/q')
             # The tag must name itself: a signed tag for another version, moved here, doesn't count.
-            { grep -qx "type commit" <<<"$head" && grep -qx "tag $t" <<<"$head"; } || fail "Ownsync $t's tag is for something else. Nothing installed."
+            { grep -Fxq "type commit" <<<"$head" && grep -Fxq "tag $t" <<<"$head"; } || fail "Ownsync $t's tag is for something else. Nothing installed."
             git -C "$src" -c gpg.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$signers" verify-tag "refs/tags/$t" \
               || fail "Ownsync $t isn't signed with the author's release key. Nothing installed."
             commit_of[$t]=$(sed -n 's/^object //p' <<<"$head")
@@ -93,51 +174,104 @@ jobs:
           else
             [ $? -eq 2 ] || fail "Couldn't read $state_ref. Nothing installed."
           fi
-          while read -r v c at; do
+          # The optional fourth field keeps a changed-tag warning visible through the restarted wait.
+          while read -r v c at marker; do
             [ -n "$v" ] || continue
-            [[ $at =~ ^[0-9]+$ ]] || fail "$state_ref is damaged. Delete it (git push origin :$state_ref) to start every wait again."
-            seen_commit[$v]=$c seen_at[$v]=$at
+            [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $c =~ ^[0-9a-f]{40}$ && $at =~ ^[1-9][0-9]{0,10}$ && ( -z $marker || $marker = moved ) ]] \
+              || fail "$state_ref is damaged. Delete it (git push origin :$state_ref) to start every wait again."
+            seen_commit[$v]=$c seen_at[$v]=$at changed[$v]=$marker
           done <<<"$old"
           now=$(date +%s) moved='' new=''
           for t in "${newer[@]}"; do
             if [ "${seen_commit[$t]:-}" != "${commit_of[$t]}" ]; then
-              [ -z "${seen_commit[$t]:-}" ] || moved+=" $t was commit ${seen_commit[$t]}, now ${commit_of[$t]}."
+              if [ -n "${seen_commit[$t]:-}" ]; then
+                moved+=" $t was commit ${seen_commit[$t]}, now ${commit_of[$t]}."
+                changed[$t]=moved
+              fi
               seen_commit[$t]=${commit_of[$t]} seen_at[$t]=$now
             fi
-            new+="$t ${commit_of[$t]} ${seen_at[$t]}"$'\n'
+            new+="$t ${commit_of[$t]} ${seen_at[$t]}${changed[$t]:+ moved}"$'\n'
           done
           if [ "${new%$'\n'}" != "$old" ]; then
             tree=$(printf '100644 blob %s\tstate\n' "$(printf '%s' "$new" | git hash-object -w --stdin)" | git mktree)
             state=$(as_updater commit-tree "$tree" "${parent[@]}" -m "When this updater first saw each Ownsync release")
             with_token push --quiet origin "$state:$state_ref" || fail "Couldn't save $state_ref. Nothing installed."
           fi
-          [ -z "$moved" ] || fail "Ownsync changed after it came out:$moved Its 3-day wait starts again. Nothing installed."
+          [ -z "$moved" ] || fail "Ownsync changed after it came out:$moved Its wait starts again. Nothing installed."
 
           tag=''
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             tag=${newer[0]}
           else
+            next='' warning=''
             for t in "${newer[@]}"; do
-              if [ $((now - seen_at[$t])) -ge $delay ]; then tag=$t; break; fi
-              echo "Ownsync $t installs on $(when $((seen_at[$t] + delay))) or later."
+              due=$((seen_at[$t] + delay))
+              if [ "$now" -ge "$due" ]; then tag=$t; break; fi
+              echo "Ownsync $t is eligible on $(when "$due") or later."
+              if [ -z "$next" ] || [ "$due" -lt "$earliest" ]; then next=$t earliest=$due; fi
+              if [ -n "${changed[$t]:-}" ]; then warning=$t; fi
             done
-            [ -n "$tag" ] || exit 0
+            if [ -z "$tag" ]; then
+              [ -z "$warning" ] || fail "Ownsync $warning changed after publication. Its restarted wait is still in effect."
+              finish waiting "$next" "$((earliest * 1000))"
+              exit 0
+            fi
           fi
           sha=${commit_of[$tag]}
           git -C "$src" -c advice.detachedHead=false checkout --quiet "$sha"
 
-          # Durable Objects and their migrations: where the Worker keeps vaults, devices and passkeys.
-          storage() { [ -f "$1" ] && awk '/^[[:space:]]*\[/ { keep = /migrations|durable_objects/ } keep && !/^[[:space:]]*(#|$)/' "$1"; }
+          # Compare storage at the root and in every named environment, regardless of TOML spelling.
+          # Use Python 3.11+ in isolated mode so repository files can't shadow the standard library.
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] \
-            && ! { a=$(storage "$dir/wrangler.toml") && b=$(storage "$src/server/wrangler.toml") && [ "$a" = "$b" ]; }; then
-            fail "Ownsync $tag changes how your Worker stores data; press Run workflow to install it."
+            && ! python3 -I -B - "$dir/wrangler.toml" "$src/server/wrangler.toml" <<'PY'
+          import json
+          import sys
+          import tomllib
+
+          def sections(table):
+              if not isinstance(table, dict):
+                  raise ValueError()
+              result = {k: table[k] for k in ("durable_objects", "migrations") if k in table}
+              objects = result.get("durable_objects", {})
+              if not isinstance(objects, dict):
+                  raise ValueError()
+              for entries in (objects.get("bindings", []), result.get("migrations", [])):
+                  if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+                      raise ValueError()
+              return result
+
+          def storage(path):
+              with open(path, "rb") as f:
+                  config = tomllib.load(f)
+              root = sections(config)
+              environments = config.get("env", {})
+              if not isinstance(environments, dict):
+                  raise ValueError()
+              overrides = {}
+              for name, table in environments.items():
+                  if selected := sections(table):
+                      overrides[name] = selected
+              if not root and not overrides:
+                  raise ValueError()
+              # Preserve scalar types and migration order, ignoring table key order.
+              return json.dumps([root, overrides], sort_keys=True, allow_nan=False)
+
+          try:
+              sys.exit(0 if storage(sys.argv[1]) == storage(sys.argv[2]) else 1)
+          except (OSError, ValueError, TypeError):
+              sys.exit(1)
+          PY
+          then
+            finish manual "$tag"
+            fail "Ownsync $tag changes how your Worker stores data or storage couldn't be verified. Review wrangler.toml and press Run workflow to install it."
           fi
 
           # Workflow files are left alone: GitHub doesn't let this workflow change them.
           # --checksum: two checkouts made in the same second share mtimes, and a same-size file would be skipped.
           rsync -a --checksum --delete --exclude .git --exclude .github --exclude .gitignore "$src/server/" "$dir/"
           git add -A
-          if git diff --cached --quiet; then echo "Already on Ownsync $tag."; exit 0; fi
+          if git diff --cached --quiet; then echo "Already on Ownsync $tag."; finish current "$installed"; exit 0; fi
           as_updater commit --quiet -m "Update Ownsync to $tag"
           with_token push --quiet origin "HEAD:$GITHUB_REF"
-          echo "Updated to Ownsync $tag ($sha). Cloudflare redeploys your Worker in a minute or two."
+          finish deploying "$tag"
+          echo "Pushed Ownsync $tag ($sha) for Cloudflare to deploy."
