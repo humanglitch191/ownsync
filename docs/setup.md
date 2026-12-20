@@ -75,17 +75,9 @@ This permanently removes the vault’s encrypted copy, snapshots, history backup
 
 ## Keeping your Worker updated
 
-Your Worker updates itself, or it doesn't, depending on one file in the repository Cloudflare made in your account when you deployed.
+Check **Actions → Update Ownsync** in the repository Cloudflare created for you. If the workflow is missing or you deployed an earlier version, [add or replace it once](updating.md#set-up-automatic-updates). The 0.3 workflow checks hourly and waits 24 hours by default. **Run workflow** skips the wait and lets you approve storage changes.
 
-**Have an Update Ownsync workflow** (on GitHub under **Actions → Update Ownsync**)? It checks daily and installs an unchanged signed release at least three days after it first saw it. **Run workflow** skips the wait and is required for releases that change how your Worker stores data. Cloudflare then redeploys your Worker in a minute or two. See [Updating](updating.md#update-the-worker-first) for details.
-
-**No Update Ownsync workflow?** Cloudflare's Deploy button doesn't add one, so your Worker stays on the version you deployed until you add it yourself:
-
-1. In the repository Cloudflare created, choose **Add file → Create new file** and name it `.github/workflows/update-ownsync.yml` (typing the folders creates them).
-2. Open [the workflow in Ownsync's repository](https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml), press **Raw**, copy everything, and paste it into your file. Commit.
-3. If GitHub asks you to enable workflows, do that.
-
-After the Worker updates, update the plugin in Obsidian under **Settings → Community plugins → Check for updates**.
+[Link GitHub Actions](updating.md#see-update-progress-in-obsidian) to choose an update channel in the Worker dashboard and see progress in Obsidian. Update the plugin itself in Obsidian under **Settings → Community plugins → Check for updates**.
 
 ## Read Status
 

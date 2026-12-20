@@ -57,7 +57,7 @@ On Leave, Ownsync forgets the installed keys and can retain a limited authentica
 ## Network use and accounts
 
 - **Account:** a Cloudflare account (the free plan is enough) runs your Worker. I can't see it or sign in to it.
-- **Updates:** your Worker runs code I publish. Its updater installs only releases signed with my own release key, which never leaves my laptop, and only 3 days after it first sees one. You can turn it off ([updating](updating.md)).
+- **Updates.** The 0.3 workflow verifies my release signature before installing newer Worker code. Stable waits 24 hours by default. You can [change the delay or turn off updates](updating.md#set-up-automatic-updates). The optional GitHub Actions link lets the workflow read your channel and submit update reports. The Worker stores a hash of the link token. Keep the full link in a GitHub repository secret.
 - **Plugin updates** come from Obsidian, which downloads them from this project's GitHub releases without checking a signature. So the plugin is only as safe as my GitHub account. Each release carries a build attestation, so you can check its files were built by GitHub from the signed release tag: `gh attestation verify main.js -R humanglitch191/ownsync`.
 - **Network:** the plugin connects only to your Worker.
 - **Your vault.** The plugin lists files to find existing notes and attachments, including ones added while Ownsync was off. Migration and recovery exports also check files for data to preserve. Sync excludes hidden paths and Obsidian’s settings folder.

@@ -8,23 +8,42 @@ Sync stays automatic. Use an ordinary vault edited through Obsidian, without lin
 
 ## Update the Worker
 
-Your Worker updates itself. Once a day, a workflow in **your Ownsync repository** (the one Cloudflare created in your account when you deployed) looks for a new Ownsync release. It installs one only if:
+For the 0.2.6 move, check that the Worker dashboard reports 0.3.0 before updating the plugin. Standard 0.2.17 vaults can update the Worker and plugin separately. Experimental checkpoint vaults need a compatible Worker and plugin on every device.
 
-- it's signed with my release key, which never leaves my laptop. A release from anyone else, or one changed after I signed it, installs nothing, and the run fails so GitHub emails you.
-- it's newer than yours. It never goes back to an older one.
-- it has been at least 3 days since your updater first saw the signed release, and it has pointed to the same signed commit since then. If that commit changes, the wait starts again. The daily run picks the newest release that has completed its own wait.
+**To update now**, open the repository Cloudflare created in your GitHub account. Choose **Actions → Update Ownsync → Run workflow** on the default branch. This skips the wait and approves changes to Worker storage. It still checks the release signature. If you have no workflow or deployed before 0.2.0, install the signed-release workflow first.
 
-Then Cloudflare redeploys your Worker from it in a minute or two. Your vaults, devices and passkeys stay as they are.
+### Set up automatic updates
 
-**Don't want to wait?** Sign in to your Worker's dashboard. If it offers **Update**, open the workflow it links to and choose **Run workflow**. You can also open **Actions → Update Ownsync → Run workflow** in the repository created when you deployed your Worker. That skips the 3-day wait, never the signature check.
+The 0.3 workflow checks hourly for published stable releases. It verifies the release signature, checks that the version matches and only installs newer versions. GitHub pushes the selected code to your repository and Cloudflare deploys it. Check **Running Ownsync** on your Worker dashboard under **Updates** to confirm the deployment.
 
-**Updates that change how your Worker stores data** never install on their own. The daily run fails with `"Ownsync x.y.z changes how your Worker stores data; press Run workflow to install it."`, and GitHub emails you. Press **Run workflow** when you're ready.
+| Channel | Earliest automatic installation |
+| --- | --- |
+| **Stable** (default) | 24 hours after the workflow first verifies the release |
+| **Immediate** | The first check that verifies it |
+| **Conservative** | 72 hours after the first verification |
 
-**To stay on your version,** turn the updater off: **Actions → Update Ownsync → ⋯ → Disable workflow**. Enable it again to catch up.
+A scheduled run can start late. Each release has its own wait. If a signed tag changes commit, that run stops and the wait restarts. Changes to Durable Object bindings or migrations require **Run workflow** on every channel. If the workflow cannot compare storage settings, it also stops for manual review. Check the run log and both versions of `wrangler.toml` before approving.
 
-**Deployed before 0.2.0?** Your updater only runs when you press it, and doesn't check signatures. GitHub doesn't let a workflow change itself, so replace it once: in your repository, open `.github/workflows/update-ownsync.yml`, press the pencil, replace everything with [this file](https://raw.githubusercontent.com/humanglitch191/ownsync/main/server/.github/workflows/update-ownsync.yml), and commit. (No such file? Choose **Add file → Create new file**, with that name.) If GitHub asks you to enable workflows, do that.
+**Existing installations need a one-time workflow update.** Updating the plugin or Worker leaves your workflow file alone. The previous scheduled workflow keeps its daily check and three-day delay. If you want to keep that delay with hourly checks, set the variable below to `conservative` before replacing the file.
 
-For the 0.2.6 move, check that the Worker dashboard reports 0.3.0 before updating the plugin. For a standard 0.2.17 vault, you can update the Worker separately from the plugin through the Worker dashboard. Vaults created with the experimental checkpoint format require a compatible Worker and plugin on every device.
+1. In your Worker repository, open `.github/workflows/update-ownsync.yml` and choose **Edit**. If missing, use **Add file → Create new file** with that path.
+2. Open [the released workflow](https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml), choose **Raw**, copy the whole file into yours and commit to the default branch. Enable Actions if GitHub asks.
+3. If you want another channel without linking the dashboard, open **Settings → Secrets and variables → Actions → Variables**. Add a repository variable named `OWNSYNC_UPDATE_CHANNEL` with the value `stable`, `immediate` or `conservative`.
+
+To stay on your version, choose **Actions → Update Ownsync → ⋯ → Disable workflow**.
+
+### See update progress in Obsidian
+
+The plugin shows available plugin and Worker releases separately. Open **Ownsync: Show sync status** to find them again after dismissing a notice. To see your actual schedule, manual approvals and reported failures, link GitHub Actions once after the 0.3 Worker is running.
+
+1. Sign in to your Worker dashboard, open **Updates**, choose a channel and click **Save channel**. The linked workflow uses this choice instead of the repository variable, starting at its next check.
+2. Choose **Create link** and **Copy**. Keep the link private. Anyone holding it can read the channel and submit status reports.
+3. In your Worker repository, choose **Settings → Secrets and variables → Actions → New repository secret**. Name the secret `OWNSYNC_UPDATE_LINK`, paste the entire link and save. Return to the dashboard and choose **Done**.
+4. After the next scheduled run, choose **Refresh** on the dashboard. A waiting time is the earliest possible install. A pushed update still needs Cloudflare to deploy it. Ownsync confirms an upgrade when it sees the newer Worker running.
+
+Ownsync checks through your Worker while Obsidian is open, visible and synced, reusing a one-hour cache. There are no notifications while the app is closed. Reports over three hours old appear as stale. If a report is missing or stale, check **Actions → Update Ownsync** for the latest run. For a deployment delay, check the Cloudflare build log.
+
+A linked scheduled run stops if it cannot read the channel. You can still run the workflow manually. To replace a lost link, choose **Replace link** and update the GitHub secret. To unlink, choose **Revoke link** and delete the secret from GitHub. The workflow then uses the repository variable or Stable.
 
 ## Update from 0.2.17
 
