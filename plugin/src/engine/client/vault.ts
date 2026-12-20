@@ -35,6 +35,8 @@ export interface VaultAdapter {
     publishInventory?(prefix:string,signal:AbortSignal):Promise<void>;
     accept?(head:Opened):void;
     pathExists?(path:string):Promise<boolean>;
+    ownsPath?(path:string,item:string,incarnation:string):boolean;
+    startupEdit?(path:string,base:string,disk:string):boolean;
     // Whether a settled note's path is free and its file, as last indexed, is no larger than this text.
     settledFile?(path:string,text:string):boolean;
     committed?(item:string,error?:unknown):void;
@@ -309,6 +311,9 @@ export class VaultClient {
                 const key="item/"+JSON.stringify([this.codec.vault,h.item,h.incarnation]);
                 stored=await this.db.update<State<Opened,Value>,State<Opened,Value>|undefined>(key,row=>({result:row}));
             }
+            const check=this.db.upgrade;
+            const checking=check && stored && 'item/'+JSON.stringify([this.codec.vault,h.item,h.incarnation]);
+            if(checking && stored)check.inspect(checking,stored);
             const parts=await this.adapter.attach(h,ref=>this.codec.attachment(ref,owner),stored,owner,together!==undefined);
             const local=await LocalItem.open(together??this.db,{device:this.display,initialBase:this.initial(h.item,h.incarnation,h.kind),
                 committed:this.commitReporter(h.item),residency:parts.residency,link:this.link,merge:parts.merge,adapter:parts.adapter,equal},parts.disk,()=>{
@@ -319,6 +324,8 @@ export class VaultClient {
                 if(disk!==undefined)return {base:h,disk};
             }).catch(error=>{parts.unbind?.();throw error});
             if(parts.path!==undefined)attached?.(parts.path);
+            if(checking && stored)await check.observe(checking,stored,parts.path,parts.disk,()=>local.review(),
+                (path,base,disk)=>this.adapter.startupEdit?.(path,base,disk)??false);
             if(local.missing)this.adapter.itemStatus?.(h.item,"missing on this device");
             return local;
         })();
@@ -393,11 +400,15 @@ export class VaultClient {
         try{
             if(activePath){
                 this.activeOpening=this.db.uniquePathKey(this.codec.vault,activePath,'active')
-                    .then(key=>key && this.openPriority(key,activePath)).catch(()=>undefined);
+                    .then(key=>key && this.openPriority(key,activePath)).catch(()=>{this.db.upgrade?.issue('active');return undefined});
                 await this.activeOpening;
             }
             afterPriority?.();
             await this.openStored(progress);
+            await this.db.finishUpgrade();
+        }catch(error){
+            await this.db.finishUpgrade(true);
+            throw error;
         }finally{progress.end()}
     }
     /** Hints only select candidates. Attach under the normal item chain, after
@@ -425,18 +436,27 @@ export class VaultClient {
      * failed scan, such as one unreadable row, answers for the first alone. */
     private settledRows(keys:string[]){
         return this.db.rows<State<Opened,Value>>(keys,Math.min(OPEN_TEXT,Math.floor(this.codec.allowance.bytes/4)),
-            (row,key)=>settledText(row,key,this.codec.vault)?.length).catch(()=>[undefined]);
+            (row,key)=>settledText(row,key,this.codec.vault)?.length).catch(()=>{
+                this.db.upgrade?.issue('scan');
+                return [undefined];
+            });
     }
     private async openStored(progress:StartupProgress){
         const live=new Map<string,string>(), displaced=new Map<string,string>(), pending:[string,string][]=[];
-        const open=async (item:string, action:()=>Promise<unknown>)=>{
+        const open=async (item:string,key:string,action:()=>Promise<unknown>)=>{
             try{await this.serialize(item,action)}
             catch(error){
+                this.db.upgrade?.issue(key);
                 if(error instanceof TooLarge)await this.pauseSize(item);
                 else this.adapter.problem(item,error);
             }
         };
         const opened=(key:string,base:Opened,path:string|null)=>{
+            const check=this.db.upgrade;
+            if(check){
+                check.mapped(key,path);
+                if(path && live.has(path) && live.get(path)!==key)check.issue(key);
+            }
             if(!path)return;
             live.set(path,key);
             if(base.kind==='note' && path===base.path && !base.deleted){
@@ -446,11 +466,21 @@ export class VaultClient {
         };
         const alone=(key:string)=>{
             const item=storedIdentity(key).item;
-            return open(item,async()=>{
+            return open(item,key,async()=>{
                 const stored=await this.storedState(item,key);
-                if(!stored)return;
+                if(!stored){this.db.upgrade?.issue(key);return}
                 const {base}=stored;
-                if(this.samePathRevival(stored) && base.path){pending.push([base.path,key]);return}
+                if(this.db.upgrade && key!=='item/'+JSON.stringify([base.vault,base.item,base.incarnation])){
+                    this.db.upgrade.issue(key);
+                    return;
+                }
+                if(this.samePathRevival(stored) && base.path){
+                    // Separation can rewrite pending work before the first attach.
+                    this.db.upgrade?.inspect(key,stored);
+                    this.db.upgrade?.issue(key);
+                    pending.push([base.path,key]);
+                    return;
+                }
                 if(base.path!==null)checkPath(base.path);
                 // Attachment can confirm that an interrupted projection already landed.
                 let path=storedPath(stored);
@@ -479,13 +509,14 @@ export class VaultClient {
             }
             // A failed optional checkpoint leaves the suffix authoritative. Let
             // ordinary reconciliation finish, and retry the index on relaunch.
-            if(indexing)await this.db.indexNextPage().catch(()=>{indexing=false});
+            if(indexing)await this.db.indexNextPage().catch(()=>{indexing=false;this.db.upgrade?.issue('index')});
+            this.db.upgrade?.advance(keys.length);
             if(keys.length<SCAN_ROWS)break;
             after=keys[keys.length-1];
         }
         for(const [path,key] of pending){
             const item=storedIdentity(key).item;
-            await open(item,async()=>{
+            await open(item,key,async()=>{
                 const owner=live.get(path);
                 if(owner){
                     const liveBase=(await this.storedState('',owner))?.base;
@@ -507,7 +538,7 @@ export class VaultClient {
             if(!key)continue;
             const item=storedIdentity(key).item;
             const copyItem=storedIdentity(copyKey).item;
-            await open(item,async()=>{
+            await open(item,key,async()=>{
                 const local=await this.storedItem(item,key);
                 if(!local?.missing)return;
                 const state=await local.state(), base=state.base;
@@ -537,6 +568,20 @@ export class VaultClient {
                 if(copy)await local.answerMissing('bring back');
             });
         }
+        const check=this.db.upgrade;
+        if(!check)return;
+        await check.confirm(async key=>{
+            const {item,inc}=storedIdentity(key);
+            const local=await this.localFor(item,inc);
+            return local && (await local.review()).state;
+        });
+        for(const [path,key] of live){
+            const {item,inc}=storedIdentity(key);
+            try{
+                if(this.current.get(item)!==item+'/'+inc || this.adapter.ownsPath?.(path,item,inc)===false)
+                    check.issue(key);
+            }catch{check.issue(key)}
+        }
     }
     /** Open the leading settled notes at once, with their opening writes grouped. Returns a
      * result per note: its path, null once its failure is reported, or undefined if it was
@@ -548,7 +593,7 @@ export class VaultClient {
      * An item never opened here cannot have a newer row than the one just read, because
      * every writer of an item row goes through its session. */
     private async openTogether(keys:string[],at:number,rows:(State<Opened,Value>|undefined)[],start:number,
-        open:(item:string,action:()=>Promise<unknown>)=>Promise<void>):Promise<(string|null|undefined)[]>{
+        open:(item:string,key:string,action:()=>Promise<unknown>)=>Promise<void>):Promise<(string|null|undefined)[]>{
         const run:Promise<string|null|undefined>[]=[],claimed=new Set<string>();
         const batch:string[]=[];
         let together:ClientDatabase;
@@ -565,7 +610,7 @@ export class VaultClient {
             batch.push(keys[at+n]!);
             run.push((async()=>{
                 let result:string|null|undefined=null;
-                await open(item,async()=>{
+                await open(item,keys[at+n]!,async()=>{
                     if(this.current.has(item)){result=undefined;return}
                     checkPath(path);
                     let attached:string|null=path;

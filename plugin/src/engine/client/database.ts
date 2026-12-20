@@ -1,4 +1,5 @@
 import type {HeadListRef} from "./headList";
+import {UpgradeCheck, type UpgradeProgress} from "./upgrade.ts";
 // The key determines the row type. IndexedDB does not carry that type in its API.
 function readRow<T>(store: IDBObjectStore, key: string): IDBRequest<T | undefined> {
     return store.get(key) as IDBRequest<T | undefined>;
@@ -24,6 +25,9 @@ const claimFields = ['base.path', 'previousPath', 'placement.path', 'intent.base
 // Only V1 replicas use this compact projection. A subsequent write always
 // projects the item in the same transaction, including writes behind a checkpoint.
 const side = 'itemClaims';
+// Only actual v1/v2 transitions create this empty store. Absence of a
+// receipt means retry, even after a crash immediately after versionchange.
+const upgradeStore = 'upgradeCheck';
 const itemEnd = 'item/\uffff';
 
 interface ClaimRow {
@@ -125,10 +129,29 @@ function putRow(kv: IDBObjectStore, key: string, value: unknown, before?: Projec
 export class ClientDatabase {
     private readonly connection: Promise<IDBDatabase>;
 
-    constructor(name: string, factory: IDBFactory = indexedDB) {
+    upgrade?: UpgradeCheck;
+    private upgradeBlocked = false;
+    get checkingUpgrade() { return this.upgradeBlocked || !!this.upgrade; }
+
+    constructor(name: string, factory: IDBFactory = indexedDB, onUpgrade?: (state: UpgradeProgress) => void) {
+        const report = (state: UpgradeProgress) => {
+            try { onUpgrade?.(state); } catch { /* A display failure must never abort a transaction. */ }
+        };
+        const begin = () => {
+            if (onUpgrade && !this.upgrade) this.upgrade = new UpgradeCheck(report);
+        };
         this.connection = new Promise((resolve, reject) => {
             const request = factory.open(name, 3);
+            request.onblocked = event => {
+                this.upgradeBlocked = !!onUpgrade && (event.oldVersion === 1 || event.oldVersion === 2);
+                report({phase:'blocked', checked:0, pending:0, issues:0});
+            };
             request.onupgradeneeded = event => {
+                this.upgradeBlocked = false;
+                if (event.oldVersion === 1 || event.oldVersion === 2) {
+                    begin();
+                    request.result.createObjectStore(upgradeStore);
+                }
                 if (event.oldVersion === 2) return; // Already fully indexed.
                 if (event.oldVersion === 1) {
                     const store = request.result.createObjectStore(side);
@@ -144,19 +167,59 @@ export class ClientDatabase {
             request.onsuccess = () => {
                 const db = request.result;
                 db.onversionchange = () => db.close();
-                if (!db.objectStoreNames.contains(side)) { resolve(db); return; }
+                const resume = onUpgrade && !this.upgrade && db.objectStoreNames.contains(upgradeStore);
+                const indexed = db.objectStoreNames.contains(side);
+                if (!indexed && !resume) { resolve(db); return; }
                 // Remember a durable complete projection once. A missing or
                 // unreadable marker keeps every write projecting.
+                const failed = () => {
+                    if (resume) begin();
+                    this.upgrade?.issue('checkpoint');
+                    resolve(db);
+                };
                 try {
-                    const tx = db.transaction(side);
+                    const tx = db.transaction([...(indexed ? [side] : []), ...(resume ? [upgradeStore] : [])]);
                     let complete = false;
-                    const through = readRow<string>(tx.objectStore(side), 'through');
-                    through.onsuccess = () => { complete = through.result === itemEnd; };
-                    tx.oncomplete = () => { if (complete) this.indexedAll = true; resolve(db); };
-                    tx.onabort = () => resolve(db);
-                } catch { resolve(db); }
+                    if (indexed) {
+                        const through = readRow<string>(tx.objectStore(side), 'through');
+                        through.onsuccess = () => { complete = through.result === itemEnd; };
+                    }
+                    const receipt = resume ? readRow<boolean>(tx.objectStore(upgradeStore), 'verified') : undefined;
+                    tx.oncomplete = () => {
+                        if (complete) this.indexedAll = true;
+                        if (receipt && receipt.result !== true) begin();
+                        resolve(db);
+                    };
+                    tx.onabort = failed;
+                } catch { failed(); }
             };
         });
+        void this.connection.catch(() => {
+            if (this.checkingUpgrade) report({phase:'attention', checked:0, pending:0, issues:1});
+            this.upgradeBlocked = false;
+            this.upgrade = undefined;
+        });
+    }
+
+    async finishUpgrade(failed = false) {
+        const check = this.upgrade;
+        if (!check) return;
+        this.upgrade = undefined;
+        if (failed) check.issue('mapping');
+        if (!check.issues) {
+            try {
+                const db = await this.connection;
+                if (db.objectStoreNames.contains(side) && !this.indexedAll) throw Error('Incomplete item index');
+                // The advisory write never shares a transaction with user data.
+                await new Promise<void>((resolve, reject) => {
+                    const tx = db.transaction(upgradeStore, 'readwrite');
+                    tx.objectStore(upgradeStore).put(true, 'verified');
+                    tx.oncomplete = () => resolve();
+                    tx.onabort = () => reject(abortError(tx));
+                });
+            } catch { check.issue('receipt'); }
+        }
+        check.finish();
     }
 
     // The final checkpoint commits atomically with its claims. Only then can

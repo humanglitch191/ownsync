@@ -62,6 +62,7 @@ export class VaultSession extends Component {
     // Keep the document's owner across startup, path changes and CM setState.
     private documents=new WeakMap<EditorView,{
         file:TFile|null;doc:Text;baseline:Text;pending:boolean;warming?:boolean;
+        startupEdit?:{file:TFile;path:string}|null;
         watch?:{location:Location;copy:TypingCopy;verified:boolean};
     }>();
     // The Worker's own release, as the latest names reply reported it; the versions paging gate reads it.
@@ -103,6 +104,22 @@ export class VaultSession extends Component {
             },
             attach:(head,_read,stored,lock,shared)=>this.attach(head,stored,lock,shared),
             pathExists:path=>this.app.vault.adapter.exists(path),
+            ownsPath:(path,item,inc)=>{
+                const loc=this.paths.get(path);
+                return loc?.item===item && loc.inc===inc && this.byItem.get(item)===path;
+            },
+            startupEdit:(path,base,disk)=>{
+                const file=this.app.vault.getFileByPath(path);
+                if(!file || this.closed || !this.buffered)return false;
+                const views=noteEditors(this.app,path);
+                if(views.size!==1)return false;
+                const [view]=views;
+                if(!view)return false;
+                const owner=this.documents.get(view);
+                return owner?.startupEdit?.file===file && owner.startupEdit.path===path && owner.file===file &&
+                    view.state.field(editorInfoField,false)?.file===file && owner.doc===view.state.doc &&
+                    owner.baseline.toString()===base && owner.doc.toString()===disk;
+            },
             settledFile:(path,text)=>{
                 const file=this.app.vault.getFileByPath(path);
                 // UTF-8 needs at most three bytes for each UTF-16 unit.
@@ -915,12 +932,24 @@ export class VaultSession extends Component {
                     // A final keystroke can still belong to the outgoing document.
                     const old=this.documents.get(view);
                     if(old?.doc===tr.startState.doc && user && !remote){
+                        if(this.buffered && this.db.checkingUpgrade)old.startupEdit=null;
                         old.doc=tr.newDoc;
                         if(old.watch)this.track(old.watch.copy.track(tr));
                     }else this.watch(view,tr.newDoc);
                     continue;
                 }
                 owner.doc=tr.newDoc;
+                // Only an unbroken local edit sequence from the original
+                // baseline explains an autosave. Null disqualifies this
+                // document even if the next transaction is a keystroke.
+                if(this.buffered && this.db.checkingUpgrade){
+                    const {file,startupEdit:prior}=owner;
+                    if(!user || remote || !file || prior===null ||
+                        this.app.vault.getFileByPath(file.path)!==file ||
+                        (prior ? prior.file!==file || prior.path!==file.path : owner.baseline!==tr.startState.doc))
+                        owner.startupEdit=null;
+                    else owner.startupEdit??={file,path:file.path};
+                }
                 const watch=owner.watch;
                 if(!watch)continue;
                 const loc=watch.location;
