@@ -291,7 +291,16 @@ input.rename { font: inherit; font-weight: 500; border: 1px solid var(--line); b
 .updates input[readonly] { flex: 1; min-width: 0; height: 34px; font: inherit; }
 .channels { display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 0; border: none; min-width: 0; }
 .channels legend { padding: 0; margin-bottom: 12px; }
-.channels label { display: flex; align-items: center; gap: 10px; flex: 1 1 150px; cursor: pointer; padding: 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
-.channels label:has(:checked) { border-color: var(--ink); background: var(--sunk); }
+.channels label { position: relative; isolation: isolate; display: flex; align-items: center; gap: 10px; flex: 1 1 150px; cursor: pointer; padding: 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+.channels label > input[type="radio"]:checked + span::before {
+	content: "";
+	position: absolute;
+	inset: -1px;
+	z-index: -1;
+	border: 1px solid var(--ink);
+	border-radius: 10px;
+	background: var(--sunk);
+	pointer-events: none;
+}
 .channels input { margin: 0; accent-color: var(--ink); }
 .channels b { font-size: 14px; color: var(--ink); font-weight: 550; }
