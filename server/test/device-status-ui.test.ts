@@ -5,10 +5,18 @@ import { createContext, runInContext } from "node:vm";
 
 class Element {
 	children: unknown[] = [];
-	content = {firstChild: null};
+	attributes: Record<string, string> = {};
+	readonly ownerDocument: object;
+	readonly tagName: string;
+	readonly namespaceURI: string | null;
+	constructor(ownerDocument: object, tagName: string, namespaceURI: string | null = null) {
+		this.ownerDocument = ownerDocument;
+		this.tagName = tagName;
+		this.namespaceURI = namespaceURI;
+	}
 	append(...values: unknown[]) { this.children.push(...values); }
 	replaceChildren(...values: unknown[]) { this.children = values; }
-	setAttribute() {}
+	setAttribute(name: string, value: string) { this.attributes[name] = value; }
 	events = new Map<string, () => void>();
 	addEventListener(name: string, fn: () => void) { this.events.set(name, fn); }
 	remove() {}
@@ -19,11 +27,52 @@ class Element {
 	toString(): string { return this.children.join(" "); }
 }
 function dashboard(saved = new Map<string,string>()) {
-	const document = {createElement: () => new Element(), getElementById: () => new Element(), addEventListener() {}};
-	const context = createContext({document, window: {}, location: {hash: ""}, Node: Element, localStorage: {getItem: (key: string) => saved.get(key), setItem: (key: string, value: string) => saved.set(key, value)}});
+	const document = {
+		createElement(tag: string) { return new Element(this, tag); },
+		createElementNS(namespace: string, tag: string) { return new Element(this, tag, namespace); },
+		getElementById() { return this.createElement("div"); },
+		addEventListener() {},
+	};
+	const localStorage = {getItem: (key: string) => saved.get(key), setItem: (key: string, value: string) => saved.set(key, value)};
+	const context = createContext({window: {document, location: {hash: ""}, Node: Element, localStorage}});
 	runInContext(readFileSync(new URL("../public/app.js", import.meta.url), "utf8"), context);
 	return (expression: string) => String(runInContext(expression, context));
 }
+
+test("the dashboard accepts passkey response shapes without assuming a shared browser prototype", () => {
+	const render = dashboard();
+	render(`const bytes = new ArrayBuffer(8);
+		const registration = { clientDataJSON: bytes, attestationObject: bytes };
+		const assertion = { clientDataJSON: bytes, authenticatorData: bytes, signature: bytes };
+		const check = (response, getClientExtensionResults = () => ({})) =>
+			isPasskey({id: "test", type: "public-key", rawId: bytes, response, getClientExtensionResults});`);
+	assert.equal(render("check(registration)"), "true");
+	assert.equal(render("check({...registration, getTransports: () => []})"), "true");
+	assert.equal(render("check(assertion)"), "true");
+	assert.equal(render("isPasskey(null)"), "false");
+	assert.equal(render("check(assertion, false)"), "false");
+	assert.equal(render("check({...registration, getTransports: true})"), "false");
+	assert.equal(render("check({clientDataJSON: bytes, signature: bytes})"), "false");
+});
+
+test("dashboard icons preserve their SVG namespace, attributes, and shapes", () => {
+	const render = dashboard();
+	const icon = JSON.parse(render(`JSON.stringify(svg(PHONE, 16, 1.75),
+		["tagName", "namespaceURI", "attributes", "children", "width", "height", "viewBox", "fill",
+			"stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "aria-hidden", "x", "y", "rx", "d"])`));
+	const namespaceURI = "http://www.w3.org/2000/svg";
+	assert.deepEqual(icon, {
+		tagName: "svg", namespaceURI,
+		attributes: {
+			width: "16", height: "16", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+			"stroke-width": "1.75", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+		},
+		children: [
+			{tagName: "rect", namespaceURI, attributes: {x: "7", y: "2", width: "10", height: "20", rx: "2"}, children: []},
+			{tagName: "path", namespaceURI, attributes: {d: "M11 18h2"}, children: []},
+		],
+	});
+});
 
 test("the dashboard identifies a stopped device and explains automatic Worker updates", () => {
 	const render = dashboard();

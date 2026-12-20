@@ -6,7 +6,7 @@ import obsidianmd from "eslint-plugin-obsidianmd";
 export default defineConfig([
 	...obsidianmd.configs.recommended,
 	{
-		files: ["plugin/src/**/*.ts", "server/src/**/*.ts", "protocol/ownsync.ts"],
+		files: ["plugin/src/**/*.ts", "server/src/**/*.ts", "server/public/**/*.js", "server/dashboard.d.ts", "protocol/ownsync.ts"],
 		languageOptions: {
 			parserOptions: { projectService: true, tsconfigRootDir: process.cwd() },
 		},

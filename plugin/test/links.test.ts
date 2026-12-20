@@ -53,13 +53,39 @@ test("a note's link: built from the Worker, vault ID and note ID; only exact hex
 	}
 });
 
+class Anchor { href = ""; }
+
 test("the copied URL crosses the Worker page and the Obsidian decoder", async()=>{
     const {readFile}=await import("node:fs/promises"),{runInNewContext}=await import("node:vm");
     const vaultId="ab".repeat(16),noteId="cd".repeat(16),link=new URL(noteUrl("https://worker.example",vaultId,noteId));
-    const button={href:""};let opened="";
+    const button=new Anchor();let opened="";
     const page=await readFile(new URL("../../server/public/open/open.js",import.meta.url),"utf8");
-    runInNewContext(page,{URLSearchParams,location:{hash:link.hash,replace:(url:string)=>{opened=url}},
-        document:{getElementById:()=>button}});
+    runInNewContext(page,{window:{URLSearchParams,HTMLAnchorElement:Anchor,location:{hash:link.hash,replace:(url:string)=>{opened=url}},
+        document:{getElementById:()=>button}}});
     assert.equal(button.href,opened);
     assert.deepEqual(parseOpenLink(Object.fromEntries(new URL(opened).searchParams)),{vaultId,noteId});
+});
+
+test("the pairing page clears the fragment and hands the device the page's own server", async () => {
+	const { readFile } = await import("node:fs/promises");
+	const { runInNewContext } = await import("node:vm");
+	const page = await readFile(new URL("../../server/public/add-device/pair.js", import.meta.url), "utf8");
+	const vaultId = "ab".repeat(16), code = "cd".repeat(16), origin = "https://worker.example";
+	for (const valid of [true, false]) {
+		const hash = "#" + new URLSearchParams({ vaultId, code: valid ? code : "", host: "https://other.example" });
+		const elements = { open: new Anchor(), good: { hidden: true }, bad: { hidden: true }, server: { textContent: "" } };
+		let replaced = "";
+		runInNewContext(page, { window: {
+			URLSearchParams, HTMLAnchorElement: Anchor, location: { origin, hash, pathname: "/add-device/" },
+			history: { replaceState: (_state: null, _title: string, path: string) => { replaced = path; } },
+			document: { getElementById: (id: keyof typeof elements) => elements[id] },
+		} });
+		assert.equal(replaced, "/add-device/");
+		assert.equal(elements.good.hidden, !valid);
+		assert.equal(elements.bad.hidden, valid);
+		if (valid) {
+			assert.equal(elements.server.textContent, "worker.example");
+			assert.deepEqual(paramsOfPairLink(elements.open.href), { host: origin, vaultId, code });
+		} else assert.equal(elements.open.href, "");
+	}
 });

@@ -1,4 +1,9 @@
 {
 	"extends": "./plugin/tsconfig.json",
-	"include": ["plugin/src", "protocol/ownsync.ts"]
+	"compilerOptions": {
+		"allowJs": true,
+		"checkJs": true,
+		"lib": ["DOM", "DOM.Iterable", "ES2022"]
+	},
+	"include": ["plugin/src", "protocol/ownsync.ts", "server/public/**/*.js", "server/dashboard.d.ts"]
 }
