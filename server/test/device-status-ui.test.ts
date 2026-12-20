@@ -28,15 +28,34 @@ function dashboard(saved = new Map<string,string>()) {
 test("the dashboard identifies a stopped device and explains automatic Worker updates", () => {
 	const render = dashboard();
 	assert.match(render('deviceRow({id:"ABCD0001",name:"iPad",updateNeeded:true})'), /iPad has stopped syncing until it.s updated/);
-	// A repository made by Cloudflare's Deploy button has no updater workflow: the update card says where to copy it.
-	const auto = render('o={update:"0.2.7",autoUpdate:true};notice()');
-	assert.match(auto, /checks daily and installs an unchanged signed release at least three days after it first saw it/);
-	assert.match(auto, /Run workflow skips the wait and is required for releases that change how your Worker stores data/);
-	assert.match(auto, /no Update Ownsync workflow .* add it to yours as \.github\/workflows\/update-ownsync\.yml/);
-	assert.match(auto, /copy it from Ownsync’s repository/);
-	// The fake elements above don't keep attributes, so the link's target is checked in the source itself.
-	assert.ok(readFileSync(new URL("../public/app.js", import.meta.url), "utf8").includes("https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml"));
-	assert.match(render('o={update:"0.2.7",autoUpdate:false};notice()'), /Open the Update Ownsync workflow on GitHub and choose Run workflow/);
+	const auto = render('o={version:"0.3.0",update:"0.3.1",updateChannel:"stable"};notice()');
+	assert.match(auto, /Ownsync 0.3.1 is available/);
+	assert.match(auto, /No schedule confirmed/);
+	assert.match(auto, /View updates/);
+	const page = render('updatesPage()');
+	assert.match(page, /add or replace .*update-ownsync.yml/);
+	assert.match(page, /Create link/);
+	assert.match(page, /Stable.*Wait 24 hours.*Immediate.*Next check.*Conservative.*Wait 72 hours/);
+	assert.match(page, /Run workflow skips the wait and still checks the signature/);
+	assert.match(page, /Use it to approve storage changes/);
+	assert.match(render('workflowFile'), /^https:\/\/github\.com\/humanglitch191\/ownsync\/blob\/release\/server\/\.github\/workflows\/update-ownsync\.yml$/);
+});
+
+test("update status distinguishes repository reports from the live Worker and never infers failure from silence", () => {
+	const render = dashboard();
+	render('o={version:"0.3.0",updateChannel:"stable",updateLinked:true}');
+	assert.match(render('updateSummary()'), /Waiting for a report/);
+	const summary = (phase: string, age = 0) => render('o.updateStatus={phase:'+JSON.stringify(phase)+',target:"0.3.1",channel:"stable",reportedAt:Date.now()-'+age+',eligibleAt:Date.now()+60000};updateSummary()');
+	assert.match(summary("current"), /Waiting for Cloudflare/);
+	assert.match(summary("deploying"), /Waiting for Cloudflare/);
+	assert.match(summary("waiting"), /eligible from/);
+	assert.match(summary("manual"), /requires a Worker storage review/);
+	assert.match(summary("failed"), /reported a failure/);
+	assert.match(summary("failed",10800001), /over three hours old/);
+	assert.match(render('updatesPage()'), /Replace link.*Revoke link/);
+	summary("waiting");
+	assert.match(render('o.updateChannel="immediate";updateSummary()'), /Waiting for a report with the new schedule/);
+	assert.match(render('o.updateChannel="stable";o.version="0.3.1";updateSummary()'), /0.3.1 is running/);
 });
 
 test("the vault dashboard dismisses an unnamed refusal until a newer one arrives", () => {

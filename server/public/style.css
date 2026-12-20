@@ -189,7 +189,7 @@ a:hover { color: var(--ink); }
 .notice { display: flex; align-items: center; gap: .9rem; padding: .75rem .9rem .75rem 1rem; }
 .notice .label { color: var(--ok); }
 .notice p { margin: 0; flex: 1; font-size: 14px; color: var(--ink-2); }
-.notice button { border: 0; background: none; color: var(--faint); font-size: 18px; line-height: 1; }
+.notice button:not(.btn) { border: 0; background: none; color: var(--faint); font-size: 18px; line-height: 1; }
 .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 .tile { padding: 1.1rem 1.2rem 1.2rem; }
 .tile.high .big { color: var(--bad); }
@@ -282,3 +282,16 @@ input.rename { font: inherit; font-weight: 500; border: 1px solid var(--line); b
 	.devrow { grid-template-columns: 34px 1fr; }
 	.devrow .state { grid-column: 2; justify-content: flex-start; }
 }
+
+/* Worker updates */
+.updates { grid-template-columns: minmax(0, 1fr); }
+.updates .panel { min-width: 0; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
+.updates .panel h4, .channels legend { color: var(--ink); font-weight: 600; font-size: 15px; }
+.updates .row { margin-top: 14px; }
+.updates input[readonly] { flex: 1; min-width: 0; height: 34px; font: inherit; }
+.channels { display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 0; border: none; min-width: 0; }
+.channels legend { padding: 0; margin-bottom: 12px; }
+.channels label { display: flex; align-items: center; gap: 10px; flex: 1 1 150px; cursor: pointer; padding: 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+.channels label:has(:checked) { border-color: var(--ink); background: var(--sunk); }
+.channels input { margin: 0; accent-color: var(--ink); }
+.channels b { font-size: 14px; color: var(--ink); font-weight: 550; }

@@ -362,20 +362,122 @@ function shell(content) {
 
 const head = (crumb, title) => [h("div", { class: "crumb" }, crumb), h("h1", {}, title)];
 const flowOf = () => (o.repo ? `https://github.com/${o.repo}/actions/workflows/update-ownsync.yml` : null);
+const upstream = "https://github.com/humanglitch191/ownsync";
+const workflowFile = `${upstream}/blob/release/server/.github/workflows/update-ownsync.yml`;
+const newTab = (href, label) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, label);
+
+function updateSummary() {
+	const r = o.updateStatus;
+	const available = o.update ? `Ownsync ${o.update} is available.` : "";
+	if (!r) return [available, o.updateLinked ? "Waiting for a report from the linked workflow." : "No schedule confirmed. Check your GitHub workflow."].filter(Boolean).join(" ");
+	if (Date.now() - r.reportedAt > 3 * 3600000) return "The last report is over three hours old. Check GitHub Actions for the latest run.";
+	const newer = r.target && r.target.localeCompare(o.version, undefined, { numeric: true }) > 0;
+	if (r.phase === "failed") return "The updater reported a failure. Open the latest run in GitHub Actions to see what happened.";
+	if (r.channel !== o.updateChannel) return "Channel saved. Waiting for a report with the new schedule.";
+	if (!newer) return available || `Worker ${o.version} is running. No newer version was reported.`;
+	if (r.phase === "manual") return `Version ${r.target} requires a Worker storage review. Check wrangler.toml, then choose Run workflow on GitHub.`;
+	if (r.phase === "waiting") return `Version ${r.target} is eligible from ${new Date(r.eligibleAt).toLocaleString()}. A scheduled run can install it after that time.`;
+	return `Your repository has ${r.target}. Waiting for Cloudflare to deploy it. If this persists, check the build log.`;
+}
+
+function channels() {
+	const saved = h("span", { role: "status", class: "quiet" });
+	const choices = [
+		["stable", "Stable", "Wait 24 hours"],
+		["immediate", "Immediate", "Next check"],
+		["conservative", "Conservative", "Wait 72 hours"],
+	];
+	const options = choices.map(([value, label, wait]) => h("label", {},
+		h("input", { type: "radio", name: "channel", value, checked: o.updateChannel === value }),
+		h("span", {}, h("b", {}, label), h("br"), wait)));
+	const select = h("fieldset", { class: "channels" }, h("legend", {}, "Update channel"), options);
+	select.addEventListener("change", () => { saved.textContent = ""; });
+	const save = action("Save channel", async () => {
+		const channel = select.querySelector(":checked")?.value;
+		if (!channel) return;
+		saved.textContent = "";
+		select.disabled = true;
+		try {
+			const reply = await api("/api/update-channel", { channel });
+			if (reply.channel !== channel) throw Error(FAILED);
+			if (o.updateChannel !== channel) {
+				delete o.updateStatus;
+				document.getElementById("update-reported")?.remove();
+			}
+			o.updateChannel = channel;
+			saved.textContent = "Saved for the next linked check.";
+			const summary = document.getElementById("update-summary");
+			if (summary) summary.textContent = updateSummary();
+		} finally { select.disabled = false; }
+	}, "btn");
+	return h("section", { class: "card panel" }, select,
+		h("p", {}, "This choice applies only after linking GitHub Actions. The new workflow checks hourly. The wait starts when it first verifies the signed release. Storage changes always need a manual run."),
+		h("div", { class: "row" }, save.button, saved), save.error);
+}
+
+function updateLink() {
+	const flow = flowOf();
+	const box = h("div");
+	const create = async () => {
+		const { link } = await api("/api/update-link", { action: "create" });
+		if (typeof link !== "string" || !link.startsWith(location.origin + "#")) throw Error(FAILED);
+		const field = h("input", { type: "password", readonly: true, autocomplete: "off", "aria-label": "Private update link" });
+		field.value = link;
+		const copied = h("span", { role: "status", class: "quiet" });
+		const copy = action("Copy", async () => {
+			try {
+				await navigator.clipboard.writeText(field.value);
+				copied.textContent = "Copied";
+			} catch {
+				field.type = "text";
+				field.select();
+				copied.textContent = "Copy the selected link.";
+			}
+		}, "btn small");
+		const done = h("button", { class: "btn", onclick: () => { field.value = ""; box.replaceChildren(); void dashboard("updates"); } }, "Done");
+		const secrets = flow ? newTab(`https://github.com/${o.repo}/settings/secrets/actions`, "Actions secrets") : "Settings → Secrets and variables → Actions";
+		box.replaceChildren(h("p", {}, "Copy this private link now. Save it as a repository secret named ", h("code", {}, "OWNSYNC_UPDATE_LINK"), " in ", secrets, ". Anyone with the link can submit update reports."),
+			h("div", { class: "row" }, field, copy.button, copied, done), copy.error);
+		copy.button.focus();
+	};
+	const add = action("Create link", create, "btn primary");
+	const rotate = () => confirmDialog("Replace update link?", "The old link will stop working immediately. Replace the secret on GitHub to resume scheduled updates.", "Cancel", "Replace link", create);
+	const revoke = () => confirmDialog("Revoke update link?", "Remove OWNSYNC_UPDATE_LINK from GitHub too. Until you do, scheduled updates will stop. Removing the secret returns the workflow to its repository settings.", "Cancel", "Revoke link", async () => {
+		await api("/api/update-link", { action: "revoke" });
+		await dashboard("updates");
+	});
+	box.append(o.updateLinked ? h("div", { class: "row" },
+		h("button", { class: "btn", onclick: rotate }, "Replace link"),
+		h("button", { class: "btn danger", onclick: revoke }, "Revoke link")) : add.button, add.error);
+	return h("section", { class: "card panel" },
+		h("h4", {}, o.updateLinked ? "GitHub Actions link" : "Link GitHub Actions"),
+		h("p", {}, "Link the workflow to choose a channel here and see update reports in Obsidian. The link only lets the workflow read the channel and report its status."),
+		!o.updateLinked && h("p", {}, "First, add or replace ", h("code", {}, ".github/workflows/update-ownsync.yml"), " in your Worker repository with ",
+			newTab(workflowFile, "the signed-release workflow"), ". Older workflows keep their existing delay. Then create a link and save it as a GitHub Actions secret."),
+		box);
+}
+
+function updatesPage() {
+	const flow = flowOf();
+	const refresh = action("Refresh", () => dashboard("updates"), "btn small");
+	return [head("Your Worker", "Updates"), h("div", { class: "stack updates" },
+		h("section", { class: "card panel" },
+			h("h4", {}, `Running Ownsync ${o.version}`),
+			h("p", { id: "update-summary" }, updateSummary()),
+			o.updateStatus ? h("p", { class: "quiet", id: "update-reported" }, "Last report ", ago(o.updateStatus.reportedAt)) : null,
+			h("div", { class: "row" }, flow ? h("a", { class: "btn small primary", href: flow }, "Open workflow") : "GitHub → Actions → Update Ownsync",
+				refresh.button, newTab(upstream + "/releases", "Release notes")), refresh.error),
+		o.updateLinked ? [channels(), updateLink()] : [updateLink(), channels()],
+		h("p", { class: "quiet" }, "Run workflow skips the wait and still checks the signature. Use it to approve storage changes. To stay on this version, disable the workflow in GitHub Actions. ", newTab(upstream + "/blob/release/docs/updating.md", "Update guide")))];
+}
+
 const NOTICE = "ownsync-notice-0.1.1";
 
 // A newer Ownsync comes first; otherwise what's new in this one, until dismissed.
-function notice(dismissable = true) {
-	const flow = flowOf();
-	if (o.update) return h("div", { class: "card notice" }, h("span", { class: "label" }, "Update"),
-		o.autoUpdate ? [h("p", {}, `Ownsync ${o.update} is out. The workflow checks daily and installs an unchanged signed release at least three days after it first saw it. Run workflow skips the wait and is required for releases that change how your Worker stores data.`),
-			h("p", { class: "quiet" }, "If your repository has no Update Ownsync workflow — Cloudflare’s Deploy button doesn’t add one — ",
-				h("a", { href: "https://github.com/humanglitch191/ownsync/blob/release/server/.github/workflows/update-ownsync.yml" }, "copy it from Ownsync’s repository"),
-				" and add it to yours as .github/workflows/update-ownsync.yml. Without it your Worker never updates itself.")]
-			: h("p", {}, `Ownsync ${o.update} is out. Open the Update Ownsync workflow on GitHub and choose Run workflow.`),
-		flow ? h("a", { class: "btn primary small", href: flow }, o.autoUpdate ? "Update sooner" : "Update") : null,
-		h("a", { href: "https://github.com/humanglitch191/ownsync/blob/main/docs/updating.md" }, "How"));
-	if (!dismissable || localStorage.getItem(NOTICE)) return null;
+function notice() {
+	if (o.update || o.updateStatus?.phase === "failed") return h("div", { class: "card notice" }, h("span", { class: "label" }, "Update"),
+		h("p", {}, updateSummary()), h("button", { class: "btn small", onclick: () => void dashboard("updates") }, "View updates"));
+	if (localStorage.getItem(NOTICE)) return null;
 	return h("div", { class: "card notice" }, h("span", { class: "label" }, "New"),
 		h("p", {}, "Phones can sync notes only now, and skip attachments: Settings → Ownsync → Sync attachments."),
 		h("button", { "aria-label": "Dismiss", onclick: (e) => { localStorage.setItem(NOTICE, "1"); e.target.closest(".notice").remove(); } }, "×"));
@@ -715,12 +817,7 @@ const PAGES = {
 				meterTile("Rows written today", usage.rowsWrittenToday, limits.rowsWrittenPerDay, count, "Roughly one per saved edit.", days(usage.history ?? [], "rows"))),
 			h("p", { class: "quiet" }, "Workers Free plan · ", h("a", { href: "https://github.com/humanglitch191/ownsync/blob/main/docs/cost-and-limits.md" }, "what Paid adds"))];
 	},
-	updates: () => {
-		const flow = flowOf();
-		return [head("Your Worker", "Updates"), notice(false),
-			h("p", { class: "quiet" }, `Ownsync ${o.version}${o.deployed ? `, updated ${new Date(o.deployed).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}` : ""} · your Worker`,
-				flow ? [h("br"), h("a", { href: flow }, "Stay on this version"), " (turn off automatic updates: on GitHub, ⋯ → Disable workflow)"] : null)];
-	},
+	updates: updatesPage,
 	passkeys: () => {
 		const add = action("Add a passkey", async () => {
 			const options = await api("/api/passkeys/add/options", {});
@@ -745,7 +842,7 @@ const PAGES = {
 
 // Obsidian's "Add another vault" opens /#connect: straight into the steps, once signed in. Its "Clean up storage…"
 // (/#cleanup/<vault>) and "Snapshots and history backup" (/#settings/<vault>) open that vault's Storage page.
-let pending = /^#(connect|(?:cleanup|settings)\/[0-9a-f]{32})$/.exec(location.hash)?.[1] ?? null;
+let pending = /^#(connect|updates|(?:cleanup|settings)\/[0-9a-f]{32})$/.exec(location.hash)?.[1] ?? null;
 if (location.hash) history.replaceState(null, "", location.pathname);
 async function home() {
 	if (!pending) return dashboard();
@@ -753,7 +850,7 @@ async function home() {
 	const start = pending;
 	pending = null;
 	const [page, id] = start.split("/");
-	return page === "connect" ? setup(null) : dashboard("storage", id);
+	return page === "connect" ? setup(null) : page === "updates" ? dashboard(page) : dashboard("storage", id);
 }
 
 if (!window.PublicKeyCredential) show(h("main", { class: "welcome" }, brand(), h("p", { class: "error" }, "This browser doesn't support passkeys. Open this page in a current Safari, Chrome, Edge or Firefox.")));
